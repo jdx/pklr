@@ -357,10 +357,16 @@ impl Evaluator {
             let nearer = &chain[..index];
             self.bind_module_locals_except(base, &mut check_scope, |name| {
                 nearer.iter().any(|near| {
+                    // Only the classes, type aliases and properties a module
+                    // declares or inherits count, never a built-in such as
+                    // `Duration` that its saved scope also holds.
                     self.module_scopes.get(*near).is_some_and(|saved| {
                         !saved.local_names.contains(name)
-                            && (saved.values.contains_key(name)
-                                || saved.type_aliases.contains_key(name))
+                            && (saved.exported_types.contains(name)
+                                || saved.late_properties.iter().any(|prop| {
+                                    *prop.name == *name
+                                        && !has_modifier(&prop.modifiers, Modifier::Local)
+                                }))
                     })
                 })
             });

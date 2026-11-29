@@ -276,3 +276,20 @@ fn a_nearer_public_alias_wins_over_a_farther_local_one() {
     };
     assert!(error.contains("but got type `String`"), "{error}");
 }
+
+#[test]
+fn a_builtin_name_does_not_hide_a_farther_local_alias() {
+    let value = eval(
+        "builtin-name",
+        &[
+            (
+                "Grand.pkl",
+                "open module Grand\nlocal typealias Duration = Int\nx: Duration = 1\n",
+            ),
+            ("Base.pkl", "open module Base\nextends \"Grand.pkl\"\n"),
+            ("child.pkl", "amends \"Base.pkl\"\nx = 2\n"),
+        ],
+    )
+    .expect("evaluation failed");
+    assert_eq!(value, serde_json::json!({"x": 2}));
+}
