@@ -457,13 +457,20 @@ impl Scope {
         loop {
             if level.vars.contains_key(name) {
                 // A lambda holds the alias under a hidden name beside its
-                // binding, in place of the marker.
-                return level
-                    .vars
-                    .contains_key(&super::classes::type_alias_marker(name)[..])
-                    || level.vars.contains_key(
-                        &format!("{}{name}", super::expr::TYPE_ALIAS_VALUE_PREFIX)[..],
-                    );
+                // binding, in place of the marker. One buffer serves both
+                // keys, since this runs for every name a lambda captures.
+                let marker = super::classes::TYPE_ALIAS_MARKER_PREFIX;
+                let hidden = super::expr::TYPE_ALIAS_VALUE_PREFIX;
+                let mut key = String::with_capacity(marker.len().max(hidden.len()) + name.len());
+                key.push_str(marker);
+                key.push_str(name);
+                if level.vars.contains_key(&key[..]) {
+                    return true;
+                }
+                key.clear();
+                key.push_str(hidden);
+                key.push_str(name);
+                return level.vars.contains_key(&key[..]);
             }
             match level.parent.as_deref() {
                 Some(parent) => level = parent,

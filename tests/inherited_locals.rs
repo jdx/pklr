@@ -210,3 +210,41 @@ fn new_of_an_unknown_type_fails() {
     let error = value.expect_err("new Nope should fail");
     assert!(error.contains("Cannot find type `Nope`."), "{error}");
 }
+
+#[test]
+fn an_override_is_checked_against_a_base_local_type_alias() {
+    let error = fails(
+        "override-alias",
+        "local typealias A = Int\nx: A = 1\n",
+        "amends \"Base.pkl\"\nx = \"wrong\"\n",
+    );
+    assert!(error.contains("but got type `String`"), "{error}");
+    let error = fails(
+        "override-alias-ext",
+        "open module Base\nlocal typealias A = Int\nx: A = 1\n",
+        "extends \"Base.pkl\"\nx = \"wrong\"\n",
+    );
+    assert!(error.contains("but got type `String`"), "{error}");
+    let value = evals(
+        "override-alias-ok",
+        "local typealias A = Int\nx: A = 1\n",
+        "amends \"Base.pkl\"\nx = 2\n",
+    );
+    assert_eq!(value, serde_json::json!({"x": 2}));
+}
+
+#[test]
+fn an_override_two_modules_down_is_checked_against_a_local_type_alias() {
+    let error = match eval(
+        "override-alias-grand",
+        &[
+            ("Grand.pkl", "local typealias A = Int\nx: A = 1\n"),
+            ("Base.pkl", "amends \"Grand.pkl\"\n"),
+            ("child.pkl", "amends \"Base.pkl\"\nx = \"wrong\"\n"),
+        ],
+    ) {
+        Ok(value) => panic!("expected an error, got {value}"),
+        Err(error) => error,
+    };
+    assert!(error.contains("but got type `String`"), "{error}");
+}

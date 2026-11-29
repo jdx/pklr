@@ -316,6 +316,34 @@ impl Evaluator {
         }
     }
 
+    /// `scope` with the `local` members of every module `path` amends or
+    /// extends, for checking a value against a type one of them declared, or
+    /// `None` when they declare no `local` member. The nearest base's members
+    /// win. The module's own expressions never see this scope.
+    fn inherited_type_scope(&self, path: &Path, scope: &Scope) -> Option<Scope> {
+        let mut chain: Vec<&Path> = Vec::new();
+        let mut current = path;
+        while let Some(base) = self.inherited_bases.get(current) {
+            if chain.contains(&base.as_path()) {
+                break;
+            }
+            chain.push(base);
+            current = base;
+        }
+        if !chain.iter().any(|base| {
+            self.module_scopes
+                .get(*base)
+                .is_some_and(|saved| !saved.local_names.is_empty())
+        }) {
+            return None;
+        }
+        let mut check_scope = scope.child();
+        for base in chain.iter().rev() {
+            self.bind_module_locals(base, &mut check_scope);
+        }
+        Some(check_scope)
+    }
+
     /// Layer the scope saved for `path` into `scope`. A module that amends or
     /// extends it (`inheriting`) gets all but the members it declares `local`.
     fn layer_module_scope(&self, path: &Path, scope: &mut Scope, inheriting: bool) {
@@ -1121,8 +1149,17 @@ impl Evaluator {
                 .collect::<Vec<_>>();
             // A declared type names a type, which a glob import's alias or a
             // plain property is not, even when the property has no value.
-            let mut inherited_type_failures =
-                self.inherited_type_failures(body, &scope, &synthesized_inherited_types, depth)?;
+            // An inherited type may name a base's `local` alias or read one
+            // of its `local` members.
+            let inherited_type_scope = self.inherited_type_scope(path, &scope);
+            let type_scope = inherited_type_scope.as_ref().unwrap_or(&scope);
+            let mut inherited_type_failures = self.inherited_type_failures(
+                body,
+                &scope,
+                type_scope,
+                &synthesized_inherited_types,
+                depth,
+            )?;
             for (name, message) in deferred_failures {
                 inherited_type_failures.entry(name).or_insert(message);
             }
@@ -1131,6 +1168,7 @@ impl Evaluator {
                     body,
                     &late_inherited_properties,
                     &scope,
+                    type_scope,
                     depth,
                     &mut inherited_type_failures,
                 );
@@ -1425,6 +1463,7 @@ impl Evaluator {
         &mut self,
         body: &Body,
         scope: &Scope,
+        inherited_type_scope: &Scope,
         synthesized_inherited_types: &HashSet<&str>,
         depth: usize,
     ) -> Result<IndexMap<Name, String>> {
@@ -1439,6 +1478,7 @@ impl Evaluator {
             {
                 if synthesized_inherited_types.contains(prop.name.as_ref()) {
                     let ty = prop.type_ann.as_ref().expect("checked above");
+                    let scope = inherited_type_scope;
                     if !type_has_constraint(ty, scope) {
                         continue;
                     }
@@ -1514,6 +1554,7 @@ impl Evaluator {
         body: &Body,
         inherited: &[Arc<Property>],
         scope: &Scope,
+        type_scope: &Scope,
         depth: usize,
         failures: &mut IndexMap<Name, String>,
     ) {
@@ -1544,14 +1585,17 @@ impl Evaluator {
             }) else {
                 continue;
             };
-            if type_has_constraint(ty, scope) || !type_is_runtime_checkable(ty, scope) {
+            if type_has_constraint(ty, type_scope) || !type_is_runtime_checkable(ty, type_scope) {
                 continue;
             }
             let Some(value) = scope.get(&prop.name) else {
                 continue;
             };
-            if matches!(self.eval_type_check(value, ty, scope, depth + 1), Ok(false)) {
-                let message = self.type_mismatch_message(ty, value, Some(&prop.name), scope);
+            if matches!(
+                self.eval_type_check(value, ty, type_scope, depth + 1),
+                Ok(false)
+            ) {
+                let message = self.type_mismatch_message(ty, value, Some(&prop.name), type_scope);
                 failures.insert(prop.name.clone(), message);
             }
         }
