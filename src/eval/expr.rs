@@ -364,6 +364,17 @@ impl Evaluator {
                         {
                             return Err(Error::Eval(message));
                         }
+                        // A name that is no class here, such as a `local`
+                        // class of the module this one amends, is no type.
+                        if base.is_none()
+                            && let Some(name) = type_name.as_deref()
+                            && let Some(message) = self.unresolved_type(
+                                &crate::parser::TypeExpr::Named(name.to_string()),
+                                scope,
+                            )
+                        {
+                            return Err(Error::Eval(message));
+                        }
                         check_instantiable(scope, type_name.as_deref(), base.as_ref())?;
                         if let Some(Value::Object(ref base_map, Some(ref base_src))) = base {
                             check_no_elements(base_src, entries)?;

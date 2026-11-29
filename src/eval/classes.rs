@@ -1113,8 +1113,10 @@ pub(super) fn check_instantiable(
 
 /// The binding that marks `name` as a type alias (see `eval_type_alias`).
 /// The NUL prefix keeps it apart from any pkl identifier.
+pub(super) const TYPE_ALIAS_MARKER_PREFIX: &str = "\0typealias:";
+
 pub(super) fn type_alias_marker(name: &str) -> String {
-    format!("\0typealias:{name}")
+    format!("{TYPE_ALIAS_MARKER_PREFIX}{name}")
 }
 
 /// The binding that carries a property's union-amend state, decided where its

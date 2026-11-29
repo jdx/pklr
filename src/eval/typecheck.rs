@@ -1575,7 +1575,14 @@ pub(super) fn type_constraint_has_explicit_throw(
     ) -> bool {
         match expr {
             Expr::Throw(_) => true,
-            Expr::TemplateLocals(_, inner) => expr_has_throw(inner, scope, captured, seen),
+            // The saved locals of a base module an inherited constraint reads.
+            Expr::TemplateLocals(locals, inner) => {
+                let mut local_scope = scope.child();
+                for (name, value) in locals.0.iter() {
+                    local_scope.set(name, value.clone());
+                }
+                expr_has_throw(inner, &local_scope, captured, seen)
+            }
             Expr::Ident(_) => static_value(expr, scope, captured)
                 .is_some_and(|value| lambda_has_throw(value, scope, seen)),
             Expr::Field(value, _) | Expr::NullSafeField(value, _) => {

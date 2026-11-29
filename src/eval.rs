@@ -323,6 +323,9 @@ struct ModuleScopeSnapshot {
     alias_definers: HashMap<Arc<str>, PathBuf>,
     /// The classes and type aliases an importer can name as `m.Name`.
     exported_types: HashSet<Arc<str>>,
+    /// The `local` properties, methods, classes and type aliases the module
+    /// declares itself. A module that amends or extends it cannot see them.
+    local_names: HashSet<Arc<str>>,
     late_properties: Vec<Arc<Property>>,
     /// The property annotations the module declares or inherits.
     annotations: Option<Arc<crate::value::ModuleAnnotations>>,
