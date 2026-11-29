@@ -263,7 +263,7 @@ impl Evaluator {
             }
         }
         if shared.is_empty() {
-            self.layer_evaluated_module_scope(base, scope);
+            self.layer_module_scope(base, scope, true);
             return;
         }
         let identities = scope.flatten_module_identities();
@@ -275,7 +275,7 @@ impl Evaluator {
                 Some((name, value, identity))
             })
             .collect();
-        self.layer_evaluated_module_scope(base, scope);
+        self.layer_module_scope(base, scope, true);
         let identities = scope.flatten_module_identities();
         for (name, own_value, own_identity) in own {
             if identities.get(&*name) != Some(&own_identity) {
@@ -292,16 +292,80 @@ impl Evaluator {
     }
 
     pub(super) fn layer_evaluated_module_scope(&self, path: &Path, scope: &mut Scope) {
+        self.layer_module_scope(path, scope, false);
+    }
+
+    /// Bind the `local` members the module saved for `path` declares into
+    /// `scope`, so its classes evaluated for a module inheriting them still
+    /// read them.
+    fn bind_module_locals(&self, path: &Path, scope: &mut Scope) {
+        let Some(saved) = self.module_scopes.get(path) else {
+            return;
+        };
+        for name in &saved.local_names {
+            if let Some(value) = saved.values.get(&**name) {
+                scope.set_name(name_of(name), value.clone());
+            }
+            if let Some(ty) = saved.type_aliases.get(&**name) {
+                scope.set_type_alias(name.clone(), ty.clone());
+                let marker = type_alias_marker(name);
+                if let Some(value) = saved.values.get(marker.as_str()) {
+                    scope.set_name(name_of(&marker), value.clone());
+                }
+            }
+        }
+    }
+
+    /// `scope` with the `local` members of every module `path` amends or
+    /// extends, for checking a value against a type one of them declared, or
+    /// `None` when they declare no `local` member. The nearest base's members
+    /// win. The module's own expressions never see this scope.
+    fn inherited_type_scope(&self, path: &Path, scope: &Scope) -> Option<Scope> {
+        let mut chain: Vec<&Path> = Vec::new();
+        let mut current = path;
+        while let Some(base) = self.inherited_bases.get(current) {
+            if chain.contains(&base.as_path()) {
+                break;
+            }
+            chain.push(base);
+            current = base;
+        }
+        if !chain.iter().any(|base| {
+            self.module_scopes
+                .get(*base)
+                .is_some_and(|saved| !saved.local_names.is_empty())
+        }) {
+            return None;
+        }
+        let mut check_scope = scope.child();
+        for base in chain.iter().rev() {
+            self.bind_module_locals(base, &mut check_scope);
+        }
+        Some(check_scope)
+    }
+
+    /// Layer the scope saved for `path` into `scope`. A module that amends or
+    /// extends it (`inheriting`) gets all but the members it declares `local`.
+    fn layer_module_scope(&self, path: &Path, scope: &mut Scope, inheriting: bool) {
         let Some(inherited) = self.module_scopes.get(path) else {
             return;
         };
+        // A type alias is bound under a marker name too.
+        let hidden = |name: &str| {
+            inheriting
+                && inherited
+                    .local_names
+                    .contains(name.strip_prefix(TYPE_ALIAS_MARKER_PREFIX).unwrap_or(name))
+        };
         for (name, value) in inherited.values.iter() {
-            if &**name != "this" && &**name != "module" {
+            if &**name != "this" && &**name != "module" && !hidden(name) {
                 scope.set_name(name.clone(), value.clone());
             }
         }
         for (name, ty) in inherited.type_aliases.iter() {
-            scope.set_type_alias(name.clone(), ty.clone());
+            if !hidden(name) {
+                scope.set_type_alias(name.clone(), ty.clone());
+            }
         }
         // The imports the inherited aliases name keep their modules.
         for (name, identity) in &inherited.module_identities {
@@ -509,6 +573,16 @@ impl Evaluator {
                 continue;
             }
             shadowed.push((name, value.clone()));
+        }
+        // The base's own `local` members are out of this module's scope, so
+        // only these bindings reach them.
+        for name in &base.local_names {
+            if shadowed.iter().any(|(bound, _)| **bound == **name) {
+                continue;
+            }
+            if let Some(value) = base.values.get(&**name) {
+                shadowed.push((name_of(name), value.clone()));
+            }
         }
         if shadowed.is_empty() {
             return;
@@ -821,7 +895,10 @@ impl Evaluator {
             // A typealias to a class is a module member too, so an importer
             // can write `new Alias.Name {}`.
             let exported = match entry {
-                Entry::ClassDef(name, ..) => Some(name),
+                // A `local` class is no member of the module.
+                Entry::ClassDef(name, modifiers, ..) if !modifiers.contains(&Modifier::Local) => {
+                    Some(name)
+                }
                 Entry::TypeAlias(name, ..) if class_names.contains(name.as_str()) => Some(name),
                 _ => None,
             };
@@ -1072,8 +1149,17 @@ impl Evaluator {
                 .collect::<Vec<_>>();
             // A declared type names a type, which a glob import's alias or a
             // plain property is not, even when the property has no value.
-            let mut inherited_type_failures =
-                self.inherited_type_failures(body, &scope, &synthesized_inherited_types, depth)?;
+            // An inherited type may name a base's `local` alias or read one
+            // of its `local` members.
+            let inherited_type_scope = self.inherited_type_scope(path, &scope);
+            let type_scope = inherited_type_scope.as_ref().unwrap_or(&scope);
+            let mut inherited_type_failures = self.inherited_type_failures(
+                body,
+                &scope,
+                type_scope,
+                &synthesized_inherited_types,
+                depth,
+            )?;
             for (name, message) in deferred_failures {
                 inherited_type_failures.entry(name).or_insert(message);
             }
@@ -1082,6 +1168,7 @@ impl Evaluator {
                     body,
                     &late_inherited_properties,
                     &scope,
+                    type_scope,
                     depth,
                     &mut inherited_type_failures,
                 );
@@ -1328,6 +1415,7 @@ impl Evaluator {
         let type_aliases = scope.flatten_type_aliases();
         let alias_definers = self.inherited_alias_definers(module, path, &type_aliases);
         let exported_types = self.exported_types(module, path);
+        let local_names = module_local_names(module);
         self.layered_scopes.remove(path);
         self.module_scopes.insert(
             path.to_path_buf(),
@@ -1336,6 +1424,7 @@ impl Evaluator {
                 type_aliases: Arc::new(type_aliases),
                 alias_definers,
                 exported_types,
+                local_names,
                 module_identities: scope.flatten_module_identities(),
                 late_properties: effective_late_properties.into_values().collect(),
                 annotations: module_annotations.clone(),
@@ -1374,6 +1463,7 @@ impl Evaluator {
         &mut self,
         body: &Body,
         scope: &Scope,
+        inherited_type_scope: &Scope,
         synthesized_inherited_types: &HashSet<&str>,
         depth: usize,
     ) -> Result<IndexMap<Name, String>> {
@@ -1388,6 +1478,7 @@ impl Evaluator {
             {
                 if synthesized_inherited_types.contains(prop.name.as_ref()) {
                     let ty = prop.type_ann.as_ref().expect("checked above");
+                    let scope = inherited_type_scope;
                     if !type_has_constraint(ty, scope) {
                         continue;
                     }
@@ -1463,6 +1554,7 @@ impl Evaluator {
         body: &Body,
         inherited: &[Arc<Property>],
         scope: &Scope,
+        type_scope: &Scope,
         depth: usize,
         failures: &mut IndexMap<Name, String>,
     ) {
@@ -1493,14 +1585,17 @@ impl Evaluator {
             }) else {
                 continue;
             };
-            if type_has_constraint(ty, scope) || !type_is_runtime_checkable(ty, scope) {
+            if type_has_constraint(ty, type_scope) || !type_is_runtime_checkable(ty, type_scope) {
                 continue;
             }
             let Some(value) = scope.get(&prop.name) else {
                 continue;
             };
-            if matches!(self.eval_type_check(value, ty, scope, depth + 1), Ok(false)) {
-                let message = self.type_mismatch_message(ty, value, Some(&prop.name), scope);
+            if matches!(
+                self.eval_type_check(value, ty, type_scope, depth + 1),
+                Ok(false)
+            ) {
+                let message = self.type_mismatch_message(ty, value, Some(&prop.name), type_scope);
                 failures.insert(prop.name.clone(), message);
             }
         }
@@ -2051,15 +2146,18 @@ impl Evaluator {
                                 self.register_reference_class(&defaults);
                                 // The live `this`/`module` hold the class as a
                                 // declared member too, so rendering them skips it.
-                                module_props_insert(
-                                    scope,
-                                    all_props,
-                                    name.clone(),
-                                    defaults.declared_as_member(name),
-                                );
-                                let snapshot = Value::Object(Arc::clone(all_props), None);
-                                scope.set("this", snapshot.clone());
-                                scope.set("module", snapshot);
+                                // A `local` class is no member of the module.
+                                if !class_mods.contains(&Modifier::Local) {
+                                    module_props_insert(
+                                        scope,
+                                        all_props,
+                                        name.clone(),
+                                        defaults.declared_as_member(name),
+                                    );
+                                    let snapshot = Value::Object(Arc::clone(all_props), None);
+                                    scope.set("this", snapshot.clone());
+                                    scope.set("module", snapshot);
+                                }
                             }
                             Err(Error::Eval(message)) => {
                                 scope.set_member_poison(name, Some(message.clone()));
@@ -2389,8 +2487,12 @@ impl Evaluator {
                 let mut base_scope = scope.clone();
                 base_scope.type_namespace =
                     Some(self.module_type_namespace(Path::new(&source_path)));
+                self.bind_module_locals(Path::new(&source_path), &mut base_scope);
                 for entry in base_module.body.iter() {
-                    if let Entry::ClassDef(name, class_mods, parent, body) = entry {
+                    // A `local` class stays in the module that declares it.
+                    if let Entry::ClassDef(name, class_mods, parent, body) = entry
+                        && !class_mods.contains(&Modifier::Local)
+                    {
                         let defaults = self.eval_class_def(
                             name,
                             class_mods,
@@ -2506,10 +2608,14 @@ impl Evaluator {
                     }
                     let mut base_scope = scope.clone();
                     base_scope.type_namespace = Some(self.module_type_namespace(&extends_path));
+                    self.bind_module_locals(&extends_path, &mut base_scope);
                     // Also evaluate the base module's scope (classes, locals) into our scope
                     // by re-processing its body entries
                     for entry in ext_module.body.iter() {
                         match entry {
+                            // A `local` class stays in the module that declares it.
+                            Entry::ClassDef(_, cls_mods, ..)
+                                if cls_mods.contains(&Modifier::Local) => {}
                             Entry::ClassDef(cls_name, cls_mods, parent, body) => {
                                 let defaults = self.eval_class_def(
                                     cls_name,
@@ -2529,7 +2635,10 @@ impl Evaluator {
                                     );
                                 }
                             }
-                            Entry::TypeAlias(name, ty, generic) => {
+                            // A `local` type alias stays in the module that declares it.
+                            Entry::TypeAlias(name, ty, generic)
+                                if !ext_module.local_type_aliases.contains(name) =>
+                            {
                                 self.eval_type_alias(name, ty, generic.as_ref(), scope);
                             }
                             Entry::Property(prop) if &*prop.name == "output" && depth == 0 => {
@@ -2592,9 +2701,13 @@ impl Evaluator {
                 }
                 let mut base_scope = scope.clone();
                 base_scope.type_namespace = Some(self.module_type_namespace(Path::new(uri)));
+                self.bind_module_locals(Path::new(uri), &mut base_scope);
                 // Inject class definitions from HTTP base into scope
                 for entry in ext_module.body.iter() {
-                    if let Entry::ClassDef(cls_name, cls_mods, parent, body) = entry {
+                    // A `local` class stays in the module that declares it.
+                    if let Entry::ClassDef(cls_name, cls_mods, parent, body) = entry
+                        && !cls_mods.contains(&Modifier::Local)
+                    {
                         let defaults = self.eval_class_def(
                             cls_name,
                             cls_mods,
@@ -3767,4 +3880,25 @@ fn base_amendment_scope(prop: &Property, scope: &Scope) -> Option<Scope> {
     let mut fresh = scope.clone();
     fresh.set(&prop.name, base.clone());
     Some(fresh)
+}
+
+/// The `local` properties, methods, classes and type aliases `module`
+/// declares at its top level.
+fn module_local_names(module: &Module) -> HashSet<Arc<str>> {
+    module
+        .body
+        .iter()
+        .filter_map(|entry| match entry {
+            Entry::Property(prop) if has_modifier(&prop.modifiers, Modifier::Local) => {
+                Some(Arc::from(&*prop.name))
+            }
+            Entry::ClassDef(name, modifiers, ..) if modifiers.contains(&Modifier::Local) => {
+                Some(Arc::from(name.as_str()))
+            }
+            Entry::TypeAlias(name, ..) if module.local_type_aliases.contains(name) => {
+                Some(Arc::from(name.as_str()))
+            }
+            _ => None,
+        })
+        .collect()
 }

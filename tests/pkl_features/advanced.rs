@@ -1553,20 +1553,23 @@ typealias Pair = String | Int
         pklr::eval_to_json(&dir.join("main.pkl"))
     };
 
-    // pklr builds an untyped object for a name that is not a class member, so
-    // the class identity shows which names resolved.
+    // The class identity shows which names resolved to the class.
     let json = eval_main(
         "a = new lib.Public { linux = \"a\" } is lib.Script\n\
-         b = new lib.Hidden { linux = \"a\" } is lib.Script\n\
          c = new lib.Pair {} is lib.Script\n\
          d = new lib.Public2 { linux = \"a\" } is lib.Script",
     )
     .unwrap();
     assert_eq!(json["a"], true);
-    assert_eq!(json["b"], false);
     assert_eq!(json["c"], false);
     // A `local` alias nested in a class does not hide a module-level one.
     assert_eq!(json["d"], true);
+
+    // A `local` alias is no member of the module, so it names no type there.
+    let error = eval_main("b = new lib.Hidden { linux = \"a\" }")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("Cannot find type `Hidden`"), "{error}");
 }
 
 #[test]

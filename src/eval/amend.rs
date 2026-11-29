@@ -2,6 +2,7 @@
 
 use super::listing::bind_listing_member;
 use super::*;
+use crate::parser::TypeExpr;
 
 /// What every undefined-property message ends with.
 const UNDEFINED_SUFFIX: &str = "but its value is undefined.";
@@ -2459,10 +2460,20 @@ pub(super) fn shadow_local_reads(entry: &Entry, shadowed: &[(Name, Value)]) -> E
         .filter(|(name, _)| reads.contains(name) && *name != prop.name)
         .cloned()
         .collect();
-    if seen.is_empty() {
+    let type_ann = prop
+        .type_ann
+        .as_ref()
+        .and_then(|ty| shadow_type_reads(ty, shadowed));
+    if seen.is_empty() && type_ann.is_none() {
         return entry.clone();
     }
     let mut prop = (**prop).clone();
+    if type_ann.is_some() {
+        prop.type_ann = type_ann;
+    }
+    if seen.is_empty() {
+        return Entry::Property(Arc::new(prop));
+    }
     if let Some(value) = prop.value.take() {
         let bindings = LocalBindings(Arc::new(seen));
         prop.value = Some(match value {
@@ -2496,6 +2507,77 @@ pub(super) fn shadow_local_reads(entry: &Entry, shadowed: &[(Name, Value)]) -> E
         ));
     }
     Entry::Property(Arc::new(prop))
+}
+
+/// `ty` with each constraint that reads a `shadowed` member reading it as the
+/// base held it, or `None` when no constraint reads one. A constraint inherited
+/// from the base is checked where the amendment is, which cannot see the
+/// base's `local` members.
+fn shadow_type_reads(ty: &TypeExpr, shadowed: &[(Name, Value)]) -> Option<TypeExpr> {
+    match ty {
+        TypeExpr::Constrained(base, constraint, form) => {
+            let mut refs = HashSet::default();
+            collect_expr_refs(constraint, &mut refs, &HashSet::default());
+            let seen: Vec<(Name, Value)> = shadowed
+                .iter()
+                .filter(|(name, _)| refs.contains(name))
+                .cloned()
+                .collect();
+            if seen.is_empty() {
+                return None;
+            }
+            let bindings = LocalBindings(Arc::new(seen));
+            Some(TypeExpr::Constrained(
+                base.clone(),
+                Box::new(shadow_constraint_reads(constraint, &bindings)),
+                *form,
+            ))
+        }
+        TypeExpr::Nullable(inner) => {
+            shadow_type_reads(inner, shadowed).map(|inner| TypeExpr::Nullable(Box::new(inner)))
+        }
+        TypeExpr::Union(alternatives) => {
+            shadow_type_list(alternatives, shadowed).map(TypeExpr::Union)
+        }
+        TypeExpr::Generic(name, args) => {
+            shadow_type_list(args, shadowed).map(|args| TypeExpr::Generic(name.clone(), args))
+        }
+        _ => None,
+    }
+}
+
+/// `constraint` reading `bindings`, keeping the chain of `&&`-joined
+/// `Expr::Constraint` nodes the type check splits to name a violated one.
+fn shadow_constraint_reads(constraint: &Expr, bindings: &LocalBindings) -> Expr {
+    match constraint {
+        Expr::Constraint(inner, text) => Expr::Constraint(
+            Box::new(Expr::TemplateLocals(bindings.clone(), inner.clone())),
+            text.clone(),
+        ),
+        Expr::Binop(BinOp::And, left, right) => Expr::Binop(
+            BinOp::And,
+            Box::new(shadow_constraint_reads(left, bindings)),
+            Box::new(shadow_constraint_reads(right, bindings)),
+        ),
+        other => Expr::TemplateLocals(bindings.clone(), Box::new(other.clone())),
+    }
+}
+
+fn shadow_type_list(types: &[TypeExpr], shadowed: &[(Name, Value)]) -> Option<Vec<TypeExpr>> {
+    let shadowed_types: Vec<Option<TypeExpr>> = types
+        .iter()
+        .map(|ty| shadow_type_reads(ty, shadowed))
+        .collect();
+    if shadowed_types.iter().all(Option::is_none) {
+        return None;
+    }
+    Some(
+        types
+            .iter()
+            .zip(shadowed_types)
+            .map(|(ty, shadowed)| shadowed.unwrap_or_else(|| ty.clone()))
+            .collect(),
+    )
 }
 
 fn shadow_body(body: &Body, shadowed: &[(Name, Value)]) -> Body {
