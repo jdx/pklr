@@ -136,6 +136,38 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
 
+  # The release is drafted so communique can rewrite its notes first. Nothing
+  # else publishes it (pklr has no binaries to attach), so undraft it here once
+  # the notes step has finished. A failed notes rewrite still publishes, since
+  # the CHANGELOG notes already on the draft are good enough to ship.
+  publish-release:
+    name: Publish release
+    needs: [release-plz-release, enhance-release]
+    if: ${{ !cancelled() && needs.release-plz-release.result == 'success' && needs.release-plz-release.outputs.tag != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      # The PAT, as for communique: the workflow token cannot see drafts by tag.
+      - name: Undraft the GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
+          TAG: ${{ needs.release-plz-release.outputs.tag }}
+        # Retry, because a later push will not come back to a release that
+        # stayed a draft: the untagged step only drafts releases that are
+        # missing, so it never hands an existing draft's tag to this job.
+        run: |
+          for attempt in 1 2 3 4 5; do
+            if gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false; then
+              exit 0
+            fi
+            echo "Attempt $attempt to publish $TAG failed; retrying"
+            sleep $((attempt * 20))
+          done
+          echo "::error::Could not publish the $TAG release; publish its draft by hand"
+          exit 1
+
   release-plz-pr:
     name: Release PR
     runs-on: ubuntu-latest
