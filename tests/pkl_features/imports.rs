@@ -4925,3 +4925,28 @@ items { ["x"] = new E {} }
         "{err}"
     );
 }
+
+/// A class is a `Class`, not an instance of itself, though it carries the
+/// identity of the declared value type.
+#[test]
+fn typed_mapping_rejects_class_value_for_its_instance_type() {
+    let temp = TestTempDir::new("pklr_test_mapping_rejects_class_value");
+    let dir = temp.path();
+    std::fs::write(
+        dir.join("Config.pkl"),
+        "open class E {}\nitems = new Mapping<String, E> {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("main.pkl"),
+        "import \"Config.pkl\"\nr = (Config.items) { [\"x\"] = Config.E }\n",
+    )
+    .unwrap();
+    let err = pklr::eval_to_json(&dir.join("main.pkl"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("Expected value of type `Config#E`, but got type `Class`."),
+        "{err}"
+    );
+}

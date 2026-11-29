@@ -215,7 +215,11 @@ pub(super) fn apply_mapping_entry_template(
         if let Some(actual) = &value_src.type_identity
             && let Some(expected) = declared_identity(name)
         {
-            if *actual == expected || value_src.parent_type_identities.contains(&expected) {
+            // A class value carries its class's identity, but it is a
+            // `Class`, not an instance of it.
+            if value_src.kind != ObjectKind::Class
+                && (*actual == expected || value_src.parent_type_identities.contains(&expected))
+            {
                 return Ok(value);
             }
             continue;
