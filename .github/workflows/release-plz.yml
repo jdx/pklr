@@ -154,7 +154,19 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
           TAG: ${{ needs.release-plz-release.outputs.tag }}
-        run: gh release edit "$TAG" --repo "${{ github.repository }}" --draft=false
+        # Retry, because a later push will not come back to a release that
+        # stayed a draft: the untagged step only drafts releases that are
+        # missing, so it never hands an existing draft's tag to this job.
+        run: |
+          for attempt in 1 2 3 4 5; do
+            if gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false; then
+              exit 0
+            fi
+            echo "Attempt $attempt to publish $TAG failed; retrying"
+            sleep $((attempt * 20))
+          done
+          echo "::error::Could not publish the $TAG release; publish its draft by hand"
+          exit 1
 
   release-plz-pr:
     name: Release PR
