@@ -248,3 +248,31 @@ fn an_override_two_modules_down_is_checked_against_a_local_type_alias() {
     };
     assert!(error.contains("but got type `String`"), "{error}");
 }
+
+#[test]
+fn a_nearer_public_alias_wins_over_a_farther_local_one() {
+    let grand = "open module Grand\nlocal typealias A = String\n";
+    let base = "open module Base\nextends \"Grand.pkl\"\ntypealias A = Int\nx: A = 1\n";
+    let value = eval(
+        "nearer-public-ok",
+        &[
+            ("Grand.pkl", grand),
+            ("Base.pkl", base),
+            ("child.pkl", "amends \"Base.pkl\"\nx = 2\n"),
+        ],
+    )
+    .expect("evaluation failed");
+    assert_eq!(value, serde_json::json!({"x": 2}));
+    let error = match eval(
+        "nearer-public-bad",
+        &[
+            ("Grand.pkl", grand),
+            ("Base.pkl", base),
+            ("child.pkl", "amends \"Base.pkl\"\nx = \"bad\"\n"),
+        ],
+    ) {
+        Ok(value) => panic!("expected an error, got {value}"),
+        Err(error) => error,
+    };
+    assert!(error.contains("but got type `String`"), "{error}");
+}
