@@ -4880,3 +4880,48 @@ current: Mapping<String, Current.EnvRegistry> = new {
     assert_eq!(val["scopes"]["body"]["name"], "body");
     assert_eq!(val["current"]["own"]["name"], "current");
 }
+
+/// An amending module's own class of the same name does not change the class
+/// an imported Mapping's value type names.
+#[test]
+fn typed_mapping_value_type_resolves_where_mapping_is_declared() {
+    let temp = TestTempDir::new("pklr_test_mapping_value_type_declared_scope");
+    let dir = temp.path();
+    std::fs::write(
+        dir.join("Config.pkl"),
+        r#"
+class E { name: String = "config" }
+good = new E {}
+items: Mapping<String, E> = new {}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("main.pkl"),
+        r#"
+import "Config.pkl"
+class E { name: String = "main" }
+result = (Config.items) { ["x"] = Config.good }
+"#,
+    )
+    .unwrap();
+    let val = pklr::eval_to_json(&dir.join("main.pkl")).unwrap();
+    assert_eq!(val["result"]["x"]["name"], "config");
+
+    std::fs::write(
+        dir.join("shadow.pkl"),
+        r#"
+amends "Config.pkl"
+local class E { name: String = "shadow" }
+items { ["x"] = new E {} }
+"#,
+    )
+    .unwrap();
+    let err = pklr::eval_to_json(&dir.join("shadow.pkl"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("Expected value of type `Config#E`, but got type `shadow#E`."),
+        "{err}"
+    );
+}

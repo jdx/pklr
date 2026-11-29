@@ -137,10 +137,14 @@ pub(super) fn props_extend_mapping(
 /// inherit from the template, and an instance of an unrelated class must not be
 /// turned into the template's class. When every declared value type is a known
 /// class and none matches, this is the type error Apple Pkl reports.
+///
+/// `type_defaults` are the declared value types as resolved where the Mapping
+/// was declared, which `scope`, where the entry is added, may shadow.
 pub(super) fn apply_mapping_entry_template(
     template: Option<Value>,
     value: Value,
     value_type_names: &[String],
+    type_defaults: &[(String, Value)],
     scope: &Scope,
 ) -> Result<Value> {
     let merge = |value: Value| match template {
@@ -188,16 +192,30 @@ pub(super) fn apply_mapping_entry_template(
         .chain(value_src.parent_type_names.iter().cloned())
         .collect::<Vec<_>>();
     let chain = expand_type_alias_names(&chain, scope);
+    // The identity of the class a declared value type names, where the
+    // Mapping was declared: an amending module's own `class E` does not
+    // change what an imported `Mapping<String, E>` holds.
+    let declared_identity = |name: &str| {
+        type_defaults
+            .iter()
+            .find_map(|(declared, value)| match value {
+                Value::Object(_, Some(source))
+                    if declared == name && source.type_name.is_some() =>
+                {
+                    source.type_identity.clone()
+                }
+                _ => None,
+            })
+    };
     for name in &allowed {
-        // A declared class in scope is matched by identity, as a declared
-        // property is: `Previous.EnvRegistry` is not `Current.EnvRegistry`,
-        // although both classes are named `EnvRegistry`. Only a name that
-        // resolves to no class, or a value that carries no identity, is
-        // compared by name.
-        if value_src.type_identity.is_some()
-            && let Some(matches) = value_is_class_type(&value, name, scope)
+        // A declared class is matched by identity, as a declared property
+        // is: `Previous.EnvRegistry` is not `Current.EnvRegistry`, although
+        // both classes are named `EnvRegistry`. A type with no declared class,
+        // or a value that carries no identity, is compared by name.
+        if let Some(actual) = &value_src.type_identity
+            && let Some(expected) = declared_identity(name)
         {
-            if matches {
+            if *actual == expected || value_src.parent_type_identities.contains(&expected) {
                 return Ok(value);
             }
             continue;
@@ -214,6 +232,7 @@ pub(super) fn apply_mapping_entry_template(
     // imported qualified alias, a generic collection type) stays lenient.
     let all_known = allowed.iter().all(|name| {
         is_object_incompatible_type_name(name)
+            || declared_identity(name).is_some()
             || matches!(
                 resolve_dotted(scope, name),
                 Some(Value::Object(_, Some(src))) if src.type_name.is_some()
@@ -227,16 +246,9 @@ pub(super) fn apply_mapping_entry_template(
             .iter()
             .map(|name| match declared_class(name) {
                 Some(source) => source.type_name.clone().unwrap_or_else(|| name.clone()),
-                None => match resolve_dotted(scope, name) {
-                    Some(Value::Object(_, Some(source)))
-                        if qualify
-                            && source.kind == ObjectKind::Class
-                            && source
-                                .type_identity
-                                .as_deref()
-                                .is_some_and(|identity| !identity.starts_with("pkl:")) =>
-                    {
-                        super::classes::qualified_class_name(source.type_identity.as_deref(), name)
+                None => match declared_identity(name) {
+                    Some(identity) if qualify && !identity.starts_with("pkl:") => {
+                        super::classes::qualified_class_name(Some(&identity), name)
                     }
                     _ => name.clone(),
                 },
@@ -1380,6 +1392,7 @@ impl Evaluator {
                                 default_template.map(|(_, template)| template),
                                 val,
                                 value_type_names,
+                                type_defaults,
                                 entry_scope,
                             )?
                         };
