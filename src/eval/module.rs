@@ -299,10 +299,23 @@ impl Evaluator {
     /// `scope`, so its classes evaluated for a module inheriting them still
     /// read them.
     fn bind_module_locals(&self, path: &Path, scope: &mut Scope) {
+        self.bind_module_locals_except(path, scope, |_| false);
+    }
+
+    /// [`Self::bind_module_locals`], leaving out each name `skip` accepts.
+    fn bind_module_locals_except(
+        &self,
+        path: &Path,
+        scope: &mut Scope,
+        skip: impl Fn(&str) -> bool,
+    ) {
         let Some(saved) = self.module_scopes.get(path) else {
             return;
         };
         for name in &saved.local_names {
+            if skip(name) {
+                continue;
+            }
             if let Some(value) = saved.values.get(&**name) {
                 scope.set_name(name_of(name), value.clone());
             }
@@ -338,8 +351,25 @@ impl Evaluator {
             return None;
         }
         let mut check_scope = scope.child();
-        for base in chain.iter().rev() {
-            self.bind_module_locals(base, &mut check_scope);
+        for (index, base) in chain.iter().enumerate().rev() {
+            // A public member of a nearer module keeps its name: the types
+            // that module declares name it, not a farther base's `local`.
+            let nearer = &chain[..index];
+            self.bind_module_locals_except(base, &mut check_scope, |name| {
+                nearer.iter().any(|near| {
+                    // Only the classes, type aliases and properties a module
+                    // declares or inherits count, never a built-in such as
+                    // `Duration` that its saved scope also holds.
+                    self.module_scopes.get(*near).is_some_and(|saved| {
+                        !saved.local_names.contains(name)
+                            && (saved.exported_types.contains(name)
+                                || saved.late_properties.iter().any(|prop| {
+                                    *prop.name == *name
+                                        && !has_modifier(&prop.modifiers, Modifier::Local)
+                                }))
+                    })
+                })
+            });
         }
         Some(check_scope)
     }
