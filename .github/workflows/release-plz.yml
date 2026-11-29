@@ -136,6 +136,26 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
 
+  # The release is drafted so communique can rewrite its notes first. Nothing
+  # else publishes it (pklr has no binaries to attach), so undraft it here once
+  # the notes step has finished. A failed notes rewrite still publishes, since
+  # the CHANGELOG notes already on the draft are good enough to ship.
+  publish-release:
+    name: Publish release
+    needs: [release-plz-release, enhance-release]
+    if: ${{ !cancelled() && needs.release-plz-release.result == 'success' && needs.release-plz-release.outputs.tag != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      # The PAT, as for communique: the workflow token cannot see drafts by tag.
+      - name: Undraft the GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
+          TAG: ${{ needs.release-plz-release.outputs.tag }}
+        run: gh release edit "$TAG" --repo "${{ github.repository }}" --draft=false
+
   release-plz-pr:
     name: Release PR
     runs-on: ubuntu-latest
