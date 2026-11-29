@@ -4950,3 +4950,44 @@ fn typed_mapping_rejects_class_value_for_its_instance_type() {
         "{err}"
     );
 }
+
+/// A value type alias names the class it stands for where the Mapping is
+/// declared, not a class of the same name in the amending module.
+#[test]
+fn typed_mapping_alias_value_type_resolves_where_mapping_is_declared() {
+    let temp = TestTempDir::new("pklr_test_mapping_alias_value_type_declared_scope");
+    let dir = temp.path();
+    std::fs::write(
+        dir.join("Config.pkl"),
+        r#"
+class Step { name: String = "config" }
+typealias S = Step
+items: Mapping<String, S> = new {}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("shadow.pkl"),
+        r#"
+amends "Config.pkl"
+local class Step { name: String = "shadow" }
+items { ["x"] = new Step {} }
+"#,
+    )
+    .unwrap();
+    let err = pklr::eval_to_json(&dir.join("shadow.pkl"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("Expected value of type `Config#Step`, but got type `shadow#Step`."),
+        "{err}"
+    );
+
+    std::fs::write(
+        dir.join("body.pkl"),
+        "amends \"Config.pkl\"\nitems { [\"x\"] { name = \"body\" } }\n",
+    )
+    .unwrap();
+    let val = pklr::eval_to_json(&dir.join("body.pkl")).unwrap();
+    assert_eq!(val["items"]["x"]["name"], "body");
+}

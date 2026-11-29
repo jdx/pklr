@@ -173,6 +173,57 @@ pub(super) fn apply_mapping_entry_template(
             return Ok(value);
         }
     }
+    // When every declared value type names a user class where the Mapping was
+    // declared, an alias of one included, those classes decide. An amending
+    // module's own `class Step` is not the `Step` that an imported
+    // `typealias S = Step` names, though the alias expands to that name here.
+    let declared_classes = value_type_names
+        .iter()
+        .map(|name| {
+            let name = mapping_value_type_base(name);
+            type_defaults
+                .iter()
+                .find_map(|(declared, value)| match value {
+                    Value::Object(_, Some(source))
+                        if declared == name && source.kind == ObjectKind::Class =>
+                    {
+                        let identity = source.type_identity.as_ref()?;
+                        let class = source.type_name.as_deref()?;
+                        (!identity.starts_with("pkl:")).then_some((identity, class, name))
+                    }
+                    _ => None,
+                })
+        })
+        .collect::<Option<Vec<_>>>();
+    if let Some(classes) = declared_classes.filter(|classes| !classes.is_empty())
+        && let Some(actual_identity) = &value_src.type_identity
+    {
+        // A class value carries its class's identity, but it is a `Class`,
+        // not an instance of it.
+        if value_src.kind != ObjectKind::Class
+            && classes.iter().any(|(identity, ..)| {
+                actual_identity == *identity || value_src.parent_type_identities.contains(identity)
+            })
+        {
+            return Ok(value);
+        }
+        // pkl names a lone class with the module that declares it, and
+        // writes a union as it was declared.
+        let shown = match classes.as_slice() {
+            [(identity, class, _)] => {
+                super::classes::qualified_class_name(Some(identity.as_str()), class)
+            }
+            _ => classes
+                .iter()
+                .map(|(_, _, name)| *name)
+                .collect::<Vec<_>>()
+                .join(" | "),
+        };
+        return Err(Error::Eval(format!(
+            "Expected value of type `{shown}`, but got type `{}`.",
+            object_class_name(Some(value_src), None)
+        )));
+    }
     let allowed = expand_type_alias_names(value_type_names, scope)
         .into_iter()
         .map(|name| mapping_value_type_base(&name).to_string())
