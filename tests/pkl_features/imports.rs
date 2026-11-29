@@ -1373,7 +1373,8 @@ steps {
         .unwrap_err()
         .to_string();
     assert!(
-        err.contains("Expected value of type `Step | Group`") && err.contains("got type `Other`"),
+        err.contains("Expected value of type `Step | Group`")
+            && err.contains("got type `bad#Other`"),
         "{err}"
     );
 }
@@ -4799,4 +4800,83 @@ fn relative_path_to_amended_module_argument_with_unloaded_receiver() {
     .unwrap();
     let err = pklr::eval_to_json(&root).unwrap_err().to_string();
     assert!(err.contains("Expected a module as argument"), "{err}");
+}
+
+/// Two imported modules that each declare a class of the same name: the
+/// declared value type of a typed Mapping names one of them, by module.
+fn same_named_classes_dir(test: &str) -> TestTempDir {
+    let temp = TestTempDir::new(test);
+    let dir = temp.path();
+    std::fs::write(
+        dir.join("Previous.pkl"),
+        "open class EnvRegistry { name: String = \"previous\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("Current.pkl"),
+        "open class EnvRegistry { name: String = \"current\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("Child.pkl"),
+        "import \"Previous.pkl\"\nclass EnvRegistry extends Previous.EnvRegistry {}\n",
+    )
+    .unwrap();
+    temp
+}
+
+#[test]
+fn typed_mapping_rejects_same_named_class_from_another_module() {
+    let temp = same_named_classes_dir("pklr_test_mapping_same_named_class");
+    let dir = temp.path();
+    std::fs::write(
+        dir.join("main.pkl"),
+        r#"
+import "Previous.pkl"
+import "Current.pkl"
+
+scopes: Mapping<String, Previous.EnvRegistry> = new {
+  ["team"] = new Current.EnvRegistry {}
+}
+"#,
+    )
+    .unwrap();
+    let err = pklr::eval_to_json(&dir.join("main.pkl"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(
+            "Expected value of type `Previous#EnvRegistry`, but got type `Current#EnvRegistry`."
+        ),
+        "{err}"
+    );
+}
+
+#[test]
+fn typed_mapping_accepts_declared_class_and_subclass_with_shared_name() {
+    let temp = same_named_classes_dir("pklr_test_mapping_same_named_class_ok");
+    let dir = temp.path();
+    std::fs::write(
+        dir.join("main.pkl"),
+        r#"
+import "Previous.pkl"
+import "Current.pkl"
+import "Child.pkl"
+
+scopes: Mapping<String, Previous.EnvRegistry> = new {
+  ["own"] = new Previous.EnvRegistry {}
+  ["child"] = new Child.EnvRegistry {}
+  ["body"] { name = "body" }
+}
+current: Mapping<String, Current.EnvRegistry> = new {
+  ["own"] = new Current.EnvRegistry {}
+}
+"#,
+    )
+    .unwrap();
+    let val = pklr::eval_to_json(&dir.join("main.pkl")).unwrap();
+    assert_eq!(val["scopes"]["own"]["name"], "previous");
+    assert_eq!(val["scopes"]["child"]["name"], "previous");
+    assert_eq!(val["scopes"]["body"]["name"], "body");
+    assert_eq!(val["current"]["own"]["name"], "current");
 }
