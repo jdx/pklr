@@ -1373,7 +1373,8 @@ steps {
         .unwrap_err()
         .to_string();
     assert!(
-        err.contains("Expected value of type `Step | Group`") && err.contains("got type `Other`"),
+        err.contains("Expected value of type `Step | Group`")
+            && err.contains("got type `bad#Other`"),
         "{err}"
     );
 }
@@ -4799,4 +4800,194 @@ fn relative_path_to_amended_module_argument_with_unloaded_receiver() {
     .unwrap();
     let err = pklr::eval_to_json(&root).unwrap_err().to_string();
     assert!(err.contains("Expected a module as argument"), "{err}");
+}
+
+/// Two imported modules that each declare a class of the same name: the
+/// declared value type of a typed Mapping names one of them, by module.
+fn same_named_classes_dir(test: &str) -> TestTempDir {
+    let temp = TestTempDir::new(test);
+    let dir = temp.path();
+    std::fs::write(
+        dir.join("Previous.pkl"),
+        "open class EnvRegistry { name: String = \"previous\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("Current.pkl"),
+        "open class EnvRegistry { name: String = \"current\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("Child.pkl"),
+        "import \"Previous.pkl\"\nclass EnvRegistry extends Previous.EnvRegistry {}\n",
+    )
+    .unwrap();
+    temp
+}
+
+#[test]
+fn typed_mapping_rejects_same_named_class_from_another_module() {
+    let temp = same_named_classes_dir("pklr_test_mapping_same_named_class");
+    let dir = temp.path();
+    std::fs::write(
+        dir.join("main.pkl"),
+        r#"
+import "Previous.pkl"
+import "Current.pkl"
+
+scopes: Mapping<String, Previous.EnvRegistry> = new {
+  ["team"] = new Current.EnvRegistry {}
+}
+"#,
+    )
+    .unwrap();
+    let err = pklr::eval_to_json(&dir.join("main.pkl"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(
+            "Expected value of type `Previous#EnvRegistry`, but got type `Current#EnvRegistry`."
+        ),
+        "{err}"
+    );
+}
+
+#[test]
+fn typed_mapping_accepts_declared_class_and_subclass_with_shared_name() {
+    let temp = same_named_classes_dir("pklr_test_mapping_same_named_class_ok");
+    let dir = temp.path();
+    std::fs::write(
+        dir.join("main.pkl"),
+        r#"
+import "Previous.pkl"
+import "Current.pkl"
+import "Child.pkl"
+
+scopes: Mapping<String, Previous.EnvRegistry> = new {
+  ["own"] = new Previous.EnvRegistry {}
+  ["child"] = new Child.EnvRegistry {}
+  ["body"] { name = "body" }
+}
+current: Mapping<String, Current.EnvRegistry> = new {
+  ["own"] = new Current.EnvRegistry {}
+}
+"#,
+    )
+    .unwrap();
+    let val = pklr::eval_to_json(&dir.join("main.pkl")).unwrap();
+    assert_eq!(val["scopes"]["own"]["name"], "previous");
+    assert_eq!(val["scopes"]["child"]["name"], "previous");
+    assert_eq!(val["scopes"]["body"]["name"], "body");
+    assert_eq!(val["current"]["own"]["name"], "current");
+}
+
+/// An amending module's own class of the same name does not change the class
+/// an imported Mapping's value type names.
+#[test]
+fn typed_mapping_value_type_resolves_where_mapping_is_declared() {
+    let temp = TestTempDir::new("pklr_test_mapping_value_type_declared_scope");
+    let dir = temp.path();
+    std::fs::write(
+        dir.join("Config.pkl"),
+        r#"
+class E { name: String = "config" }
+good = new E {}
+items: Mapping<String, E> = new {}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("main.pkl"),
+        r#"
+import "Config.pkl"
+class E { name: String = "main" }
+result = (Config.items) { ["x"] = Config.good }
+"#,
+    )
+    .unwrap();
+    let val = pklr::eval_to_json(&dir.join("main.pkl")).unwrap();
+    assert_eq!(val["result"]["x"]["name"], "config");
+
+    std::fs::write(
+        dir.join("shadow.pkl"),
+        r#"
+amends "Config.pkl"
+local class E { name: String = "shadow" }
+items { ["x"] = new E {} }
+"#,
+    )
+    .unwrap();
+    let err = pklr::eval_to_json(&dir.join("shadow.pkl"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("Expected value of type `Config#E`, but got type `shadow#E`."),
+        "{err}"
+    );
+}
+
+/// A class is a `Class`, not an instance of itself, though it carries the
+/// identity of the declared value type.
+#[test]
+fn typed_mapping_rejects_class_value_for_its_instance_type() {
+    let temp = TestTempDir::new("pklr_test_mapping_rejects_class_value");
+    let dir = temp.path();
+    std::fs::write(
+        dir.join("Config.pkl"),
+        "open class E {}\nitems = new Mapping<String, E> {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("main.pkl"),
+        "import \"Config.pkl\"\nr = (Config.items) { [\"x\"] = Config.E }\n",
+    )
+    .unwrap();
+    let err = pklr::eval_to_json(&dir.join("main.pkl"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("Expected value of type `Config#E`, but got type `Class`."),
+        "{err}"
+    );
+}
+
+/// A value type alias names the class it stands for where the Mapping is
+/// declared, not a class of the same name in the amending module.
+#[test]
+fn typed_mapping_alias_value_type_resolves_where_mapping_is_declared() {
+    let temp = TestTempDir::new("pklr_test_mapping_alias_value_type_declared_scope");
+    let dir = temp.path();
+    std::fs::write(
+        dir.join("Config.pkl"),
+        r#"
+class Step { name: String = "config" }
+typealias S = Step
+items: Mapping<String, S> = new {}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("shadow.pkl"),
+        r#"
+amends "Config.pkl"
+local class Step { name: String = "shadow" }
+items { ["x"] = new Step {} }
+"#,
+    )
+    .unwrap();
+    let err = pklr::eval_to_json(&dir.join("shadow.pkl"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("Expected value of type `Config#Step`, but got type `shadow#Step`."),
+        "{err}"
+    );
+
+    std::fs::write(
+        dir.join("body.pkl"),
+        "amends \"Config.pkl\"\nitems { [\"x\"] { name = \"body\" } }\n",
+    )
+    .unwrap();
+    let val = pklr::eval_to_json(&dir.join("body.pkl")).unwrap();
+    assert_eq!(val["items"]["x"]["name"], "body");
 }

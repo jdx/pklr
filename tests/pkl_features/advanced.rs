@@ -506,7 +506,7 @@ amended = (steps) { ["o"] = other }
         message.contains("Expected value of type `Step | String`"),
         "{message}"
     );
-    assert!(message.contains("got type `Other`"), "{message}");
+    assert!(message.contains("got type `test#Other`"), "{message}");
 }
 
 #[test]
@@ -583,7 +583,7 @@ hooks: Mapping<String, Hook> = new Mapping<String, Hook> {
 
 #[test]
 fn typed_mapping_entry_rejects_instance_of_other_class() {
-    // Apple Pkl: "Expected value of type `Step`, but got type `Other`."
+    // Apple Pkl: "Expected value of type `test#Step`, but got type `test#Other`."
     for src in [
         r#"
 class Step { name: String = "x" }
@@ -601,10 +601,10 @@ amended = (steps) { ["o"] = other }
     ] {
         let message = eval_fails(src);
         assert!(
-            message.contains("Expected value of type `Step`"),
+            message.contains("Expected value of type `test#Step`"),
             "{message}"
         );
-        assert!(message.contains("got type `Other`"), "{message}");
+        assert!(message.contains("got type `test#Other`"), "{message}");
     }
 }
 

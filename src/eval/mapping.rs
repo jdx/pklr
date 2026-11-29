@@ -137,10 +137,14 @@ pub(super) fn props_extend_mapping(
 /// inherit from the template, and an instance of an unrelated class must not be
 /// turned into the template's class. When every declared value type is a known
 /// class and none matches, this is the type error Apple Pkl reports.
+///
+/// `type_defaults` are the declared value types as resolved where the Mapping
+/// was declared, which `scope`, where the entry is added, may shadow.
 pub(super) fn apply_mapping_entry_template(
     template: Option<Value>,
     value: Value,
     value_type_names: &[String],
+    type_defaults: &[(String, Value)],
     scope: &Scope,
 ) -> Result<Value> {
     let merge = |value: Value| match template {
@@ -169,6 +173,57 @@ pub(super) fn apply_mapping_entry_template(
             return Ok(value);
         }
     }
+    // When every declared value type names a user class where the Mapping was
+    // declared, an alias of one included, those classes decide. An amending
+    // module's own `class Step` is not the `Step` that an imported
+    // `typealias S = Step` names, though the alias expands to that name here.
+    let declared_classes = value_type_names
+        .iter()
+        .map(|name| {
+            let name = mapping_value_type_base(name);
+            type_defaults
+                .iter()
+                .find_map(|(declared, value)| match value {
+                    Value::Object(_, Some(source))
+                        if declared == name && source.kind == ObjectKind::Class =>
+                    {
+                        let identity = source.type_identity.as_ref()?;
+                        let class = source.type_name.as_deref()?;
+                        (!identity.starts_with("pkl:")).then_some((identity, class, name))
+                    }
+                    _ => None,
+                })
+        })
+        .collect::<Option<Vec<_>>>();
+    if let Some(classes) = declared_classes.filter(|classes| !classes.is_empty())
+        && let Some(actual_identity) = &value_src.type_identity
+    {
+        // A class value carries its class's identity, but it is a `Class`,
+        // not an instance of it.
+        if value_src.kind != ObjectKind::Class
+            && classes.iter().any(|(identity, ..)| {
+                actual_identity == *identity || value_src.parent_type_identities.contains(identity)
+            })
+        {
+            return Ok(value);
+        }
+        // pkl names a lone class with the module that declares it, and
+        // writes a union as it was declared.
+        let shown = match classes.as_slice() {
+            [(identity, class, _)] => {
+                super::classes::qualified_class_name(Some(identity.as_str()), class)
+            }
+            _ => classes
+                .iter()
+                .map(|(_, _, name)| *name)
+                .collect::<Vec<_>>()
+                .join(" | "),
+        };
+        return Err(Error::Eval(format!(
+            "Expected value of type `{shown}`, but got type `{}`.",
+            object_class_name(Some(value_src), None)
+        )));
+    }
     let allowed = expand_type_alias_names(value_type_names, scope)
         .into_iter()
         .map(|name| mapping_value_type_base(&name).to_string())
@@ -188,8 +243,42 @@ pub(super) fn apply_mapping_entry_template(
         .chain(value_src.parent_type_names.iter().cloned())
         .collect::<Vec<_>>();
     let chain = expand_type_alias_names(&chain, scope);
-    for candidate in &chain {
-        if allowed.iter().any(|name| type_names_match(name, candidate)) {
+    // The identity of the class a declared value type names, where the
+    // Mapping was declared: an amending module's own `class E` does not
+    // change what an imported `Mapping<String, E>` holds.
+    let declared_identity = |name: &str| {
+        type_defaults
+            .iter()
+            .find_map(|(declared, value)| match value {
+                Value::Object(_, Some(source))
+                    if declared == name && source.type_name.is_some() =>
+                {
+                    source.type_identity.clone()
+                }
+                _ => None,
+            })
+    };
+    for name in &allowed {
+        // A declared class is matched by identity, as a declared property
+        // is: `Previous.EnvRegistry` is not `Current.EnvRegistry`, although
+        // both classes are named `EnvRegistry`. A type with no declared class,
+        // or a value that carries no identity, is compared by name.
+        if let Some(actual) = &value_src.type_identity
+            && let Some(expected) = declared_identity(name)
+        {
+            // A class value carries its class's identity, but it is a
+            // `Class`, not an instance of it.
+            if value_src.kind != ObjectKind::Class
+                && (*actual == expected || value_src.parent_type_identities.contains(&expected))
+            {
+                return Ok(value);
+            }
+            continue;
+        }
+        if chain
+            .iter()
+            .any(|candidate| type_names_match(name, candidate))
+        {
             return Ok(value);
         }
     }
@@ -198,23 +287,32 @@ pub(super) fn apply_mapping_entry_template(
     // imported qualified alias, a generic collection type) stays lenient.
     let all_known = allowed.iter().all(|name| {
         is_object_incompatible_type_name(name)
+            || declared_identity(name).is_some()
             || matches!(
                 resolve_dotted(scope, name),
                 Some(Value::Object(_, Some(src))) if src.type_name.is_some()
             )
     });
     if all_known {
+        // pkl names a lone class with the module that declares it, and
+        // writes a union as it was declared.
+        let qualify = allowed.len() == 1;
         let shown = allowed
             .iter()
             .map(|name| match declared_class(name) {
                 Some(source) => source.type_name.clone().unwrap_or_else(|| name.clone()),
-                None => name.clone(),
+                None => match declared_identity(name) {
+                    Some(identity) if qualify && !identity.starts_with("pkl:") => {
+                        super::classes::qualified_class_name(Some(&identity), name)
+                    }
+                    _ => name.clone(),
+                },
             })
             .collect::<Vec<_>>();
         return Err(Error::Eval(format!(
             "Expected value of type `{}`, but got type `{}`.",
             shown.join(" | "),
-            actual
+            object_class_name(Some(value_src), None)
         )));
     }
     Ok(value)
@@ -352,20 +450,34 @@ pub(super) fn select_mapping_type_default<'a>(
     best.or_else(|| type_defaults.first())
 }
 
+/// The value type default that `new type_name { ... }` in a typed Mapping
+/// builds on. A default of another class never qualifies, even one with the
+/// same name: `new Current.EnvRegistry {}` must not become a
+/// `Previous.EnvRegistry` because both classes are named `EnvRegistry`.
 pub(super) fn select_mapping_type_default_for_new<'a>(
     type_defaults: &'a [(String, Value)],
     type_name: &str,
+    scope: &Scope,
 ) -> Option<&'a (String, Value)> {
-    type_defaults
-        .iter()
+    let new_identity = match resolve_dotted(scope, type_name) {
+        Some(Value::Object(_, Some(src))) if src.kind == ObjectKind::Class => {
+            src.type_identity.clone()
+        }
+        _ => None,
+    };
+    let same_class = |value: &Value| match (&new_identity, value) {
+        (Some(expected), Value::Object(_, Some(src))) => src
+            .type_identity
+            .as_ref()
+            .is_none_or(|identity| identity == expected),
+        _ => true,
+    };
+    let type_defaults = || type_defaults.iter().filter(|(_, value)| same_class(value));
+    type_defaults()
         .find(|(name, _)| name == type_name)
+        .or_else(|| type_defaults().find(|(name, _)| type_names_match(name, type_name)))
         .or_else(|| {
-            type_defaults
-                .iter()
-                .find(|(name, _)| type_names_match(name, type_name))
-        })
-        .or_else(|| {
-            type_defaults.iter().find(|(_, value)| {
+            type_defaults().find(|(_, value)| {
                 matches!(
                     value,
                     Value::Object(_, Some(src))
@@ -1182,10 +1294,12 @@ impl Evaluator {
                     let type_default = match val_expr {
                         Expr::ObjectBody(body) => select_mapping_type_default(type_defaults, body)
                             .map(|(name, value)| (Some(name.as_str()), value)),
-                        Expr::New(Some(type_name), _, _) => {
-                            select_mapping_type_default_for_new(type_defaults, type_name)
-                                .map(|(name, value)| (Some(name.as_str()), value))
-                        }
+                        Expr::New(Some(type_name), _, _) => select_mapping_type_default_for_new(
+                            type_defaults,
+                            type_name,
+                            entry_scope,
+                        )
+                        .map(|(name, value)| (Some(name.as_str()), value)),
                         Expr::New(None, _, _) => None,
                         _ => type_defaults
                             .first()
@@ -1333,6 +1447,7 @@ impl Evaluator {
                                 default_template.map(|(_, template)| template),
                                 val,
                                 value_type_names,
+                                type_defaults,
                                 entry_scope,
                             )?
                         };
