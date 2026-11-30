@@ -70,8 +70,8 @@ jobs:
       - run: cargo msrv verify
       - name: Test the reqwest-only HTTP backend on the MSRV
         run: |
-          rustup toolchain install 1.88.0 --profile minimal
-          cargo +1.88.0 test --no-default-features --features reqwest --test reqwest
+          rustup toolchain install 1.89.0 --profile minimal
+          cargo +1.89.0 test --no-default-features --features reqwest --test reqwest
   semver:
     runs-on: ubuntu-latest
     timeout-minutes: 10

@@ -2,7 +2,7 @@
 name        = "pklr"
 version     = "6.1.0"
 edition      = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 description = "Pure Rust pkl configuration language parser and evaluator"
 license     = "MIT"
 repository  = "https://github.com/jdx/pklr"
