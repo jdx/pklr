@@ -2,7 +2,7 @@
 communique = { version = "latest", minimum_release_age = "0s" }
 cargo-binstall = "latest"
 cargo-msrv = "latest"
-# hk.pkl amends a pinned hk package; the tool itself floats and is resolved by mise.lock.
+# hk.pkl loads its schema from the hk binary (hk:/Config.pkl); the tool floats and is resolved by mise.lock.
 hk = { version = "latest", minimum_release_age = "0s" }
 jactionlint = "latest"
 pkl = "0.33.1"
