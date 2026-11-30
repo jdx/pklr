@@ -50,7 +50,7 @@ pub(crate) enum FullDecoded {
 }
 
 /// Adapted from Rust's `flt2dec::decoder::decode`, specialized to `f64` so
-/// it remains usable on this crate's Rust 1.88 minimum version.
+/// it remains usable on this crate's minimum Rust version.
 pub(crate) fn decode_f64(value: f64) -> (bool, FullDecoded) {
     let negative = value.is_sign_negative();
     let bits = value.to_bits();
