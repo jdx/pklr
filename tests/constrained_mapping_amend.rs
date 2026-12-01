@@ -63,3 +63,17 @@ fn a_union_value_type_resolves_each_alternative() {
         serde_json::json!({"items": {"a": {"value": "hello"}}})
     );
 }
+
+#[test]
+fn a_constrained_value_type_resolves_its_class() {
+    let value = eval_with(
+        "constrained-value",
+        "module schema\n\nclass Item {\n  value: String\n}\n\nitems: Mapping<String, Item(true)>(!isEmpty)\n",
+        "amends \"schema.pkl\"\n\nitems {\n  [\"a\"] {\n    value = \"hello\"\n  }\n}\n",
+    )
+    .expect("evaluation failed");
+    assert_eq!(
+        value,
+        serde_json::json!({"items": {"a": {"value": "hello"}}})
+    );
+}

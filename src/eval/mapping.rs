@@ -737,7 +737,7 @@ pub(super) fn mapping_value_type_from_name(name: &str) -> Option<String> {
                 let value_type = inner[index + 1..].trim();
                 return Some(
                     value_type
-                        .split('<')
+                        .split(['<', '('])
                         .next()
                         .unwrap_or(value_type)
                         .trim_end_matches('?')
