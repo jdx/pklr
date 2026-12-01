@@ -184,10 +184,32 @@ impl Evaluator {
             let scoped = scope
                 .get(&prop.name)
                 .filter(|_| scope.vars.contains_key(prop.name.as_ref()));
+            // A constrained Mapping without a default of its own
+            // (`items: Mapping<K, V>(!isEmpty)`) has no value here: its empty
+            // default fails the constraint until an amendment fills it. The
+            // body amends that default, typed by the declaration, so its
+            // entries are built as `V`; the constraint is checked afterwards.
+            let constrained_mapping_default = match (&prop.type_ann, scoped) {
+                (Some(ty @ crate::parser::TypeExpr::Constrained(base, _, _)), None)
+                    if base
+                        .trim_start_matches('*')
+                        .trim_end_matches('?')
+                        .split('<')
+                        .next()
+                        == Some("Mapping") =>
+                {
+                    type_default_value(ty, scope).map(|mut default| {
+                        apply_mapping_type_annotation(&mut default, Some(ty), scope);
+                        default
+                    })
+                }
+                _ => None,
+            };
             let amendment_base = scoped
                 .filter(|value| !is_null_value(value))
                 .or(nullable_default.as_ref())
-                .or(scoped);
+                .or(scoped)
+                .or(constrained_mapping_default.as_ref());
             // A union without a `*` alternative has no default, so there is
             // nothing for the body to amend. A nullable one defaults to null,
             // and the Dynamic that amending null builds must itself satisfy
