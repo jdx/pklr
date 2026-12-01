@@ -700,8 +700,16 @@ pub(super) fn mapping_value_type_names(type_ann: &crate::parser::TypeExpr) -> Ve
         }
         TypeExpr::Nullable(inner) => return mapping_value_type_names(inner),
         TypeExpr::Constrained(base, _, _) => {
-            if let Some(value_type) = mapping_value_type_from_name(base) {
-                names.push(value_type);
+            // The base is type text. Parse it so a union value type is split
+            // into its alternatives, as for an unconstrained `Mapping`.
+            match crate::parser::parse_type_name(base.trim_start_matches('*').trim_end_matches('?'))
+            {
+                Ok(parsed @ TypeExpr::Generic(..)) => return mapping_value_type_names(&parsed),
+                _ => {
+                    if let Some(value_type) = mapping_value_type_from_name(base) {
+                        names.push(value_type);
+                    }
+                }
             }
         }
         _ => {}
