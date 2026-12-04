@@ -9263,3 +9263,12 @@ fn a_skipped_branch_local_does_not_fail_on_a_missing_property() {
     let read = src.replace("if (false) q else 3", "q");
     assert!(eval_fails(&read).contains("Cannot find property `missing`"));
 }
+
+#[test]
+fn a_reader_of_an_inherited_member_failing_its_check_fails_too() {
+    // Verified against pkl 0.33.1.
+    let src = "class S {\n  check: String = \"a\"\n  count: Int(check == \"a\") = 1\n  dep = count + 1\n}\n\
+               local s = new S { check = 5 }\n";
+    let error = eval_fails(&format!("{src}y = s.dep\n"));
+    assert!(error.contains("Expected value of type"), "{error}");
+}
