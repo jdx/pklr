@@ -514,6 +514,7 @@ impl Evaluator {
         args: &[Value],
         depth: usize,
     ) -> Result<Option<Value>> {
+        self.raise_failed_conversion(obj, method)?;
         self.raise_failed_members(obj, method)?;
         if let Some(result) = self.stdlib_method(obj, method, args, depth) {
             return result.map(Some);

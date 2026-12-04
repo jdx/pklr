@@ -885,6 +885,15 @@ impl Evaluator {
                 }
             }
             Expr::Let(name, val_expr, body_expr) => {
+                if let Some(local) = deferred_local(val_expr) {
+                    let mut child = scope.child();
+                    match self.eval_expr(local, scope, depth + 1) {
+                        Ok(val) => child.set(name, val),
+                        Err(Error::Eval(message)) => child.poison(name.as_str(), message),
+                        Err(error) => return Err(error),
+                    }
+                    return self.eval_expr(body_expr, &child, depth + 1);
+                }
                 let val = self.eval_expr(val_expr, scope, depth + 1)?;
                 // `_` binds nothing: the value is only checked.
                 if name == "_" {
@@ -1630,7 +1639,20 @@ fn class_property_error(source: Option<&ObjectSource>, field: &str) -> Option<St
 fn is_unbound_this_member(base: &Expr, this: &Value, field: &str, scope: &Scope) -> bool {
     matches!(this, Value::Object(members, _) if !members.contains_key(field))
         && is_this_expr(base, scope)
-        && scope.poison_of(field).is_none()
+        // A member that is waiting is poisoned as an undefined name.
+        && scope
+            .poison_of(field)
+            .is_none_or(|message| message.starts_with("undefined variable"))
+}
+
+/// The branch local a `let` binds, where it was made from one.
+fn deferred_local(value: &Expr) -> Option<&Expr> {
+    match value {
+        Expr::Call(callee, args) if matches!(&**callee, Expr::Ident(name) if name == super::amend::DEFERRED_LOCAL) => {
+            args.first()
+        }
+        _ => None,
+    }
 }
 
 fn is_this_expr(expr: &Expr, scope: &Scope) -> bool {
