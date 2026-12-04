@@ -685,7 +685,7 @@ pub(super) fn display_forced(value: &Value) -> String {
 /// resolve once a sibling or an enclosing local is declared, so it
 /// propagates to the retries of its body until the last one, which makes it a
 /// failed member.
-fn is_unresolved_name(message: &str) -> bool {
+pub(super) fn is_unresolved_name(message: &str) -> bool {
     message
         .strip_prefix("Cannot find property `")
         .and_then(|rest| rest.strip_suffix("`."))

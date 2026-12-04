@@ -888,8 +888,20 @@ impl Evaluator {
                 if let Some(local) = deferred_local(val_expr) {
                     let mut child = scope.child();
                     match self.eval_expr(local, scope, depth + 1) {
-                        Ok(val) => child.set(name, val),
-                        Err(Error::Eval(message)) => child.poison(name.as_str(), message),
+                        Ok(val) => {
+                            child.set(name, val);
+                            if is_this_expr(local, scope) {
+                                child.mark_this_alias(name.as_str());
+                            }
+                        }
+                        // A name that does not resolve may yet be bound, so the
+                        // whole read waits for it rather than keeping the error.
+                        Err(Error::Eval(message))
+                            if super::failed::is_deferrable_member_failure(&message)
+                                && !super::failed::is_unresolved_name(&message) =>
+                        {
+                            child.poison(name.as_str(), message);
+                        }
                         Err(error) => return Err(error),
                     }
                     return self.eval_expr(body_expr, &child, depth + 1);
@@ -1657,7 +1669,9 @@ fn deferred_local(value: &Expr) -> Option<&Expr> {
 
 fn is_this_expr(expr: &Expr, scope: &Scope) -> bool {
     matches!(expr, Expr::Ident(name)
-        if name == "this" || scope.visible_this_aliases().iter().any(|alias| **alias == **name))
+        if name == "this"
+            || scope.visible_this_aliases().iter().any(|alias| **alias == **name)
+            || scope.this_alias(name).is_some())
 }
 
 /// The failure of `this.field`, or of `field` read through a local alias of

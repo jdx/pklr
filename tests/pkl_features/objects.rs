@@ -8871,19 +8871,20 @@ fn imported_classes_naming_themselves_complete_through_a_symlinked_directory() {
 fn a_captured_this_alias_does_not_read_a_failed_local() {
     // A local is not a property of `this`, so its failure is not what the
     // read reports.
-    for read in ["t?.a", "this?.a"] {
+    for read in ["t.a", "this?.a"] {
         let src = format!(
             "local d = new Dynamic {{ local t = this; local a = throw(\"boom\"); x = 1; f = () -> {read}; r = f.apply() }}\ny = d.r\n"
         );
-        let error = Evaluator::new()
-            .eval_source(&src, std::path::Path::new("test.pkl"))
-            .err()
-            .map(|e| e.to_string());
-        assert!(
-            !error.as_deref().unwrap_or_default().contains("boom"),
-            "{src}: {error:?}"
-        );
+        let error = eval_fails(&src);
+        assert!(error.contains("Cannot find property `a`"), "{src}: {error}");
+        assert!(!error.contains("boom"), "{src}: {error}");
     }
+}
+
+#[test]
+fn a_branch_local_waits_for_a_member_defined_later() {
+    let src = "local base = new Dynamic { a = null }\nlocal y = (base) { when (true) { local q = later; a = () -> q }; later = 1 }\nz = y.a.apply()\n";
+    assert_eq!(eval(src)["z"], serde_json::json!(1));
 }
 
 #[test]
@@ -8944,4 +8945,26 @@ fn member_lambdas_see_one_another_as_rebound() {
 fn a_null_safe_read_of_this_waits_for_a_later_member() {
     let src = "local d = new Dynamic { this?.m; m = 1 }\ny = d[0]\n";
     assert_eq!(eval(src)["y"], serde_json::json!(1));
+}
+
+#[test]
+fn a_lambda_reads_the_failure_of_a_module_member_through_this() {
+    for read in ["this.a", "this?.a"] {
+        let src =
+            format!("hidden a = throw(\"boom\")\nhidden f = () -> {read}\ny = f.apply() ?? 2\n");
+        assert!(eval_fails(&src).contains("boom"), "{src}");
+    }
+}
+
+#[test]
+fn a_generator_body_reads_the_failure_of_a_receiver_member() {
+    let src = "local d = new Dynamic { a = throw(\"boom\"); when (true) { b = this.a }; c = 1 }\ny = d.c\n";
+    assert_eq!(eval(src)["y"], serde_json::json!(1));
+    assert!(eval_fails(&src.replace("d.c", "d.b")).contains("boom"));
+}
+
+#[test]
+fn super_decides_a_later_condition_where_it_is_written() {
+    let src = "local base = new Dynamic { b = 1; a = b }\nlocal f = (flag) -> (base) { when (flag) { a = 7 } }\nlocal m = f.apply(false)\ny = (m) { b = 5; a = super.a }\n";
+    assert_eq!(eval(src)["y"]["a"], serde_json::json!(5));
 }
