@@ -822,18 +822,13 @@ impl Evaluator {
                         Entry::Property(Arc::new(failed_property(prop, message)));
                 }
             }
-            let result =
+            let replayed =
                 self.eval_amended_object(base_map, &failing_base, &failing, current_scope, depth)?;
-            let written: Vec<Entry> = base_entries
-                .iter()
-                .chain(written_overlay)
-                .cloned()
-                .collect();
             return Ok(restore_assignments(
-                result,
-                &written,
+                replayed,
+                &result,
+                base_map,
                 &mistyped_overrides,
-                current_scope,
             ));
         }
         // An amendment that now gives a member its value ends its earlier
@@ -3267,53 +3262,68 @@ fn failed_property(prop: &Property, message: &str) -> Property {
     prop
 }
 
-/// Put back into the source of `value` the assignments of `overlay` that were
-/// replaced by their failures, so that a later amendment evaluates them again.
+/// The binding a restored body amendment reads the value it amends from.
+const RESTORED_BASE: &str = "#restored-base";
+
+/// Put back into the source of `value` the assignments that `written` records
+/// where `value` has their failures, so that a later amendment evaluates them
+/// again.
 fn restore_assignments(
     value: Value,
-    overlay: &[Entry],
+    written: &Value,
+    base_map: &ObjectMap,
     failures: &IndexMap<Name, String>,
-    scope: &Scope,
 ) -> Value {
     let Value::Object(map, Some(mut source)) = value else {
         return value;
     };
-    for entry in Arc::make_mut(&mut Arc::make_mut(&mut source).entries) {
+    let Value::Object(_, Some(written)) = written else {
+        return Value::Object(map, Some(source));
+    };
+    let restored = Arc::make_mut(&mut source);
+    let mut scopes = restored.entry_scopes.clone();
+    scopes.resize(restored.entries.len(), None);
+    for (index, entry) in Arc::make_mut(&mut restored.entries).iter_mut().enumerate() {
         let Entry::Property(prop) = entry else {
             continue;
         };
-        let replaced = failures.get(prop.name.as_ref()).is_some_and(|failure| {
+        let name = prop.name.clone();
+        let replaced = failures.get(name.as_ref()).is_some_and(|failure| {
             matches!(&prop.value, Some(Expr::Throw(message))
                 if matches!(&**message, Expr::String(message) if **message == **failure))
         });
         if !replaced {
             continue;
         }
-        // A body amends what the assignments before it gave the member.
-        let written = overlay
+        // The assignment as the amendment recorded it before it failed, with
+        // the type it declares and the scope it was written in.
+        if let Some(at) = written
+            .entries
             .iter()
-            .filter_map(|entry| assignment(entry, &prop.name))
-            .fold(None, |earlier: Option<Arc<Property>>, next| {
-                let next = Arc::new(next.clone());
-                Some(match earlier {
-                    Some(earlier) if next.value.is_none() => {
-                        compose_amended_object(&earlier, &next, None, scope)
-                    }
-                    Some(earlier) if next.type_ann.is_none() => Arc::new(Property {
-                        type_ann: earlier.type_ann.clone(),
-                        ..(*next).clone()
-                    }),
-                    _ => next,
-                })
+            .rposition(|entry| assignment(entry, &name).is_some())
+        {
+            *entry = written.entries[at].clone();
+            scopes[index] = written.entry_scopes.get(at).cloned().flatten();
+        }
+        // A body alone amends the value the member had, which carries the
+        // bindings it was made with.
+        if let Entry::Property(prop) = entry
+            && prop.value.is_none()
+            && let Some(body) = &prop.body
+            && let Some(base) = base_map.get(name.as_ref())
+        {
+            let base = Expr::TemplateLocals(
+                LocalBindings(Arc::new(vec![(Arc::from(RESTORED_BASE), base.clone())])),
+                Box::new(Expr::Ident(RESTORED_BASE.to_string())),
+            );
+            let overlay = Expr::ObjectBody(body.clone());
+            *prop = Arc::new(Property {
+                value: Some(Expr::Binop(BinOp::Add, Box::new(base), Box::new(overlay))),
+                body: None,
+                ..(**prop).clone()
             });
-        if let Some(written) = written {
-            let mut restored = Property::clone(prop);
-            restored.value = written.value.clone();
-            restored.body = written.body.clone();
-            // The member keeps its declared type, which the failure dropped.
-            restored.type_ann = written.type_ann.clone().or(restored.type_ann);
-            *prop = Arc::new(restored);
         }
     }
+    restored.entry_scopes = scopes;
     Value::Object(map, Some(source))
 }
