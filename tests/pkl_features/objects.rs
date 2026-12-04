@@ -8992,3 +8992,13 @@ fn a_nested_generator_does_not_read_a_value_a_failure_replaced() {
     let src = "local base = new Dynamic { a = 1 }\ny = ((base) { when (true) { a = throw(\"boom\"); when (true) { b = this.a } } }).b\n";
     assert!(eval_fails(src).contains("boom"));
 }
+
+#[test]
+fn a_skipped_branch_local_does_not_fail_on_a_missing_property() {
+    // Verified against pkl 0.33.1.
+    let src = "local base = new Dynamic { a = 0 }\n\
+               y = (base) {\n  when (true) {\n    local q = new Dynamic {}.missing\n    a = if (false) q else 3\n  }\n}\n";
+    assert_eq!(eval(src)["y"]["a"], 3);
+    let read = src.replace("if (false) q else 3", "q");
+    assert!(eval_fails(&read).contains("Cannot find property `missing`"));
+}
