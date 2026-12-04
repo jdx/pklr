@@ -616,6 +616,12 @@ impl ListValue {
         }
     }
 
+    /// Puts in place of the function at `index` the same one with other
+    /// bindings, which changes nothing else about the list.
+    pub(crate) fn replace_function(&mut self, index: usize, function: Value) {
+        Arc::make_mut(&mut self.items)[index] = function;
+    }
+
     pub(crate) fn layers(&self) -> Option<&Arc<ListLayers>> {
         self.layers.as_ref()
     }

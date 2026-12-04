@@ -9850,3 +9850,13 @@ fn a_function_element_may_recurse_through_this() {
         assert_eq!(eval(&src)["y"], expected, "{src}");
     }
 }
+
+#[test]
+fn a_function_element_of_another_listing_keeps_its_own() {
+    // Verified against pkl 0.33.1.
+    let src = "local a = new Listing { () -> this[1]; 1 }\n\
+               local b = new Listing { () -> this[1].apply(); a[0] }\n\
+               y = b[0].apply()\nz = b[1].apply()\n";
+    let result = eval(src);
+    assert_eq!((&result["y"], &result["z"]), (&1.into(), &1.into()));
+}
