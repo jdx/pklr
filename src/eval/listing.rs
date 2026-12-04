@@ -476,14 +476,20 @@ impl Evaluator {
         this_kind: ListKind,
         depth: usize,
     ) -> Result<()> {
-        // One may call another, which has to be made first: the later ones
-        // go first, and each pass reaches one call further back.
-        for _ in 0..functions.len().min(MAX_FUNCTION_PASSES) {
-            for (position, expr, scope) in functions.iter_mut().rev() {
-                scope.set(
-                    "this",
-                    Value::List(ListValue::new(this_kind, items.to_vec())),
-                );
+        // Each keeps where the others are, so that a call reaches them as
+        // made here (see `LISTING_FUNCTIONS`).
+        let positions = functions
+            .iter()
+            .map(|(position, ..)| Value::Int(*position as i64))
+            .collect::<Vec<_>>();
+        let positions = Value::List(ListValue::new(ListKind::List, positions));
+        // Twice: the first makes ones that carry the positions, which the
+        // `this` of the second then holds.
+        for _ in 0..2 {
+            let this = Value::List(ListValue::new(this_kind, items.to_vec()));
+            for (position, expr, scope) in functions.iter_mut() {
+                scope.set("this", this.clone());
+                scope.set(LISTING_FUNCTIONS, positions.clone());
                 let element = self.eval_expr(expr, scope, depth + 1);
                 items[*position] = self.defer_member_error(element)?;
             }
@@ -491,9 +497,6 @@ impl Evaluator {
         Ok(())
     }
 }
-
-/// How many calls between function elements are followed back.
-const MAX_FUNCTION_PASSES: usize = 8;
 
 /// The scope binding of a listing's `default`: a `Lambda`, or `Null`.
 pub(super) const LISTING_DEFAULT: &str = "\0listing_default";

@@ -22,6 +22,35 @@ pub(super) const ALIAS_FAILURES: &str = "\0pklr:alias-failures";
 /// is its `this` and is complete.
 pub(super) const CONSTRAINED_VALUE: &str = "\0pklr:constrained-value";
 
+/// Bound with a function that is a listing element: the positions of the
+/// elements that are such functions (see `refreshed_listing_this`).
+pub(super) const LISTING_FUNCTIONS: &str = "\0pklr:listing-functions";
+
+/// The `this` a call of a function element sees. Each function element in it is
+/// made to see that `this` too, so that calling one from another reaches the
+/// whole listing again, however deep.
+fn refreshed_listing_this(captured: &ScopeMap) -> Option<Value> {
+    let marker = captured.get(LISTING_FUNCTIONS)?;
+    let (Value::List(positions), Some(this @ Value::List(list))) = (marker, captured.get("this"))
+    else {
+        return None;
+    };
+    let mut items = list.to_vec();
+    for position in positions.iter() {
+        let Value::Int(position) = position else {
+            continue;
+        };
+        let Some(Value::Lambda(.., env)) = items.get_mut(*position as usize) else {
+            continue;
+        };
+        // A listing built inside the function has its own elements.
+        if env.get(LISTING_FUNCTIONS) == Some(marker) {
+            Arc::make_mut(env).insert("this".into(), this.clone());
+        }
+    }
+    Some(Value::List(ListValue::new(list.kind(), items)))
+}
+
 /// Bound in the scope of a generator body, whose `this` is its receiver.
 pub(super) const RECEIVER_THIS: &str = "\0pklr:receiver-this";
 
@@ -213,7 +242,11 @@ impl Scope {
                 }
             }
         }
-        scope.child()
+        let mut call = scope.child();
+        if let Some(this) = refreshed_listing_this(captured) {
+            call.set("this", this);
+        }
+        call
     }
 
     /// Record in `captured`, the bindings a function captures from this scope,

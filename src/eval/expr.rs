@@ -156,6 +156,10 @@ impl Evaluator {
                 // The captured `this` lacks its failed members, whose errors
                 // the scope holds.
                 if names.contains("this") {
+                    // A function element reaches the listing again when called.
+                    if let Some(positions) = scope.get(LISTING_FUNCTIONS) {
+                        captured.insert(nm(LISTING_FUNCTIONS), positions.clone());
+                    }
                     // A `this` that is a value under a constraint stays complete.
                     if let Some(value) = scope.get(CONSTRAINED_VALUE) {
                         captured.insert(nm(CONSTRAINED_VALUE), value.clone());

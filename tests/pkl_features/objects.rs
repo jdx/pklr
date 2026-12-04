@@ -9815,3 +9815,38 @@ fn a_function_in_a_constraint_reads_the_complete_map() {
         assert_eq!(eval(&src)["y"], true, "{src}");
     }
 }
+
+#[test]
+fn a_function_element_may_recurse_through_this() {
+    // Verified against pkl 0.33.1.
+    for (body, read, expected) in [
+        (
+            "(n) -> if (n == 0) 7 else this[0].apply(n - 1)",
+            "l[0].apply(30)",
+            7,
+        ),
+        (
+            "(n) -> if (n == 0) 7 else this[1].apply(n - 1); (n) -> if (n == 0) 8 else this[0].apply(n - 1)",
+            "l[0].apply(25)",
+            8,
+        ),
+        (
+            "(n) -> if (n == 0) 7 else let (t = this) t.toList()[0].apply(n - 1)",
+            "l[0].apply(12)",
+            7,
+        ),
+        (
+            "() -> new Listing { () -> this[1]; 3 }[0].apply() + this[1]; 4",
+            "l[0].apply()",
+            7,
+        ),
+        (
+            "(n) -> List(1).map((x) -> if (n == 0) this[1] else this[0].apply(n - x))[0]; 9",
+            "l[0].apply(20)",
+            9,
+        ),
+    ] {
+        let src = format!("local l = new Listing {{ {body} }}\ny = {read}\n");
+        assert_eq!(eval(&src)["y"], expected, "{src}");
+    }
+}
