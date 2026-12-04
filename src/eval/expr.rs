@@ -169,7 +169,8 @@ impl Evaluator {
                     }
                 }
                 // So does an object captured through a `local` naming `this`.
-                for name in &refs {
+                let mut by_alias = ObjectMap::default();
+                for name in refs.iter().filter(|_| scope.has_this_aliases()) {
                     if shadows.contains(name) {
                         continue;
                     }
@@ -184,11 +185,11 @@ impl Evaluator {
                     // An alias of the captured `this` stays one in the
                     // lambda, even with no failed member.
                     if captured_before || !failures.is_empty() || scope.alias_is_this(name) {
-                        captured.insert(
-                            nm(format!("{ALIAS_FAILURES}{name}")),
-                            Value::Object(Arc::new(failures), None),
-                        );
+                        by_alias.insert(name.clone(), Value::Object(Arc::new(failures), None));
                     }
+                }
+                if !by_alias.is_empty() {
+                    captured.insert(nm(ALIAS_FAILURES), Value::Object(Arc::new(by_alias), None));
                 }
                 let captured = Arc::new(captured);
                 self.register_lambda_guard(&captured);
