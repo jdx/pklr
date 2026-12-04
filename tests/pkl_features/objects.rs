@@ -8939,3 +8939,82 @@ fn imported_classes_naming_themselves_complete_through_a_symlinked_directory() {
     let json = pklr::eval_to_json(&dir.join("link/main.pkl")).unwrap();
     assert_eq!(json["n"]["children"][0][0]["s"], "d");
 }
+
+#[test]
+fn a_captured_this_alias_does_not_read_a_failed_local() {
+    // A local is not a property of `this`, so its failure is not what the
+    // read reports.
+    for read in ["t?.a", "this?.a"] {
+        let src = format!(
+            "local d = new Dynamic {{ local t = this; local a = throw(\"boom\"); x = 1; f = () -> {read}; r = f.apply() }}\ny = d.r\n"
+        );
+        let error = Evaluator::new()
+            .eval_source(&src, std::path::Path::new("test.pkl"))
+            .err()
+            .map(|e| e.to_string());
+        assert!(
+            !error.as_deref().unwrap_or_default().contains("boom"),
+            "{src}: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn this_does_not_read_the_inherited_value_of_a_member_a_generator_fails() {
+    let error = eval_fails(
+        "local base = new Dynamic { a = 2 }\nlocal d = (base) { when (true) { a = throw(\"boom\"); c = this.a } }\ny = d.c\n",
+    );
+    assert!(error.contains("boom"), "{error}");
+}
+
+#[test]
+fn super_skips_only_a_generator_that_assigned_the_member() {
+    for generator in [
+        "when (false) { local q = 7; a = q }",
+        "when (true) { local a = 9 }",
+    ] {
+        let src = format!(
+            "local base = new Dynamic {{ b = 1; a = b }}\nlocal m = (base) {{ {generator} }}\ny = (m) {{ b = 5; a = super.a }}\n"
+        );
+        assert_eq!(
+            eval(&src)["y"],
+            serde_json::json!({"a": 5, "b": 5}),
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn replacing_an_entry_discards_a_generated_amendment_of_it() {
+    let src = "local base = new Dynamic { [\"a\"] = new Dynamic { x = 1 } }\nlocal m = (base) { when (true) { [\"a\"] { x = 7 } } }\ny = (m) { [\"a\"] = new Dynamic { x = 5 } }\n";
+    assert_eq!(eval(src)["y"]["a"], serde_json::json!({"x": 5}));
+}
+
+#[test]
+fn a_branch_local_that_fails_raises_only_where_read() {
+    let src = "local base = new Dynamic { a = 0 }\ny = (base) { when (true) { local q = throw(\"boom\"); a = if (false) q else 3 } }\n";
+    assert_eq!(eval(src)["y"]["a"], serde_json::json!(3));
+}
+
+#[test]
+fn a_nested_branch_local_does_not_hide_a_later_assignment() {
+    let src = "local base = new Dynamic { a = 2; b = 0 }\ny = ((base) { when (true) { when (true) { local a = 9; b = 1 }; a = 3 } }).a\n";
+    assert_eq!(eval(src)["y"], serde_json::json!(3));
+}
+
+#[test]
+fn member_lambdas_see_one_another_as_rebound() {
+    for body in [
+        "f = () -> this.g.apply(); g = () -> this.m; m = 1",
+        "g = () -> this.m; f = () -> this.g.apply(); m = 1",
+    ] {
+        let src = format!("local d = new Dynamic {{ {body} }}\ny = d.f.apply()\n");
+        assert_eq!(eval(&src)["y"], serde_json::json!(1), "{src}");
+    }
+}
+
+#[test]
+fn a_null_safe_read_of_this_waits_for_a_later_member() {
+    let src = "local d = new Dynamic { this?.m; m = 1 }\ny = d[0]\n";
+    assert_eq!(eval(src)["y"], serde_json::json!(1));
+}
