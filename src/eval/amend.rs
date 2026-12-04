@@ -5,7 +5,7 @@ use super::*;
 use crate::parser::TypeExpr;
 
 /// What every undefined-property message ends with.
-const UNDEFINED_SUFFIX: &str = "but its value is undefined.";
+pub(super) const UNDEFINED_SUFFIX: &str = "but its value is undefined.";
 
 impl Evaluator {
     /// Rewrite assignments of untyped `new` on an instance to amend the
@@ -763,6 +763,35 @@ impl Evaluator {
             poisoned.extend(type_failures);
             source.poisoned_members = Some(Arc::new(poisoned));
             result = Value::Object(map, Some(Arc::new(source)));
+        }
+        // A `Dynamic` made from a typed object has no body that would fail
+        // again, so a failed member it keeps lasts until something assigns it.
+        if base_source.kind == ObjectKind::Dynamic
+            && let Some(failed) = &base_source.poisoned_members
+            && let Value::Object(map, Some(source)) = &mut result
+        {
+            let kept: Vec<_> = failed
+                .iter()
+                .filter(|(name, _)| {
+                    !map.contains_key(&***name)
+                        && !overlay_assigned_properties.contains(name.as_ref())
+                })
+                .collect();
+            if !kept.is_empty() {
+                let source = Arc::make_mut(source);
+                let mut poisoned = source
+                    .poisoned_members
+                    .as_deref()
+                    .cloned()
+                    .unwrap_or_default();
+                for (name, member) in kept {
+                    self.rendered_member_failed |= member.rendered;
+                    poisoned
+                        .entry(name.clone())
+                        .or_insert_with(|| member.clone());
+                }
+                source.poisoned_members = Some(Arc::new(poisoned));
+            }
         }
         // Amending an object preserves its class identity (so `is Foo` and
         // output converters still match). eval_entries does not know the base

@@ -25,6 +25,13 @@ fn is_member_failure(error: &Error) -> bool {
     }
 }
 
+/// Whether `message` is a failure that a member of a class instance can keep
+/// until it is read. A name or property that was not found may be declared by
+/// the time the body around it is evaluated again, so it propagates.
+pub(super) fn is_deferrable_member_failure(message: &str) -> bool {
+    is_member_failure(&Error::Eval(message.to_string())) && !message.starts_with("Cannot find ")
+}
+
 /// The members of `value` that a read of the whole collection raises, as the
 /// first failed one.
 fn failed_member(value: &Value) -> Option<&Arc<str>> {
@@ -184,11 +191,7 @@ pub(super) fn same_storage(a: &Value, b: &Value) -> bool {
 
 /// The first failed member anywhere inside `value`. A collection met again
 /// through another path is not walked twice.
-fn deep_failed<'v>(
-    value: &'v Value,
-    depth: usize,
-    seen: &mut HashSet<usize>,
-) -> Option<&'v Arc<str>> {
+fn deep_failed<'v>(value: &'v Value, depth: usize, seen: &mut HashSet<usize>) -> Option<&'v str> {
     if depth > 64 {
         return None;
     }
@@ -205,6 +208,16 @@ fn deep_failed<'v>(
         Value::Object(map, source) => {
             if !seen.insert(Arc::as_ptr(map) as *const () as usize) {
                 return None;
+            }
+            // A failed member of a class instance, which reading every member
+            // raises. A class declaration's members are only its defaults.
+            if let Some(member) = source
+                .as_ref()
+                .filter(|source| source.kind != ObjectKind::Class)
+                .and_then(|source| source.poisoned_members.as_ref())
+                .and_then(|members| members.values().find(|member| member.rendered))
+            {
+                return Some(&member.message);
             }
             map.values()
                 .chain(source.iter().flat_map(|source| source.elements.iter()))

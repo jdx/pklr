@@ -1,0 +1,166 @@
+//! A class member that fails to evaluate is an error only when it is read, as
+//! in pkl: an amendment may change what it reads first.
+
+use serde_json::json;
+
+fn eval(src: &str) -> pklr::Result<serde_json::Value> {
+    let dir = std::env::temp_dir().join(format!(
+        "pklr_lazy_class_members_{}_{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("test.pkl");
+    std::fs::write(&path, src).unwrap();
+    let result = pklr::eval_to_json(&path);
+    std::fs::remove_dir_all(&dir).unwrap();
+    result
+}
+
+#[track_caller]
+fn assert_fails(src: &str, message: &str) {
+    match eval(src) {
+        Ok(value) => panic!("expected `{message}`, got {value}\n{src}"),
+        Err(error) => assert!(error.to_string().contains(message), "{error}\n{src}"),
+    }
+}
+
+const REQUIRED: &str = r#"
+open class Step { check: String? }
+class S extends Step {
+  hidden scheme: String
+  check = "echo \(scheme)"
+}
+local x = new S {}
+"#;
+
+const UNDEFINED: &str = "Tried to read property `scheme` but its value is undefined.";
+
+#[test]
+fn required_property_is_reported_through_converters() {
+    for converter in [
+        "(s) -> s.toDynamic()",
+        "(s) -> s.toMap()",
+        "(s) -> new Dynamic { kind = \"step\"; ...s.toMap().mapValues((_, v) -> v).toDynamic() }",
+    ] {
+        assert_fails(
+            &format!(
+                "{REQUIRED}y = x\noutput {{ renderer {{ converters {{ [Step] = {converter} }} }} }}\n"
+            ),
+            UNDEFINED,
+        );
+    }
+}
+
+#[test]
+fn converting_an_object_keeps_its_failed_members() {
+    for read in [
+        "x.toMap()",
+        "x.toDynamic()",
+        "x.toDynamic().check",
+        "x.toDynamic().toMap().keys",
+        "(x.toDynamic()) { extra = 1 }",
+        "new Dynamic { ...x.toDynamic() }",
+    ] {
+        assert_fails(&format!("{REQUIRED}y = {read}\n"), UNDEFINED);
+    }
+}
+
+#[test]
+fn converted_dynamic_can_replace_a_failed_member() {
+    let value = eval(&format!(
+        "{REQUIRED}y = (x.toDynamic()) {{ check = \"ok\" }}\n"
+    ))
+    .unwrap();
+    assert_eq!(value, json!({"y": {"check": "ok"}}));
+}
+
+const THROWS: &str = r#"
+open class Step { check: String? }
+class S extends Step {
+  hidden scheme: String?
+  check = "echo \(scheme ?? throw("set scheme"))"
+}
+"#;
+
+#[test]
+fn amending_an_instance_that_throws_evaluates_late() {
+    for src in [
+        "y = new S { scheme = \"ok\" }",
+        "y = (new S {}) { scheme = \"ok\" }",
+        "local x = new S {}\ny = (x) { scheme = \"ok\" }",
+        "local x: S = new {}\ny = (x) { scheme = \"ok\" }",
+        "y = (new S {}) { check = \"echo ok\" }",
+    ] {
+        let value = eval(&format!("{THROWS}{src}\n")).unwrap();
+        assert_eq!(value, json!({"y": {"check": "echo ok"}}), "{src}");
+    }
+}
+
+#[test]
+fn instance_that_throws_fails_when_the_member_is_read() {
+    for read in [
+        "new S {}",
+        "new S {}.check",
+        "new Listing { new S {} }",
+        "new S {}.toString()",
+        "\"\\(new S {})\"",
+        "new S {} == new S { scheme = \"ok\" }",
+        "new S {}.getProperty(\"check\")",
+        "Set(new S {})",
+        "new JsonRenderer {}.renderValue(new S {})",
+    ] {
+        assert_fails(&format!("{THROWS}y = {read}\n"), "set scheme");
+    }
+}
+
+#[test]
+fn members_that_are_not_read_do_not_fail() {
+    let value = eval(
+        r#"
+class S {
+  n = 0
+  hidden h = throw("never")
+  check = if (n == 0) throw("boom") else "ok"
+}
+local x = new S {}
+a = x.n
+b = x.hasProperty("check")
+"#,
+    )
+    .unwrap();
+    assert_eq!(value, json!({"a": 0, "b": true}));
+}
+
+#[test]
+fn subclass_member_that_throws_can_be_amended() {
+    let value = eval(
+        r#"
+open class A { n = 1; check = "a" }
+class B extends A {
+  check = if (n == 1) throw("b") else "b\(n)"
+  quoted = "<\(check)>"
+}
+y = new B { n = 2 }
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        value,
+        json!({"y": {"n": 2, "check": "b2", "quoted": "<b2>"}})
+    );
+}
+
+#[test]
+fn null_coalescing_short_circuits() {
+    let value = eval(
+        r#"
+local s: String? = "ok"
+a = s ?? throw("no")
+b = "ok" ?? throw("no")
+c = s.toUpperCase() ?? throw("no")
+"#,
+    )
+    .unwrap();
+    assert_eq!(value, json!({"a": "ok", "b": "ok", "c": "OK"}));
+}

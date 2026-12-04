@@ -1,5 +1,6 @@
 //! Evaluating expressions.
 
+use super::members::has_rendered_poisoned_members;
 use super::*;
 
 impl Evaluator {
@@ -1063,7 +1064,16 @@ impl Evaluator {
         }
 
         let l = self.eval_expr(left, scope, depth + 1)?;
+        // `??` short-circuits too: `x ?? throw("...")` only throws for null.
+        if matches!(op, BinOp::NullCoalesce) && !is_null_value(&l) {
+            return Ok(l);
+        }
         let r = self.eval_expr(right, scope, depth + 1)?;
+        // Comparing two objects reads all their members.
+        if matches!(op, BinOp::Eq | BinOp::Ne) {
+            self.raise_deep_failed(&l)?;
+            self.raise_deep_failed(&r)?;
+        }
         match op {
             BinOp::Pipe => {
                 // x |> f  is equivalent to  f(x)
@@ -1162,10 +1172,19 @@ pub(super) fn eval_simple_expr(
                         .and_then(|r| stdlib::logical_right(*op, &l, &r).map(Value::Bool)),
                 );
             }
+            if matches!(op, BinOp::NullCoalesce) && !is_null_value(&l) {
+                return Some(Ok(l));
+            }
             let r = match eval_simple_expr(right, scope, depth + 1, max_depth)? {
                 Ok(r) => r,
                 Err(error) => return Some(Err(error)),
             };
+            // The evaluator raises the error of a failed member being compared.
+            if matches!(op, BinOp::Eq | BinOp::Ne)
+                && (has_rendered_poisoned_members(&l) || has_rendered_poisoned_members(&r))
+            {
+                return None;
+            }
             apply_binop(*op, l, r)
         }
         _ => return None,

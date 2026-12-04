@@ -450,6 +450,13 @@ impl Evaluator {
             {
                 return Ok(to_pkl_string(&result));
             }
+            // Pkl evaluates every member to print an object; one that has no
+            // value is shown as undefined, and any other failure is raised.
+            if let Some((_, member)) = super::members::rendered_poisoned_members(source.as_deref())
+                .find(|(_, member)| !member.message.ends_with(super::amend::UNDEFINED_SUFFIX))
+            {
+                return Err(Error::Eval(member.message.clone()));
+            }
         }
         Ok(to_pkl_string(value))
     }
