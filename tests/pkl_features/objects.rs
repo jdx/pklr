@@ -9505,3 +9505,13 @@ fn emptiness_checks_read_no_values() {
         serde_json::json!({"a": true, "b": false, "c": true})
     );
 }
+
+#[test]
+fn a_skipped_branch_local_does_not_fail_on_a_missing_property() {
+    // Verified against pkl 0.33.1.
+    let src = "local base = new Dynamic { a = 0 }\n\
+               y = (base) {\n  when (true) {\n    local q = new Dynamic {}.missing\n    a = if (false) q else 3\n  }\n}\n";
+    assert_eq!(eval(src)["y"]["a"], 3);
+    let read = src.replace("if (false) q else 3", "q");
+    assert!(eval_fails(&read).contains("Cannot find property `missing`"));
+}
