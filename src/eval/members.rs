@@ -17,7 +17,7 @@ impl Evaluator {
         }
         let branch = match self.eval_expr(
             &generator.condition,
-            scope.header_for(&generator.condition),
+            &scope.header_for(&generator.condition),
             depth,
         ) {
             Ok(Value::Bool(true)) => Some(&generator.body),
@@ -261,7 +261,7 @@ impl Evaluator {
             crate::stack::limit_hit();
             return Err(Error::Eval("maximum recursion depth exceeded".into()));
         }
-        let scope = scope.open_body();
+        let scope = scope.rewalk_body();
         for entry in entries {
             match entry {
                 // Locals are values, not members. Evaluating a local that
@@ -274,11 +274,11 @@ impl Evaluator {
                     keys.insert(prop.name.as_ref().into(), ());
                 }
                 Entry::DynProperty(key, _) => {
-                    let key = self.eval_expr(key, scope.header_for(key), depth + 1)?;
+                    let key = self.eval_expr(key, &scope.header_for(key), depth + 1)?;
                     keys.insert(value_to_key(&key)?, ());
                 }
                 Entry::Spread(expr) => {
-                    let value = self.eval_expr(expr, scope.header_for(expr), depth + 1)?;
+                    let value = self.eval_expr(expr, &scope.header_for(expr), depth + 1)?;
                     check_iterable(&value)?;
                     if let Value::Object(map, _) = value {
                         keys.extend(map.keys().map(|key| (key.clone(), ())));
@@ -287,7 +287,7 @@ impl Evaluator {
                 Entry::ForGenerator(generator) => {
                     let collection = self.eval_expr(
                         &generator.collection,
-                        scope.header_for(&generator.collection),
+                        &scope.header_for(&generator.collection),
                         depth + 1,
                     )?;
                     for (key, value) in collection_to_items(collection)? {
@@ -305,7 +305,7 @@ impl Evaluator {
                 Entry::WhenGenerator(generator) => {
                     let condition = self.eval_expr(
                         &generator.condition,
-                        scope.header_for(&generator.condition),
+                        &scope.header_for(&generator.condition),
                         depth + 1,
                     )?;
                     let selected = if expect_bool(&condition)? {
@@ -336,12 +336,12 @@ impl Evaluator {
             crate::stack::limit_hit();
             return Err(Error::Eval("maximum recursion depth exceeded".into()));
         }
-        let scope = scope.open_body();
+        let scope = scope.rewalk_body();
         for entry in entries {
             match entry {
                 Entry::Elem(_) => *length += 1,
                 Entry::DynProperty(index, _) => {
-                    let index = self.eval_expr(index, scope.header_for(index), depth + 1)?;
+                    let index = self.eval_expr(index, &scope.header_for(index), depth + 1)?;
                     if let Value::Int(index) = index
                         && usize::try_from(index).ok() == Some(*length)
                     {
@@ -352,13 +352,13 @@ impl Evaluator {
                 // reads super.length while counting would re-enter this walk.
                 Entry::Property(prop) if has_modifier(&prop.modifiers, Modifier::Local) => {}
                 Entry::Spread(expr) => {
-                    let value = self.eval_expr(expr, scope.header_for(expr), depth + 1)?;
+                    let value = self.eval_expr(expr, &scope.header_for(expr), depth + 1)?;
                     *length += listing_spread_values(value)?.len();
                 }
                 Entry::ForGenerator(generator) => {
                     let collection = self.eval_expr(
                         &generator.collection,
-                        scope.header_for(&generator.collection),
+                        &scope.header_for(&generator.collection),
                         depth + 1,
                     )?;
                     for (key, value) in collection_to_items(collection)? {
@@ -376,7 +376,7 @@ impl Evaluator {
                 Entry::WhenGenerator(generator) => {
                     let condition = self.eval_expr(
                         &generator.condition,
-                        scope.header_for(&generator.condition),
+                        &scope.header_for(&generator.condition),
                         depth + 1,
                     )?;
                     let selected = if expect_bool(&condition)? {

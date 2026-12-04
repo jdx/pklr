@@ -1311,7 +1311,7 @@ impl Evaluator {
                     &cx.entry_owners,
                     cx.own_body_scope(),
                 );
-                let val = self.eval_expr(expr, active_scope.header_for(expr), cx.depth)?;
+                let val = self.eval_expr(expr, &active_scope.header_for(expr), cx.depth)?;
                 check_iterable(&val)?;
                 // A spread copies every member, so it reads them all. The
                 // elements an amendment inherits are not read.
@@ -1391,7 +1391,7 @@ impl Evaluator {
                 );
                 let collection = self.eval_expr(
                     &fgen.collection,
-                    active_scope.header_for(&fgen.collection),
+                    &active_scope.header_for(&fgen.collection),
                     cx.depth,
                 )?;
                 let items = collection_to_items(collection)?;
@@ -1448,7 +1448,7 @@ impl Evaluator {
                 );
                 let cond = self.eval_expr(
                     &wgen.condition,
-                    condition_scope.header_for(&wgen.condition),
+                    &condition_scope.header_for(&wgen.condition),
                     cx.depth,
                 )?;
                 // From here a failure is in the body, which may read a later
@@ -1761,7 +1761,7 @@ impl Evaluator {
             &cx.entry_owners,
             cx.own_body_scope(),
         );
-        let key_scope = active_scope.header_for(key_expr);
+        let key_scope = &active_scope.header_for(key_expr);
         let class_key = self.class_key_of(key_expr, key_scope);
         let key = class_key
             .is_none()
