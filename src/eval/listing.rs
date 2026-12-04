@@ -377,7 +377,12 @@ impl Evaluator {
                         &listing_scope.header_for(&generator.collection),
                         depth + 1,
                     )?;
+                    // A later iteration may replace what an earlier one reads.
                     let later = replaced_after(&replaced, at, outer_replaced);
+                    let later = later
+                        .into_iter()
+                        .chain(replaced_by(&replaced, at))
+                        .collect::<Vec<_>>();
                     for (key, value) in collection_to_items(collection)? {
                         let mut iter_scope = listing_scope.child();
                         iter_scope.set(&generator.val_var, value.clone());
@@ -443,6 +448,8 @@ impl Evaluator {
         let mut recovered = true;
         while recovered && !waiting.is_empty() {
             recovered = false;
+            // A waiting element may call a function among them.
+            self.bind_functions(&mut functions, items, this_kind, depth)?;
             for (position, expr, mut elem_scope) in std::mem::take(&mut waiting) {
                 let mut snapshot = items.clone();
                 snapshot.resize(total_len.max(items.len()), Value::Null);
@@ -456,19 +463,37 @@ impl Evaluator {
                 }
             }
         }
-        // A function reads `this` when applied, so it sees every element.
-        // Making it again has no other effect.
-        for (position, expr, mut elem_scope) in functions {
-            elem_scope.set(
-                "this",
-                Value::List(ListValue::new(this_kind, items.clone())),
-            );
-            let element = self.eval_expr(&expr, &elem_scope, depth + 1);
-            items[position] = self.defer_member_error(element)?;
+        self.bind_functions(&mut functions, items, this_kind, depth)?;
+        Ok(())
+    }
+
+    /// Makes each function element again, with `this` as `items` now are.
+    /// Making one has no other effect.
+    fn bind_functions(
+        &mut self,
+        functions: &mut [(usize, Expr, Scope)],
+        items: &mut [Value],
+        this_kind: ListKind,
+        depth: usize,
+    ) -> Result<()> {
+        // One may call another, which has to be made first: the later ones
+        // go first, and each pass reaches one call further back.
+        for _ in 0..functions.len().min(MAX_FUNCTION_PASSES) {
+            for (position, expr, scope) in functions.iter_mut().rev() {
+                scope.set(
+                    "this",
+                    Value::List(ListValue::new(this_kind, items.to_vec())),
+                );
+                let element = self.eval_expr(expr, scope, depth + 1);
+                items[*position] = self.defer_member_error(element)?;
+            }
         }
         Ok(())
     }
 }
+
+/// How many calls between function elements are followed back.
+const MAX_FUNCTION_PASSES: usize = 8;
 
 /// The scope binding of a listing's `default`: a `Lambda`, or `Null`.
 pub(super) const LISTING_DEFAULT: &str = "\0listing_default";
@@ -515,6 +540,12 @@ fn replaced_after(replaced: &[(usize, usize)], at: usize, outer: &[usize]) -> Ve
     here.map(|(_, index)| *index)
         .chain(outer.iter().copied())
         .collect()
+}
+
+/// The indexes entry `at` itself replaces.
+fn replaced_by(replaced: &[(usize, usize)], at: usize) -> impl Iterator<Item = usize> + '_ {
+    let own = replaced.iter().filter(move |(entry, _)| *entry == at);
+    own.map(|(_, index)| *index)
 }
 
 /// Whether `entry` is a generator that replaces elements by index.
