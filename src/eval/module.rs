@@ -2220,6 +2220,9 @@ impl Evaluator {
                             Err(Error::Eval(message)) => {
                                 scope.set_member_poison(name, Some(message.clone()));
                                 scope.declare_poisoned(name.clone(), message.clone());
+                                if !class_mods.contains(&Modifier::Local) {
+                                    scope.record_this_failure(name, &message);
+                                }
                                 failed.insert(name, message);
                                 failed_indices.insert(index);
                             }
@@ -2345,6 +2348,9 @@ impl Evaluator {
                             }
                             Err(Error::Eval(message)) => {
                                 scope.declare_poisoned(prop.name.clone(), message.clone());
+                                if !has_modifier(&prop.modifiers, Modifier::Local) {
+                                    scope.record_this_failure(&prop.name, &message);
+                                }
                                 failed.insert(&prop.name, message);
                                 failed_indices.insert(index);
                                 continue;

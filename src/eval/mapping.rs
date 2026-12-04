@@ -1469,6 +1469,7 @@ impl Evaluator {
                 Entry::Spread(e) => {
                     let val = self.eval_expr(e, &entry_scope, depth + 1)?;
                     check_iterable(&val)?;
+                    self.raise_failed_spread(&val)?;
                     if let Value::List(items) = &val
                         && !(items.kind() == ListKind::Dynamic && items.is_empty())
                     {

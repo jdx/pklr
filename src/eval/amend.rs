@@ -126,6 +126,7 @@ impl Evaluator {
             );
         }
         check_stale_class_read(base_map, base_source, overlay_entries, current_scope)?;
+        let written_overlay = overlay_entries;
         let lifted = lift_when_overrides(&base_source.entries, overlay_entries);
         let overlay_entries = lifted.as_deref().unwrap_or(overlay_entries);
         if let Some(value) = self.try_eval_simple_class_amendment(
@@ -725,6 +726,18 @@ impl Evaluator {
                     for (name, value) in map.iter() {
                         members.set_name(Arc::clone(name), value.clone());
                     }
+                    // A failed member has no value; the class default must
+                    // not stand in for it.
+                    if let Some(failed) = source
+                        .as_ref()
+                        .and_then(|source| source.poisoned_members.as_deref())
+                    {
+                        for (name, member) in failed {
+                            if !map.contains_key(&**name) {
+                                members.poison(name.clone(), member.message.clone());
+                            }
+                        }
+                    }
                 };
                 // The declaring scope supplies types and aliases; the final
                 // members of this instance win over its saved values.
@@ -744,12 +757,34 @@ impl Evaluator {
                 } else {
                     &eval_scope
                 };
-                if type_is_runtime_checkable(type_ann, check_scope)
-                    && !self.eval_type_check(value, type_ann, check_scope, depth + 1)?
-                {
-                    let message =
-                        self.type_mismatch_message(type_ann, value, Some(&prop.name), check_scope);
-                    if overlay_assigned_properties.contains(prop.name.as_ref()) {
+                if !type_is_runtime_checkable(type_ann, check_scope) {
+                    continue;
+                }
+                let failure = match self.eval_type_check(value, type_ann, check_scope, depth + 1) {
+                    Ok(true) => None,
+                    Ok(false) => Some(self.type_mismatch_message(
+                        type_ann,
+                        value,
+                        Some(&prop.name),
+                        check_scope,
+                    )),
+                    // A constraint that reads a failed member fails with it.
+                    Err(Error::Eval(message))
+                        if super::failed::is_deferrable_member_failure(&message) =>
+                    {
+                        Some(message)
+                    }
+                    Err(error) => return Err(error),
+                };
+                if let Some(message) = failure {
+                    // So does one an earlier amendment assigned, which
+                    // was put back to be evaluated again.
+                    if overlay_assigned_properties.contains(prop.name.as_ref())
+                        || base_source
+                            .poisoned_members
+                            .as_deref()
+                            .is_some_and(|failed| failed.contains_key(&*prop.name))
+                    {
                         mistyped_overrides.insert(prop.name.clone(), message);
                         continue;
                     }
@@ -767,8 +802,22 @@ impl Evaluator {
         // again with each mistyped assignment failing, so that the members
         // reading it fail with it.
         if !mistyped_overrides.is_empty() {
-            let failing = fail_mistyped_overrides(overlay_entries, &mistyped_overrides)?;
-            return self.eval_amended_object(base_map, base_source, &failing, current_scope, depth);
+            // The overlay as written is rewritten again, with the bindings its
+            // rewrite needs; an assignment only the rewritten one has, as
+            // from a `when`, is replaced there.
+            let only_rewritten = mistyped_overrides
+                .keys()
+                .any(|name| assigns(overlay_entries, name) && !assigns(written_overlay, name));
+            let overlay = if only_rewritten {
+                overlay_entries
+            } else {
+                written_overlay
+            };
+            let failing = fail_mistyped_overrides(overlay, base_entries, &mistyped_overrides)?;
+            let result =
+                self.eval_amended_object(base_map, base_source, &failing, current_scope, depth)?;
+            let written: Vec<Entry> = base_entries.iter().chain(overlay).cloned().collect();
+            return Ok(restore_assignments(result, &written, &mistyped_overrides));
         }
         // An amendment that now gives a member its value ends its earlier
         // undefined state.
@@ -1018,7 +1067,15 @@ impl Evaluator {
                 }
                 Err(error) => return Err(error),
             };
-            self.check_declared_property_type(&prop, &value, &type_scope, depth)?;
+            match self.check_declared_property_type(&prop, &value, &type_scope, depth) {
+                Ok(()) => {}
+                Err(Error::Eval(message))
+                    if super::failed::is_deferrable_member_failure(&message) =>
+                {
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            }
             map.insert(prop.name.clone(), value);
             entries[*index] = Entry::Property(Arc::new(prop));
             entry_scopes[*index] = Some(Arc::clone(&overlay_scope));
@@ -2706,7 +2763,11 @@ fn without_replaced_assignments(
                         has_modifier(&prop.modifiers, Modifier::Local)
                             || !properties.contains(&*prop.name)
                     }
-                    _ => literal_entry_key(entry).is_none_or(|key| !keys.contains_key(&key)),
+                    // A body amending the replaced entry goes with it.
+                    Entry::DynProperty(key, _) => {
+                        literal_key(key).is_none_or(|key| !keys.contains_key(&key))
+                    }
+                    _ => true,
                 })
                 .map(|entry| without_replaced_assignments(entry.clone(), properties, keys))
                 .collect(),
@@ -3018,6 +3079,10 @@ fn body_locals(body: &Body) -> impl Iterator<Item = &Arc<Property>> {
     })
 }
 
+/// Marks the value of a `let` made from a branch local: a failure in it is
+/// raised where the local is read, as the local's own would be.
+pub(super) const DEFERRED_LOCAL: &str = "\0local";
+
 /// `value` inside a `let` for each local of `body` it reads, directly or
 /// through another of them.
 fn with_branch_locals(body: &Body, mut value: Expr) -> Expr {
@@ -3031,7 +3096,10 @@ fn with_branch_locals(body: &Body, mut value: Expr) -> Expr {
             collect_expr_refs(bound, &mut refs, &HashSet::default());
             value = Expr::Let(
                 local.name.to_string(),
-                Box::new(bound.clone()),
+                Box::new(Expr::Call(
+                    Box::new(Expr::Ident(DEFERRED_LOCAL.into())),
+                    vec![bound.clone()],
+                )),
                 Box::new(value),
             );
         }
@@ -3082,7 +3150,9 @@ pub(super) fn when_mentions(generator: &crate::parser::WhenGenerator, name: &str
         .flatten()
         .flat_map(|body| body.iter())
         .any(|entry| match entry {
-            Entry::Property(prop) => &*prop.name == name,
+            Entry::Property(prop) => {
+                &*prop.name == name && !has_modifier(&prop.modifiers, Modifier::Local)
+            }
             Entry::WhenGenerator(nested) => when_mentions(nested, name),
             _ => false,
         })
@@ -3122,10 +3192,11 @@ impl super::analysis::Needle for MemberNames<'_> {
 /// generator, cannot be replaced, so its failure is raised now.
 fn fail_mistyped_overrides(
     overlay: &[Entry],
+    inherited: &[Entry],
     failures: &IndexMap<Name, String>,
 ) -> Result<Vec<Entry>> {
     let mut replaced = HashSet::default();
-    let entries = overlay
+    let mut entries: Vec<Entry> = overlay
         .iter()
         .map(|entry| match entry {
             Entry::Property(prop)
@@ -3136,17 +3207,86 @@ fn fail_mistyped_overrides(
                     return entry.clone();
                 };
                 replaced.insert(prop.name.clone());
-                let mut prop = Property::clone(prop);
-                prop.type_ann = None;
-                prop.body = None;
-                prop.value = Some(Expr::Throw(Box::new(Expr::String(message.as_str().into()))));
-                Entry::Property(Arc::new(prop))
+                Entry::Property(Arc::new(failed_property(prop, message)))
             }
             _ => entry.clone(),
         })
         .collect();
-    match failures.iter().find(|(name, _)| !replaced.contains(*name)) {
-        Some((_, message)) => Err(Error::Eval(message.clone())),
-        None => Ok(entries),
+    for (name, message) in failures {
+        if replaced.contains(name) {
+            continue;
+        }
+        let Some(prop) = inherited
+            .iter()
+            .rev()
+            .find_map(|entry| assignment(entry, name))
+        else {
+            return Err(Error::Eval(message.clone()));
+        };
+        entries.push(Entry::Property(Arc::new(failed_property(prop, message))));
     }
+    Ok(entries)
+}
+
+/// The property `entry` is, where it gives the member `name` a value.
+fn assignment<'a>(entry: &'a Entry, name: &str) -> Option<&'a Property> {
+    match entry {
+        Entry::Property(prop)
+            if &*prop.name == name
+                && !has_modifier(&prop.modifiers, Modifier::Local)
+                && (prop.value.is_some() || prop.body.is_some()) =>
+        {
+            Some(prop)
+        }
+        _ => None,
+    }
+}
+
+fn assigns(entries: &[Entry], name: &str) -> bool {
+    entries
+        .iter()
+        .any(|entry| assignment(entry, name).is_some())
+}
+
+fn failed_property(prop: &Property, message: &str) -> Property {
+    let mut prop = prop.clone();
+    prop.type_ann = None;
+    prop.body = None;
+    prop.value = Some(Expr::Throw(Box::new(Expr::String(message.into()))));
+    prop
+}
+
+/// Put back into the source of `value` the assignments of `overlay` that were
+/// replaced by their failures, so that a later amendment evaluates them again.
+fn restore_assignments(
+    value: Value,
+    overlay: &[Entry],
+    failures: &IndexMap<Name, String>,
+) -> Value {
+    let Value::Object(map, Some(mut source)) = value else {
+        return value;
+    };
+    for entry in Arc::make_mut(&mut Arc::make_mut(&mut source).entries) {
+        let Entry::Property(prop) = entry else {
+            continue;
+        };
+        let replaced = failures.get(prop.name.as_ref()).is_some_and(|failure| {
+            matches!(&prop.value, Some(Expr::Throw(message))
+                if matches!(&**message, Expr::String(message) if **message == **failure))
+        });
+        if !replaced {
+            continue;
+        }
+        let written = overlay
+            .iter()
+            .rev()
+            .find_map(|entry| assignment(entry, &prop.name));
+        if let Some(written) = written {
+            let mut restored = Property::clone(prop);
+            restored.value = written.value.clone();
+            restored.body = written.body.clone();
+            *prop = Arc::new(restored);
+        }
+    }
+    Value::Object(map, Some(source))
 }

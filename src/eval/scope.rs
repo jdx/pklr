@@ -515,8 +515,9 @@ impl Scope {
         self.set_this_failures(failures);
     }
 
-    /// Every error `this_member_poison` can report here, for a lambda to keep
-    /// with the `this` it captures.
+    /// The errors of the failed members of the object `this` names here, for a
+    /// lambda to keep with the `this` it captures. A failed `local` is no
+    /// member.
     pub(super) fn this_failures(&self) -> ObjectMap {
         let mut failures = if self.vars.contains_key("this") {
             ObjectMap::default()
@@ -528,11 +529,6 @@ impl Scope {
         };
         if let Some(Value::Object(recorded, _)) = self.vars.get(THIS_FAILURES) {
             failures.extend(recorded.iter().map(|(k, v)| (k.clone(), v.clone())));
-        }
-        for (name, message) in self.poisoned.iter() {
-            if !name.contains('.') && !message.starts_with("undefined variable") {
-                failures.insert((**name).into(), Value::String(message.as_str().into()));
-            }
         }
         failures
     }

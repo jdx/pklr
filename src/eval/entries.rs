@@ -624,8 +624,10 @@ impl Evaluator {
             );
             Arc::new(receiver)
         });
-        if receiver_members.is_some() {
+        if let Some(members) = receiver_members {
             child_scope.set(RECEIVER_THIS, Value::Bool(true));
+            // The receiver lacks its failed members; reading one raises.
+            child_scope.set_this_failures(members.failures());
         }
         let this_aliases = Vec::<Name>::new();
         // With `pkl:ref` in use, `this` of an instance body keeps the class it
@@ -658,7 +660,7 @@ impl Evaluator {
         // Generators and other output entries can also read one of those
         // deferred properties. Keep the whole entry for the same retry phase
         // instead of treating the temporary poison as its final error.
-        let mut failed_entries: Vec<(usize, String)> = Vec::new();
+        let mut failed_entries: Vec<FailedEntry> = Vec::new();
         // A const local may only read const members. Seed this with actual
         // inherited members, then add own and generated members as they bind.
         let mut non_const_members: HashSet<Name> = HashSet::default();
@@ -807,7 +809,13 @@ impl Evaluator {
                 Ok(()) => {}
                 Err(Error::Eval(message)) if rollback.is_some() && !st.failed_locals.is_empty() => {
                     st = rollback.expect("checked by the guard");
-                    failed_entries.push((entry_index, message));
+                    failed_entries.push(FailedEntry {
+                        index: entry_index,
+                        message,
+                        element: st.elements.len(),
+                        member: st.map.len(),
+                        done: false,
+                    });
                 }
                 Err(Error::Eval(_)) if deferrable && st.failed_iteration != usize::MAX => {
                     let resume = std::mem::take(&mut st.failed_iteration);
@@ -831,6 +839,11 @@ impl Evaluator {
             let added = st.elements.split_off(before);
             let at = position + inserted;
             inserted += added.len();
+            for failed in &mut failed_entries {
+                if failed.index > entry_index {
+                    failed.element += added.len();
+                }
+            }
             st.elements.splice(at..at, added);
         }
         // Retry non-property output entries only after ordinary properties
@@ -841,7 +854,10 @@ impl Evaluator {
         // Evaluate deferred local lambdas (function definitions) AFTER all
         // properties so they capture overridden values (late binding).
         self.bind_deferred_lambdas(&cx, &mut st)?;
-        self.rebind_member_lambdas(&cx, &mut st)?;
+        if self.rebind_member_lambdas(&cx, &mut st)? {
+            // The local ones may have captured a lambda from before.
+            self.bind_deferred_lambdas(&cx, &mut st)?;
+        }
         let hidden_aliases = unused_this_aliases
             .iter()
             // A binding of the same name made by this body shadows the alias.
@@ -1297,6 +1313,7 @@ impl Evaluator {
                 {
                     return Err(Error::Eval(member.message.clone()));
                 }
+                self.raise_failed_spread(&val)?;
                 match val {
                     Value::Object(m, source) => {
                         if let Some(inherited) = cx.inherited_source
@@ -1635,6 +1652,7 @@ impl Evaluator {
                     && super::failed::is_deferrable_member_failure(&message)
                 {
                     st.child_scope.record_this_failure(&prop.name, &message);
+                    forget_receiver_value(cx, st, &prop.name);
                 }
                 st.failed_properties.push((entry_index, message));
                 return Ok(());
@@ -2222,6 +2240,7 @@ impl Evaluator {
         // An operation that reads every member of a value looks for it.
         self.failed_seen |= rendered;
         st.child_scope.record_this_failure(&prop.name, &message);
+        forget_receiver_value(cx, st, &prop.name);
         st.map.shift_remove(&*prop.name);
         st.deferred_members
             .insert(prop.name.clone(), PoisonedMember { message, rendered });
@@ -2235,23 +2254,28 @@ impl Evaluator {
         &mut self,
         cx: &BodyContext<'a, '_>,
         st: &mut BodyState<'a>,
-        mut failed_entries: Vec<(usize, String)>,
+        mut failed_entries: Vec<FailedEntry>,
     ) -> Result<()> {
         while !failed_entries.is_empty() {
-            let mut retrying = std::mem::take(&mut failed_entries);
             let mut recovered_entry = false;
-            for (entry_index, _) in retrying.drain(..) {
+            for at in 0..failed_entries.len() {
+                let entry_index = failed_entries[at].index;
                 let entry = &cx.entries[entry_index];
                 let before = st.clone();
                 match self.eval_output_entry(cx, st, entry_index, entry) {
-                    Ok(()) => recovered_entry = true,
+                    Ok(()) => {
+                        recovered_entry = true;
+                        failed_entries[at].done = true;
+                        restore_places(st, &before, &mut failed_entries, at);
+                    }
                     Err(Error::Eval(message)) => {
                         *st = before;
-                        failed_entries.push((entry_index, message));
+                        failed_entries[at].message = message;
                     }
                     Err(error) => return Err(error),
                 }
             }
+            failed_entries.retain(|failed| !failed.done);
             if !recovered_entry {
                 // What still waits for a `local` never gets it, so an element
                 // or entry keeps its failure.
@@ -2259,19 +2283,21 @@ impl Evaluator {
                     st.retries_done = true;
                     continue;
                 }
-                return Err(Error::Eval(failed_entries[0].1.clone()));
+                return Err(Error::Eval(failed_entries[0].message.clone()));
             }
         }
         Ok(())
     }
 
     /// Bind again each lambda property that reads a member a later entry
-    /// bound: it captured the object as it was when it was written.
-    fn rebind_member_lambdas(&mut self, cx: &BodyContext, st: &mut BodyState) -> Result<()> {
+    /// bound, or another such lambda: it captured the object as it was when
+    /// it was written. Returns whether any was.
+    fn rebind_member_lambdas(&mut self, cx: &BodyContext, st: &mut BodyState) -> Result<bool> {
         let Some(last_bound) = st.member_entry_indices.values().copied().max() else {
-            return Ok(());
+            return Ok(false);
         };
-        for (entry_index, entry) in cx.entries.iter().enumerate().take(last_bound) {
+        let mut lambdas = Vec::new();
+        for (entry_index, entry) in cx.entries.iter().enumerate() {
             let Entry::Property(prop) = entry else {
                 continue;
             };
@@ -2287,17 +2313,39 @@ impl Evaluator {
             }
             let mut refs = HashSet::default();
             collect_expr_refs(expr, &mut refs, &HashSet::default());
-            let reads_later = refs.iter().any(|name| {
-                &**name == "this"
-                    || st.this_aliases.contains(name)
-                    || st
-                        .member_entry_indices
-                        .get(name)
-                        .is_some_and(|bound| *bound > entry_index)
-            });
-            if !reads_later {
-                continue;
+            let reads_later = entry_index < last_bound
+                && refs.iter().any(|name| {
+                    &**name == "this"
+                        || st.this_aliases.contains(name)
+                        || st
+                            .member_entry_indices
+                            .get(name)
+                            .is_some_and(|bound| *bound > entry_index)
+                });
+            lambdas.push((entry_index, prop, refs, reads_later));
+        }
+        let mut stale: Vec<bool> = lambdas.iter().map(|lambda| lambda.3).collect();
+        loop {
+            let mut grew = false;
+            for index in 0..lambdas.len() {
+                if !stale[index]
+                    && (0..lambdas.len()).any(|other| {
+                        stale[other] && lambdas[index].2.contains(&lambdas[other].1.name)
+                    })
+                {
+                    stale[index] = true;
+                    grew = true;
+                }
             }
+            if !grew {
+                break;
+            }
+        }
+        let stale: Vec<usize> = (0..lambdas.len()).filter(|index| stale[*index]).collect();
+        // Last to first reaches a lambda before those that read it from
+        // above; first to last, from below.
+        for &index in stale.iter().rev().chain(&stale) {
+            let (entry_index, prop) = (lambdas[index].0, lambdas[index].1);
             let active_scope = scope_for_object_entry(
                 entry_index,
                 &st.child_scope,
@@ -2330,7 +2378,7 @@ impl Evaluator {
                 st.this_source.as_ref(),
             );
         }
-        Ok(())
+        Ok(!stale.is_empty())
     }
 
     /// Bind the deferred local lambdas again, now that the properties are
@@ -2746,6 +2794,23 @@ pub(super) fn check_member_kinds(
     Ok(())
 }
 
+/// In a generator body, `this` is the receiver, whose value of a member the
+/// body fails to assign must not be read in its place.
+fn forget_receiver_value(cx: &BodyContext, st: &mut BodyState, name: &str) {
+    if cx.receiver_members.is_none() || !st.all_props.contains_key(name) {
+        return;
+    }
+    cx.entry_owners.release_this(&st.this_aliases);
+    release_this_aliases(&mut st.child_scope, &st.this_aliases);
+    Arc::make_mut(&mut st.all_props).shift_remove(name);
+    refresh_this_aliases(
+        &mut st.child_scope,
+        &st.this_aliases,
+        &st.all_props,
+        st.this_source.as_ref(),
+    );
+}
+
 /// The members a generator body's receiver holds so far: those of the object
 /// it is directly in, over those of any generator body enclosing that. The
 /// maps are borrowed rather than merged so nested generators copy nothing.
@@ -2766,6 +2831,22 @@ impl ReceiverMembers<'_> {
             Some(member) => Some(&member.message),
             None => self.outer.and_then(|outer| outer.failure(name)),
         }
+    }
+
+    /// The errors of the failed members, as `Scope::set_this_failures` takes
+    /// them.
+    fn failures(&self) -> ObjectMap {
+        let mut failures = self.outer.map_or_else(ObjectMap::default, Self::failures);
+        failures.retain(|name, _| !self.own.contains_key(name));
+        for (name, member) in self.failed {
+            if !self.own.contains_key(&**name) {
+                failures.insert(
+                    Arc::from(&**name),
+                    Value::String(member.message.as_str().into()),
+                );
+            }
+        }
+        failures
     }
 
     fn get(&self, name: &str) -> Option<&Value> {
@@ -3036,5 +3117,37 @@ fn drop_hidden_generated_members(map: &mut ObjectMap, generated: &ObjectMap, bas
         if hidden {
             map.shift_remove(key);
         }
+    }
+}
+
+/// An output entry that failed while a `local` was pending, and where its
+/// elements and members belong.
+struct FailedEntry {
+    index: usize,
+    message: String,
+    element: usize,
+    member: usize,
+    done: bool,
+}
+
+/// Move what the entry `failed[at]` added, since `before`, to where the entry
+/// was written, and the places of the entries after it along.
+fn restore_places(st: &mut BodyState, before: &BodyState, failed: &mut [FailedEntry], at: usize) {
+    let (index, element, member) = (failed[at].index, failed[at].element, failed[at].member);
+    let elements = st.elements.len().saturating_sub(before.elements.len());
+    if elements > 0 {
+        let added = st.elements.split_off(before.elements.len());
+        let element = element.min(st.elements.len());
+        st.elements.splice(element..element, added);
+    }
+    let members = st.map.len().saturating_sub(before.map.len());
+    for offset in 0..members {
+        let from = before.map.len() + offset;
+        let to = (member + offset).min(from);
+        st.map.move_index(from, to);
+    }
+    for later in failed.iter_mut().filter(|later| later.index > index) {
+        later.element += elements;
+        later.member += members;
     }
 }

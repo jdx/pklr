@@ -280,6 +280,7 @@ impl Evaluator {
                 }
                 Entry::Spread(expr) => {
                     let value = self.eval_expr(expr, &listing_scope, depth + 1)?;
+                    self.raise_failed_spread(&value)?;
                     items.extend(listing_spread_values(value)?.iter().cloned());
                 }
                 Entry::ForGenerator(generator) => {
