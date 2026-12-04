@@ -649,7 +649,11 @@ fn type_default_value_seen(
                 // A marked alternative (`*A`) takes its default from what `A`
                 // aliases.
                 let base = name.trim_start_matches('*');
-                match alias_of(scope, base) {
+                // A marked generic or nullable type is not a quoted alias
+                // spelled the same.
+                let lookalike =
+                    name.starts_with('*') && (base.contains('<') || base.ends_with('?'));
+                match alias_of(scope, base).filter(|_| !lookalike) {
                     Some(alias) => {
                         if seen.iter().any(|seen| seen == base) {
                             break None;
@@ -2954,40 +2958,63 @@ pub(super) fn undefined_property_message(name: &str) -> String {
 /// and abstract classes are recognised, so a type this cannot resolve is never
 /// reported as lacking one.
 pub(super) fn type_lacks_default(ty: &crate::parser::TypeExpr, scope: &Scope) -> bool {
-    lacks_default(ty, scope, 0)
+    lacks_default(ty, scope, &mut Vec::new())
 }
 
 /// [`type_lacks_default`], having followed `aliases` type aliases.
-fn lacks_default(ty: &crate::parser::TypeExpr, scope: &Scope, aliases: usize) -> bool {
+fn lacks_default(ty: &crate::parser::TypeExpr, scope: &Scope, seen: &mut Vec<String>) -> bool {
     use crate::parser::TypeExpr;
-    let named = |name: &str| {
-        let name = name.trim_start_matches('*');
-        // A quoted alias or class may be named like a nullable or a generic
-        // type.
-        let literal = alias_of(scope, name);
-        let quoted = literal.is_some()
-            || matches!(scope.get(name), Some(Value::Object(_, Some(source)))
-                if source.kind == ObjectKind::Class);
-        // A nullable type defaults to null.
-        if !quoted && name.ends_with('?') {
-            return false;
-        }
-        let base = if quoted {
-            name
-        } else {
-            name.split('<').next().unwrap_or(name)
-        };
-        match literal.or_else(|| alias_of(scope, base)) {
-            // The bound stops an alias that names itself, which `pkl` rejects.
-            Some(alias) => aliases >= 1024 || lacks_default(alias, scope, aliases + 1),
-            None => match resolve_dotted(scope, base) {
-                // A class declared in scope shadows the built-in of its name.
-                Some(Value::Object(_, Some(source))) if source.kind == ObjectKind::Class => {
-                    source.is_abstract
+    let mut named = |name: &str| {
+        let mark = seen.len();
+        let mut name = name;
+        // A chain of plain aliases is followed in a loop, not by recursion.
+        let lacks = loop {
+            // A marked alternative is read as it is written, not as a quoted name.
+            let marked = name.starts_with('*');
+            let bare = name.trim_start_matches('*');
+            // A quoted alias or class may be named like a nullable or a generic
+            // type.
+            let literal = alias_of(scope, bare).filter(|_| !marked);
+            let quoted = !marked
+                && (literal.is_some()
+                    || matches!(scope.get(bare), Some(Value::Object(_, Some(source)))
+                    if source.kind == ObjectKind::Class));
+            // A nullable type defaults to null.
+            if !quoted && bare.ends_with('?') {
+                break false;
+            }
+            let base = if quoted {
+                bare
+            } else {
+                bare.split('<').next().unwrap_or(bare)
+            };
+            match literal.or_else(|| alias_of(scope, base)) {
+                Some(alias) => {
+                    // An alias that names itself, which `pkl` rejects, has no default.
+                    if seen.iter().any(|seen| seen == base) {
+                        break true;
+                    }
+                    seen.push(base.to_string());
+                    match alias {
+                        TypeExpr::Named(next) => name = next,
+                        other => break lacks_default(other, scope, seen),
+                    }
                 }
-                _ => is_builtin_without_default(base),
-            },
-        }
+                None => {
+                    break match resolve_dotted(scope, base) {
+                        // A class declared in scope shadows the built-in of its name.
+                        Some(Value::Object(_, Some(source)))
+                            if source.kind == ObjectKind::Class =>
+                        {
+                            source.is_abstract
+                        }
+                        _ => is_builtin_without_default(base),
+                    };
+                }
+            }
+        };
+        seen.truncate(mark);
+        lacks
     };
     match ty {
         TypeExpr::Named(name) | TypeExpr::Constrained(name, _, BaseForm::Text) => named(name),

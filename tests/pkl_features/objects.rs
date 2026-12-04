@@ -9442,3 +9442,15 @@ fn a_quoted_type_name_keeps_its_default_and_a_checked_map_is_complete() {
         serde_json::json!({"a": 1})
     );
 }
+
+#[test]
+fn a_marked_alternative_is_not_read_as_a_quoted_name() {
+    assert_eq!(
+        eval(
+            "typealias `List<String>` = Duration\nclass Z { x: *List<String>|Int }\ny = new Z {}.x\n"
+        )["y"],
+        serde_json::json!([])
+    );
+    let error = eval_fails("typealias A = B\ntypealias B = A\nclass Z { x: A }\ny = new Z {}.x\n");
+    assert!(!error.is_empty());
+}
