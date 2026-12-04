@@ -8871,7 +8871,7 @@ fn imported_classes_naming_themselves_complete_through_a_symlinked_directory() {
 fn a_captured_this_alias_does_not_read_a_failed_local() {
     // A local is not a property of `this`, so its failure is not what the
     // read reports.
-    for read in ["t.a", "this?.a"] {
+    for read in ["t.a", "t?.a", "this?.a"] {
         let src = format!(
             "local d = new Dynamic {{ local t = this; local a = throw(\"boom\"); x = 1; f = () -> {read}; r = f.apply() }}\ny = d.r\n"
         );
@@ -8879,6 +8879,24 @@ fn a_captured_this_alias_does_not_read_a_failed_local() {
         assert!(error.contains("Cannot find property `a`"), "{src}: {error}");
         assert!(!error.contains("boom"), "{src}: {error}");
     }
+}
+
+#[test]
+fn a_captured_this_alias_does_not_read_a_missing_property_as_null() {
+    for body in [
+        "f = () -> t?.missing; r = f.apply()",
+        "f = () -> () -> t?.missing; r = f.apply().apply()",
+    ] {
+        let src = format!("local d = new Dynamic {{ local t = this; x = 1; {body} }}\ny = d.r\n");
+        let error = eval_fails(&src);
+        assert!(
+            error.contains("Cannot find property `missing`"),
+            "{src}: {error}"
+        );
+    }
+    // The alias still reads what the object has.
+    let src = "local d = new Dynamic { local t = this; x = 1; f = () -> () -> () -> t?.x }\ny = d.f.apply().apply().apply()\n";
+    assert_eq!(eval(src)["y"], serde_json::json!(1));
 }
 
 #[test]
