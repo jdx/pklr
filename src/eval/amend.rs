@@ -777,6 +777,8 @@ impl Evaluator {
                 .iter()
                 .filter(|(name, _)| {
                     !map.contains_key(&***name)
+                        // A body evaluated again may now give it a value.
+                        && !source.evaluated_properties.contains(*name)
                         // A `local` of the same name overrides nothing.
                         && !overlay_entries.iter().any(|entry| {
                             matches!(entry, Entry::Property(prop)
@@ -973,9 +975,16 @@ impl Evaluator {
             if has_modifier(&base_prop.modifiers, Modifier::Hidden) {
                 prop.modifiers.push(Modifier::Hidden);
             }
-            let value = self
-                .eval_property(&prop, current_scope, depth)?
-                .expect("valued overlay properties evaluate to a value");
+            let value = match self.eval_property(&prop, current_scope, depth) {
+                Ok(value) => value.expect("valued overlay properties evaluate to a value"),
+                // The full evaluation keeps the failure on the member.
+                Err(Error::Eval(message))
+                    if super::failed::is_deferrable_member_failure(&message) =>
+                {
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            };
             self.check_declared_property_type(&prop, &value, &type_scope, depth)?;
             map.insert(prop.name.clone(), value);
             entries[*index] = Entry::Property(Arc::new(prop));

@@ -2110,6 +2110,11 @@ pub(super) fn merge_values(base: Value, overlay: Value) -> Value {
     match (base, overlay) {
         (Value::Object(mut b, base_src), Value::Object(o, overlay_src)) => {
             let b_map = Arc::make_mut(&mut b);
+            let had_failed = [&base_src, &overlay_src].into_iter().any(|source| {
+                source
+                    .as_ref()
+                    .is_some_and(|source| source.poisoned_members.is_some())
+            });
             for (k, v) in o.iter() {
                 let storage_key = b_map
                     .get_key_value(k)
@@ -2128,6 +2133,11 @@ pub(super) fn merge_values(base: Value, overlay: Value) -> Value {
                     b_map.insert(storage_key, v.clone());
                 }
             }
+            let failed = if had_failed {
+                merge_failed_members(b_map, base_src.as_deref(), &o, overlay_src.as_deref())
+            } else {
+                None
+            };
             // Keep the base's source (entries/scope for late binding), but when it
             // carries no class identity, inherit the overlay's. This preserves a
             // concrete value's type when it is merged onto a typeless default
@@ -2144,10 +2154,41 @@ pub(super) fn merge_values(base: Value, overlay: Value) -> Value {
                 (Some(b), _) => Some(b),
                 (None, o) => o,
             };
+            let src = match src {
+                Some(src) if had_failed => {
+                    let mut src = Arc::unwrap_or_clone(src);
+                    src.poisoned_members = failed;
+                    Some(Arc::new(src))
+                }
+                src => src,
+            };
             as_instance(Value::Object(b, src))
         }
         (_, overlay) => overlay,
     }
+}
+
+/// The failed members of an object made by laying `overlay` over a base: the
+/// base's that the overlay does not redefine, and the overlay's own, which are
+/// removed from `merged`.
+pub(super) fn merge_failed_members(
+    merged: &mut ObjectMap,
+    base: Option<&ObjectSource>,
+    overlay: &ObjectMap,
+    overlay_source: Option<&ObjectSource>,
+) -> Option<Arc<IndexMap<Name, PoisonedMember>>> {
+    let mut failed = base
+        .and_then(|source| source.poisoned_members.as_deref())
+        .cloned()
+        .unwrap_or_default();
+    failed.retain(|name, _| !overlay.contains_key(&**name));
+    if let Some(own) = overlay_source.and_then(|source| source.poisoned_members.as_deref()) {
+        for (name, member) in own {
+            merged.shift_remove(&**name);
+            failed.insert(name.clone(), member.clone());
+        }
+    }
+    (!failed.is_empty()).then(|| Arc::new(failed))
 }
 
 /// Classes and type aliases of `pkl:base`, and the keyword types, that a type
@@ -2922,12 +2963,8 @@ pub(super) fn type_lacks_default(ty: &crate::parser::TypeExpr, scope: &Scope) ->
     match ty {
         TypeExpr::Named(name) => primitive(name, scope),
         TypeExpr::Constrained(name, _, BaseForm::Text) => primitive(name, scope),
-        TypeExpr::Union(variants) => variants.iter().all(|variant| match variant {
-            TypeExpr::Named(name) => {
-                primitive(name, scope) || string_literal_type_value(name).is_some()
-            }
-            _ => false,
-        }),
+        // A union without a `*` alternative has no default.
+        TypeExpr::Union(variants) => !variants.iter().any(is_default_type),
         _ => false,
     }
 }

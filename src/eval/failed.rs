@@ -25,8 +25,8 @@ fn is_member_failure(error: &Error) -> bool {
     }
 }
 
-/// Whether `message` is a failure that a member of a class instance can keep
-/// until it is read. A name or property that was not found may be declared by
+/// Whether `message` is a failure that a member of an object can keep until it
+/// is read. A name or property that was not found may be declared by
 /// the time the body around it is evaluated again, so it propagates.
 pub(super) fn is_deferrable_member_failure(message: &str) -> bool {
     is_member_failure(&Error::Eval(message.to_string())) && !message.starts_with("Cannot find ")

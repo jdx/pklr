@@ -669,6 +669,13 @@ impl Evaluator {
                 output_value_is_explicit = output_has_explicit_value(&output);
             }
         }
+        // Rendering reads these, and the object lacks one that failed.
+        if let Value::Object(_, source) = &output
+            && let Some((_, member)) = super::members::rendered_poisoned_members(source.as_deref())
+                .find(|(name, _)| matches!(&***name, "text" | "bytes" | "renderer" | "value"))
+        {
+            return Err(Error::Eval(member.message.clone()));
+        }
         self.output_sets_value = output_value_is_explicit;
         self.module_output = Some(output);
         Ok(())

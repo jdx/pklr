@@ -160,6 +160,14 @@ impl Evaluator {
                 if names.contains(NAMES_A_TYPE) || names.contains("module") {
                     scope.capture_identities(&mut captured);
                 }
+                // The captured `this` lacks its failed members, whose errors
+                // the scope holds.
+                if names.contains("this") {
+                    let failures = scope.this_failures();
+                    if !failures.is_empty() {
+                        captured.insert(nm(THIS_FAILURES), Value::Object(Arc::new(failures), None));
+                    }
+                }
                 let captured = Arc::new(captured);
                 self.register_lambda_guard(&captured);
                 Ok(Value::Lambda(Arc::clone(params), captured_body, captured))
@@ -214,7 +222,10 @@ impl Evaluator {
                     ))),
                     _ if has_elements => {
                         let object = self.eval_entries(entries, scope, depth + 1)?;
-                        if matches!(&object, Value::Object(map, _) if map.is_empty()) {
+                        if matches!(&object, Value::Object(map, source)
+                            if map.is_empty()
+                                && source.as_ref().is_none_or(|s| s.poisoned_members.is_none()))
+                        {
                             let items = eval_elements(self)?;
                             if !items.is_empty() {
                                 return Ok(Value::List(ListValue::new(element_kind, items)));
@@ -490,7 +501,7 @@ impl Evaluator {
                                     }
                                 }
                             }
-                            let src = ObjectSource {
+                            let mut src = ObjectSource {
                                 entries: Vec::new().into(),
                                 captured: SourceScope::default(),
                                 body_members: HashSet::default(),
@@ -513,6 +524,14 @@ impl Evaluator {
                                 is_module: false,
                                 prototype: None,
                             };
+                            if let Value::Object(overlay_map, overlay_src) = &overlay {
+                                src.poisoned_members = merge_failed_members(
+                                    &mut merged,
+                                    base_src.as_deref(),
+                                    overlay_map,
+                                    overlay_src.as_deref(),
+                                );
+                            }
                             Ok(Value::Object(Arc::new(merged), Some(Arc::new(src))))
                         } else {
                             self.eval_entries(entries, scope, depth + 1)
@@ -1584,7 +1603,7 @@ fn failed_this_member(base: &Expr, this: &Value, field: &str, scope: &Scope) -> 
     scope
         .this_member_poison(field)
         .filter(|message| !message.starts_with("undefined variable"))
-        .cloned()
+        .map(str::to_string)
 }
 
 /// The error a read of `field` on an object with this source raises before the

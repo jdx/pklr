@@ -5654,7 +5654,7 @@ fn union_property_assignments_and_existing_values_can_still_be_amended() {
         r#"
 open class C { argv: Listing<String>|Int; other: Listing<String>|Int = new Listing { "z" } }
 class D extends C { other { "y" } }
-e = new D {}
+local e = new D {}
 a = new C { argv = new Listing { "a" } }
 b = (a) { argv { "b" } }
 c = new C { argv = 3 }

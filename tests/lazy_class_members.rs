@@ -487,3 +487,116 @@ fn comparing_dynamics_of_different_lengths_reads_them() {
         "boom",
     );
 }
+
+#[test]
+fn members_written_in_a_body_fail_only_when_read() {
+    const CLASS: &str = "class S { check = \"base\"; n = 1 }\n";
+    for src in [
+        "local x = new S { check = throw(\"boom\") }\ny = x.n",
+        "local x: S = new { check = throw(\"boom\") }\ny = x.n",
+        "local x = (new S {}) { check = throw(\"boom\") }\ny = x.n",
+        "local x = new Dynamic { n = 1; check = throw(\"boom\") }\ny = x.n",
+        "local x = (new Dynamic { n = 1 }) { check = throw(\"boom\") }\ny = x.n",
+        "local x: Dynamic = new { n = 1; check = throw(\"boom\") }\ny = x.n",
+        "local x = new { n = 1; check = throw(\"boom\") }\ny = x.n",
+        "local x = new { n = 1; inner { check = throw(\"boom\") } }\ny = x.n",
+        "local x = new Dynamic { inner { check = throw(\"boom\"); n = 1 } }\ny = x.inner.n",
+        "local x = new Dynamic { when (true) { check = throw(\"boom\") }; n = 1 }\ny = x.n",
+        "local x = new Dynamic { 1; n = 1; check = throw(\"boom\") }\ny = x.n",
+    ] {
+        let value = eval(&format!("{CLASS}{src}\n")).unwrap_or_else(|e| panic!("{e}\n{src}"));
+        assert_eq!(value, json!({"y": 1}), "{src}");
+    }
+}
+
+#[test]
+fn a_failed_member_written_in_a_body_fails_when_read() {
+    const CLASS: &str = "class S { check = \"base\"; n = 1 }\n";
+    for body in [
+        "new S { check = throw(\"boom\") }",
+        "(new S {}) { check = throw(\"boom\") }",
+        "new Dynamic { check = throw(\"boom\") }",
+        "new Dynamic { 1; check = throw(\"boom\") }",
+        "new Dynamic { when (true) { check = throw(\"boom\") } }",
+    ] {
+        for read in ["local x = {}\ny = x.check", "y = {}", "y = {}.toMap()"] {
+            let src = if read.starts_with("local") {
+                format!("{CLASS}local x = {body}\ny = x.check\n")
+            } else {
+                format!("{CLASS}{}\n", read.replace("{}", body))
+            };
+            assert_fails(&src, "boom");
+        }
+    }
+}
+
+#[test]
+fn an_untyped_member_that_throws_can_be_amended() {
+    const BASE: &str =
+        "local d = new Dynamic { n = 0; check = if (n == 0) throw(\"x\") else \"ok\" }\n";
+    let value = eval(&format!("{BASE}y = (d) {{ n = 1 }}\n")).unwrap();
+    assert_eq!(value, json!({"y": {"n": 1, "check": "ok"}}));
+    let value = eval(&format!("{BASE}y = (d) {{ check = \"set\" }}\n")).unwrap();
+    assert_eq!(value, json!({"y": {"n": 0, "check": "set"}}));
+    assert_fails(&format!("{BASE}y = (d) {{ other = 1 }}\n"), "x");
+}
+
+#[test]
+fn a_failed_member_read_through_this_in_a_lambda_reports_itself() {
+    const CLASS: &str = "class S { hidden a = throw(\"mine\"); ";
+    assert_fails(
+        &format!("{CLASS}b = List(1).map((_) -> this.a) }}\ny = new S {{}}.b\n"),
+        "mine",
+    );
+    for member in [
+        "hidden b = List(1).map((_) -> this.a)",
+        "hidden b = List(1).map((_) -> List(2).map((_) -> this.a))",
+        "b = (_) -> this.a; hidden z = 1",
+    ] {
+        let value = eval(&format!("{CLASS}{member}; c = 1 }}\ny = new S {{}}.c\n"))
+            .unwrap_or_else(|e| panic!("{e}\n{member}"));
+        assert_eq!(value, json!({"y": 1}), "{member}");
+    }
+}
+
+#[test]
+fn an_unset_hidden_property_read_through_this_is_undefined() {
+    const UNSET: &str = "Tried to read property `m` but its value is undefined.";
+    for member in ["check = this.m", "check = List(1).map((_) -> this.m)"] {
+        assert_fails(
+            &format!("class S {{ hidden m: String; {member} }}\ny = new S {{}}\n"),
+            UNSET,
+        );
+        let value = eval(&format!(
+            "class S {{ hidden m: String; c = 1; hidden {member} }}\ny = new S {{}}.c\n"
+        ))
+        .unwrap_or_else(|e| panic!("{e}\n{member}"));
+        assert_eq!(value, json!({"y": 1}), "{member}");
+    }
+    let value =
+        eval("class S { hidden m: String; check = this.m }\ny = new S { m = \"a\" }\n").unwrap();
+    assert_eq!(value, json!({"y": {"check": "a"}}));
+}
+
+#[test]
+fn amending_a_property_with_no_default_is_an_error() {
+    const CLASS: &str =
+        "class E {\n  aa: Listing<String> | String\n  bb: Listing<String> = aa\n}\n";
+    for src in ["res = new E {}", "local r = new E { bb {} }\nres = r.bb"] {
+        assert_fails(
+            &format!("{CLASS}{src}\n"),
+            "Tried to read property `aa` but its value is undefined.",
+        );
+    }
+    assert_fails(
+        "class Example {\n  aa: Listing<String> | String\n  bb: Listing<String> = aa\n}\nres: Example = new {\n  bb {}\n}\n",
+        "Tried to read property `aa` but its value is undefined.",
+    );
+}
+
+#[test]
+fn output_members_that_fail_are_reported() {
+    for output in ["value = throw(\"boom\")", "renderer = throw(\"boom\")"] {
+        assert_fails(&format!("n = 1\noutput {{ {output} }}\n"), "boom");
+    }
+}

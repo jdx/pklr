@@ -10,6 +10,10 @@ pub(super) type FxIndexMap<K, V> = IndexMap<K, V, FxBuildHasher>;
 /// allocate.
 pub(super) type Name = Arc<str>;
 
+/// Hidden binding beside a `this`: an object of the messages that reading its
+/// members raises (see `Scope::this_member_poison`).
+pub(super) const THIS_FAILURES: &str = "\0pklr:this-failures";
+
 // --- Scope ---
 
 #[derive(Clone)]
@@ -407,14 +411,58 @@ impl Scope {
 
     /// The error of member `name` of the object `this` names here: a failure
     /// recorded no further out than the body that binds `this`.
-    pub(super) fn this_member_poison(&self, name: &str) -> Option<&String> {
-        self.poisoned.get(name).or_else(|| {
-            if self.vars.contains_key("this") {
+    pub(super) fn this_member_poison(&self, name: &str) -> Option<&str> {
+        self.poisoned.get(name).map(String::as_str).or_else(|| {
+            if self.recorded_this_failure(name).is_some() {
+                self.recorded_this_failure(name)
+            } else if self.vars.contains_key("this") {
                 None
             } else {
                 self.parent.as_ref()?.this_member_poison(name)
             }
         })
+    }
+
+    /// The failure this level records for `this.name`: of a member no body
+    /// supplies, or of one that had failed when a lambda captured `this`.
+    fn recorded_this_failure(&self, name: &str) -> Option<&str> {
+        match self.vars.get(THIS_FAILURES)? {
+            Value::Object(failures, _) => match failures.get(name)? {
+                Value::String(message) => Some(message),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Record the errors reading members of the object `this` names here
+    /// raises, beyond those of the members this scope poisons.
+    pub(super) fn set_this_failures(&mut self, failures: ObjectMap) {
+        if !failures.is_empty() {
+            self.set(THIS_FAILURES, Value::Object(Arc::new(failures), None));
+        }
+    }
+
+    /// Every error `this_member_poison` can report here, for a lambda to keep
+    /// with the `this` it captures.
+    pub(super) fn this_failures(&self) -> ObjectMap {
+        let mut failures = if self.vars.contains_key("this") {
+            ObjectMap::default()
+        } else {
+            self.parent
+                .as_ref()
+                .map(|parent| parent.this_failures())
+                .unwrap_or_default()
+        };
+        if let Some(Value::Object(recorded, _)) = self.vars.get(THIS_FAILURES) {
+            failures.extend(recorded.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        for (name, message) in self.poisoned.iter() {
+            if !name.contains('.') && !message.starts_with("undefined variable") {
+                failures.insert((**name).into(), Value::String(message.as_str().into()));
+            }
+        }
+        failures
     }
 
     pub(super) fn set_type_alias(

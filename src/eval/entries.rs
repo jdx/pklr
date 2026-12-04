@@ -697,6 +697,7 @@ impl Evaluator {
             generated: HashSet::default(),
             defined_by_layer: None,
         };
+        self.record_unset_members(&cx, &mut st);
         // First pass: collect locals, class definitions, and type aliases in
         // declaration order so they can reference each other correctly.
         // Non-lambda locals are evaluated eagerly; lambda locals are deferred
@@ -820,10 +821,12 @@ impl Evaluator {
             .collect();
         // A body that yields only elements (`...list`, a generator) makes an
         // element-only `Dynamic`, as `new Dynamic { 1; 2 }` does.
-        // A `Dynamic` keeping a failed member of its base is not element-only.
-        let keeps_failed = cx.inherited_source.is_some_and(|source| {
-            source.kind == ObjectKind::Dynamic && source.poisoned_members.is_some()
-        });
+        // A `Dynamic` with a failed member, its own or its base's, is not
+        // element-only.
+        let keeps_failed = !st.deferred_members.is_empty()
+            || cx.inherited_source.is_some_and(|source| {
+                source.kind == ObjectKind::Dynamic && source.poisoned_members.is_some()
+            });
         if st.map.is_empty() && st.all_props.is_empty() && !st.elements.is_empty() && !keeps_failed
         {
             return Ok(Value::List(ListValue::new(ListKind::Dynamic, st.elements)));
@@ -1575,13 +1578,10 @@ impl Evaluator {
                 st.failed_properties.push((entry_index, message));
                 return Ok(());
             }
-            // Pkl evaluates a class member only when it is read, so a class
-            // or an instance that fails to evaluate one keeps the error: an
-            // amendment may change what the member reads, or replace it.
-            Err(Error::Eval(message))
-                if self.is_class_body(cx)
-                    && super::failed::is_deferrable_member_failure(&message) =>
-            {
+            // Pkl evaluates a member only when it is read, so an object that
+            // fails to evaluate one keeps the error: an amendment may change
+            // what the member reads, or replace it.
+            Err(Error::Eval(message)) if super::failed::is_deferrable_member_failure(&message) => {
                 drop(active_scope);
                 self.defer_class_member(cx, st, prop, message);
                 return Ok(());
@@ -1858,6 +1858,9 @@ impl Evaluator {
         );
         st.generated.extend(m.keys().cloned());
         extend_object_entries(&mut st.map, m, cx.mapping_entries);
+        if let Some(source) = &source {
+            self.adopt_failed_members(cx, st, source);
+        }
         // A generator that assigns a member the base declares `hidden` keeps
         // it out of the output, as assigning it directly does.
         if !cx.mapping_entries
@@ -1944,7 +1947,7 @@ impl Evaluator {
                 // A read of a sibling declared without a value (`m: Int`)
                 // cannot resolve until an instance supplies it; the member
                 // stays in the source and is evaluated then.
-                // The valueless sibling a failure reads: whether it is hidden.
+                // The sibling declared without a value that a failure reads.
                 let valueless = |message: &str| {
                     message
                         .strip_prefix("Cannot find property `")
@@ -1957,10 +1960,7 @@ impl Evaluator {
                                         && p.body.is_none()
                                         && !has_modifier(&p.modifiers, Modifier::Local) =>
                                 {
-                                    Some((
-                                        p.name.clone(),
-                                        has_modifier(&p.modifiers, Modifier::Hidden),
-                                    ))
+                                    Some(p.name.clone())
                                 }
                                 _ => None,
                             })
@@ -1968,42 +1968,27 @@ impl Evaluator {
                 };
                 // Only a class's defaults and its instances wait for a member
                 // to be supplied; an ordinary object has nothing to supply it.
-                let template = self.is_class_template(cx);
                 if self.is_class_body(cx) {
+                    let template = self.is_class_template(cx);
                     for (entry_index, message) in std::mem::take(&mut st.failed_properties) {
-                        let Some((sibling, hidden)) = valueless(&message) else {
+                        let Some(sibling) = valueless(&message) else {
                             st.failed_properties.push((entry_index, message));
                             continue;
                         };
-                        // A hidden sibling is not reported as undefined later,
-                        // so an instance's member that read it keeps the error.
-                        self.failed_seen |= hidden && !template;
-                        if hidden
-                            && !template
-                            && let Entry::Property(prop) = &cx.entries[entry_index]
-                            && !has_modifier(&prop.modifiers, Modifier::Hidden)
-                            && !has_modifier(&prop.modifiers, Modifier::Local)
-                        {
-                            self.rendered_member_failed = true;
-                            st.deferred_members.insert(
-                                prop.name.clone(),
-                                PoisonedMember {
-                                    message: undefined_property_message(&sibling),
-                                    rendered: true,
-                                },
-                            );
+                        // An instance's member that read it keeps the error.
+                        if !template && let Entry::Property(prop) = &cx.entries[entry_index] {
+                            let message = undefined_property_message(&sibling);
+                            self.defer_class_member(cx, st, prop, message);
                         }
                     }
                 }
-                if self.is_class_body(cx) {
-                    for (entry_index, message) in std::mem::take(&mut st.failed_properties) {
-                        if let Entry::Property(prop) = &cx.entries[entry_index]
-                            && super::failed::is_deferrable_member_failure(&message)
-                        {
-                            self.defer_class_member(cx, st, prop, message);
-                        } else {
-                            st.failed_properties.push((entry_index, message));
-                        }
+                for (entry_index, message) in std::mem::take(&mut st.failed_properties) {
+                    if let Entry::Property(prop) = &cx.entries[entry_index]
+                        && super::failed::is_deferrable_member_failure(&message)
+                    {
+                        self.defer_class_member(cx, st, prop, message);
+                    } else {
+                        st.failed_properties.push((entry_index, message));
                     }
                 }
                 if st.failed_properties.is_empty() {
@@ -2027,6 +2012,69 @@ impl Evaluator {
             || cx
                 .inherited_source
                 .is_some_and(|source| source.type_name.is_some() || source.type_identity.is_some())
+    }
+
+    /// Record the error `this.name` raises for each member a class or instance
+    /// body declares and nothing in it gives a value. (A bare read of one is
+    /// left to the retries of the body.)
+    fn record_unset_members(&self, cx: &BodyContext, st: &mut BodyState) {
+        if !self.is_class_body(cx) {
+            return;
+        }
+        let properties = || {
+            cx.entries.iter().filter_map(|entry| match entry {
+                Entry::Property(prop) if !has_modifier(&prop.modifiers, Modifier::Local) => {
+                    Some(prop)
+                }
+                _ => None,
+            })
+        };
+        let mut unset: ObjectMap = properties()
+            .filter(|prop| {
+                prop.value.is_none()
+                    && prop.body.is_none()
+                    && !has_modifier(&prop.modifiers, Modifier::Abstract)
+                    && prop
+                        .type_ann
+                        .as_ref()
+                        .is_some_and(|ty| type_lacks_default(ty, &st.child_scope))
+            })
+            .map(|prop| {
+                let message = undefined_property_message(&prop.name);
+                ((*prop.name).into(), Value::String(message.into()))
+            })
+            .collect();
+        if unset.is_empty() {
+            return;
+        }
+        for prop in properties().filter(|prop| prop.value.is_some() || prop.body.is_some()) {
+            unset.shift_remove(&*prop.name);
+        }
+        st.child_scope.set_this_failures(unset);
+    }
+
+    /// Take over the members that failed in a generator's body, which are the
+    /// receiver's own.
+    fn adopt_failed_members(&mut self, cx: &BodyContext, st: &mut BodyState, body: &ObjectSource) {
+        for (name, member) in body
+            .poisoned_members
+            .iter()
+            .flat_map(|failed| failed.iter())
+        {
+            let hidden = cx.inherited_source.is_some_and(|inherited| {
+                inherited.entries.iter().any(|entry| {
+                    matches!(entry, Entry::Property(prop)
+                        if prop.name == *name
+                            && has_modifier(&prop.modifiers, Modifier::Hidden)
+                            && !has_modifier(&prop.modifiers, Modifier::Local))
+                })
+            });
+            let mut member = member.clone();
+            member.rendered &= !hidden;
+            st.child_scope.poison(name.clone(), member.message.clone());
+            st.map.shift_remove(&**name);
+            st.deferred_members.insert(name.clone(), member);
+        }
     }
 
     /// Keep the failure of the member `prop`, to be raised when it is read, or
@@ -2204,9 +2252,8 @@ struct BodyState<'a> {
     failed_locals: Vec<usize>,
     /// Value properties that failed while a local was pending.
     failed_properties: Vec<(usize, String)>,
-    /// Members of a class instance that read a hidden property left undefined,
-    /// with the read's error. They stay out of the object and raise it when
-    /// read or rendered.
+    /// Members that failed to evaluate, with their errors. They stay out of
+    /// the object and raise them when read or rendered.
     deferred_members: IndexMap<Name, PoisonedMember>,
     /// The members a const local may not read.
     non_const_members: HashSet<Name>,
