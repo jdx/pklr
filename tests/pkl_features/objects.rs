@@ -9231,3 +9231,9 @@ fn a_deferred_body_amendment_still_amends_the_inherited_value() {
     let src = "class C { kept = 7; n = 1 }\nclass S { limit = 1; child: C(n <= limit) = new C { kept = 8 } }\nlocal s = new S { child { n = 2 } }\ny = ((s) { limit = 3 }).child\n";
     assert_eq!(eval(src)["y"], serde_json::json!({"kept": 8, "n": 2}));
 }
+
+#[test]
+fn a_restored_body_amendment_keeps_the_bindings_of_the_value_it_amends() {
+    let src = "class C { kept: String = \"d\"; n = 1 }\nclass S { limit = 1; child: C(n <= limit) = new C {} }\nlocal function make(x) = new S { child = new C { kept = x } }\nlocal x = \"other\"\nlocal s = (make(\"arg\")) { child { n = 2 } }\ny = ((s) { limit = 3 }).child\n";
+    assert_eq!(eval(src)["y"], serde_json::json!({"kept": "arg", "n": 2}));
+}
