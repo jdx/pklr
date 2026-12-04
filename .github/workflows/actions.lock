@@ -8,7 +8,7 @@ workflows:
     '.github/workflows/ci.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78'
-        - 'jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9'
+        - 'jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b'
         - 'obi1kenobi/cargo-semver-checks-action@6b69fcf40e9b5fb17adeb57e4b6ecd020649a239'
     '.github/workflows/perf-pr-report.yml':
         - 'jdx/tak-action@f3161f1de5a674a67a7c1c877759b4e2d552f70d'
@@ -51,9 +51,9 @@ dependencies:
         commit: 'sha1-924e7c586e33d7d4bae9c14e26c5d22e2beb6e78'
         owner_id: 216188
         repo_id: 738284564
-    'jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9':
-        ref: 'v1.8.0'
-        commit: 'sha1-135272c4f3b4a44642b52dab5df66a49403b8dd9'
+    'jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b':
+        ref: 'v1.8.1'
+        commit: 'sha1-03efec5a4a796908e6d590288858f9781069173b'
         owner_id: 216188
         repo_id: 1345301886
     'jdx/pr-closer@cfa2025cb55ac202d3e329fc4cc412449de884e2':
