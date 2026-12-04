@@ -9291,3 +9291,9 @@ fn adding_members_to_an_element_only_dynamic_does_not_read_its_elements() {
     let error = eval_fails(&format!("{base}y = ((d) {{ n = 1 }})[0]\n"));
     assert!(error.contains("boom"), "{error}");
 }
+
+#[test]
+fn a_forward_read_of_a_key_waits_however_the_key_is_written() {
+    let src = "local d = new Dynamic { this[\"e\u{301}\"]; [\"e\u{301}\"] = 1 }\ny = d[0]\n";
+    assert_eq!(eval(src)["y"], serde_json::json!(1));
+}

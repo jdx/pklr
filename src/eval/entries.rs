@@ -2685,7 +2685,10 @@ fn missing_key(message: &str) -> Option<&str> {
 /// it writes is a literal, and another.
 fn never_writes(entries: &[Entry], key: &str) -> bool {
     entries.iter().all(|entry| match entry {
-        Entry::DynProperty(Expr::String(written), _) => format!("{:?}", &**written) != key,
+        // Compared as the message renders the key it did not find.
+        Entry::DynProperty(Expr::String(written), _) => {
+            super::stdlib::render_value(&Value::String(written.clone())) != key
+        }
         Entry::Property(_) | Entry::Elem(_) | Entry::ClassDef(..) | Entry::TypeAlias(..) => true,
         _ => false,
     })
