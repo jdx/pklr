@@ -993,6 +993,9 @@ impl Evaluator {
         let mut entry_scope = scope.open_body();
         entry_scope.keeps_header |= super::entries::headers_name_a_member(entries);
         let mut deferred_lambdas: Vec<(Name, &crate::parser::Expr)> = Vec::new();
+        // Locals reading a key not written yet, which each entry reading one
+        // evaluates again.
+        let mut late_locals: Vec<(Name, Expr)> = Vec::new();
         for entry in entries {
             match entry {
                 Entry::Property(prop)
@@ -1006,8 +1009,19 @@ impl Evaluator {
                         .type_ann
                         .as_ref()
                         .and_then(|ty| crate::parser::mixin_typed_new(expr, ty));
-                    let val =
-                        self.eval_expr(mixin.as_ref().unwrap_or(expr), &entry_scope, depth)?;
+                    let value = mixin.as_ref().unwrap_or(expr);
+                    let val = match self.eval_expr(value, &entry_scope, depth) {
+                        Err(Error::Eval(message))
+                            if bind_mapping_this
+                                && super::entries::missing_key(&message).is_some()
+                                && reads_late(value, &late_locals) =>
+                        {
+                            entry_scope.poison(prop.name.clone(), message);
+                            late_locals.push((prop.name.clone(), value.clone()));
+                            continue;
+                        }
+                        val => val?,
+                    };
                     entry_scope.declare(&prop.name, val);
                     if matches!(expr, crate::parser::Expr::Lambda(..)) {
                         // Lambda evaluation only captures the current scope; it
@@ -1065,16 +1079,10 @@ impl Evaluator {
                     // their lexical `this`, and the cheap single-name probe
                     // keeps ordinary Mapping evaluation on its fast path.
                     let mapping_scope = (bind_mapping_this
-                        && (mapping_entry_mentions_this(key_expr)
-                            || mapping_entry_mentions_this(val_expr)))
-                    .then(|| {
-                        let mut scope = entry_scope.clone();
-                        scope.set(
-                            "this",
-                            Value::Object(Arc::new(map.clone()), Some(Arc::new(mapping_source()))),
-                        );
-                        scope
-                    });
+                        && (reads_late(key_expr, &late_locals)
+                            || reads_late(val_expr, &late_locals)))
+                    .then(|| ev.mapping_this_scope(&entry_scope, map, &late_locals, depth))
+                    .transpose()?;
                     let entry_scope = mapping_scope.as_ref().unwrap_or(&entry_scope);
                     let key_scope = &entry_scope.header_for(key_expr);
                     let class_key = ev.class_key_of(key_expr, key_scope);
@@ -1558,6 +1566,10 @@ impl Evaluator {
                     }
                 }
                 Entry::ForGenerator(fgen) => {
+                    let refreshed = (bind_mapping_this && entry_reads_late(entry, &late_locals))
+                        .then(|| ev.mapping_this_scope(&entry_scope, map, &late_locals, depth))
+                        .transpose()?;
+                    let entry_scope = refreshed.as_ref().unwrap_or(&entry_scope);
                     let collection = ev.eval_expr(
                         &fgen.collection,
                         &entry_scope.header_for(&fgen.collection),
@@ -1584,11 +1596,15 @@ impl Evaluator {
                                 entries: explicit_default_entries.clone(),
                             },
                             defined_keys,
-                            false,
+                            bind_mapping_this,
                         )?;
                     }
                 }
                 Entry::WhenGenerator(generator) => {
+                    let refreshed = (bind_mapping_this && entry_reads_late(entry, &late_locals))
+                        .then(|| ev.mapping_this_scope(&entry_scope, map, &late_locals, depth))
+                        .transpose()?;
+                    let entry_scope = refreshed.as_ref().unwrap_or(&entry_scope);
                     let condition = ev.eval_expr(
                         &generator.condition,
                         &entry_scope.header_for(&generator.condition),
@@ -1612,7 +1628,7 @@ impl Evaluator {
                                 entries: explicit_default_entries.clone(),
                             },
                             defined_keys,
-                            false,
+                            bind_mapping_this,
                         )?;
                     }
                 }
@@ -1673,11 +1689,17 @@ impl Evaluator {
             Ok(Some(replaced))
         };
         for (index, entry) in entries.iter().enumerate() {
-            // A generator or spread writes other keys too, so it cannot wait.
+            // A spread writes keys nothing names, so it cannot wait. A
+            // generator waits as a whole.
             let may_wait = bind_mapping_this
-                && matches!(entry, crate::parser::Entry::DynProperty(..))
+                && matches!(
+                    entry,
+                    crate::parser::Entry::DynProperty(..)
+                        | crate::parser::Entry::ForGenerator(..)
+                        | crate::parser::Entry::WhenGenerator(..)
+                )
                 && (index + 1 < entries.len() || !waiting.is_empty())
-                && super::entries::entry_mentions_this(entry);
+                && entry_reads_late(entry, &late_locals);
             if !may_wait {
                 eval_entry(self, entry, map, defined_keys)?;
             } else if let Some(replaced) = attempt(self, entry, map, defined_keys)? {
@@ -1717,6 +1739,53 @@ impl Evaluator {
             retrying &= recovered;
         }
         Ok(())
+    }
+}
+
+/// Whether `expr` reads `this`, or a local waiting on what `this` gets.
+fn reads_late(expr: &Expr, late_locals: &[(Name, Expr)]) -> bool {
+    if mapping_entry_mentions_this(expr) {
+        return true;
+    }
+    if late_locals.is_empty() {
+        return false;
+    }
+    let mut names = HashSet::default();
+    collect_unshadowed_names(expr, &mut names);
+    late_locals.iter().any(|(name, _)| names.contains(name))
+}
+
+/// `reads_late`, of a whole entry.
+fn entry_reads_late(entry: &Entry, late_locals: &[(Name, Expr)]) -> bool {
+    super::entries::entry_mentions_this(entry)
+        || late_locals
+            .iter()
+            .any(|(name, _)| super::entries_mention(std::slice::from_ref(entry), name))
+}
+
+impl Evaluator {
+    /// The scope of a `Mapping` body entry reading `this`: the entries in
+    /// `map` so far, and each of `late_locals` evaluated against them.
+    fn mapping_this_scope(
+        &mut self,
+        entry_scope: &Scope,
+        map: &ObjectMap,
+        late_locals: &[(Name, Expr)],
+        depth: usize,
+    ) -> Result<Scope> {
+        let mut scope = entry_scope.clone();
+        scope.set(
+            "this",
+            Value::Object(Arc::new(map.clone()), Some(Arc::new(mapping_source()))),
+        );
+        for (name, expr) in late_locals {
+            match self.eval_expr(expr, &scope, depth + 1) {
+                Ok(value) => scope.declare(name, value),
+                Err(Error::Eval(message)) => scope.poison(name.clone(), message),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(scope)
     }
 }
 

@@ -9850,3 +9850,44 @@ fn a_function_element_may_recurse_through_this() {
         assert_eq!(eval(&src)["y"], expected, "{src}");
     }
 }
+
+#[test]
+fn a_mapping_generator_reads_keys_through_this() {
+    // Verified against pkl 0.33.1.
+    for body in [
+        "[\"k\"] = 5; when (true) { [\"a\"] = this[\"k\"] }",
+        "when (true) { [\"a\"] = this[\"k\"] }; [\"k\"] = 5",
+        "for (i in List(0)) { [\"a\"] = this[\"k\"] + i }; [\"k\"] = 5",
+        "when (true) { local q = this[\"k\"]; [\"a\"] = q }; [\"k\"] = 5",
+    ] {
+        let src = format!("y = new Mapping {{ {body} }}\n");
+        assert_eq!(
+            eval(&src)["y"],
+            serde_json::json!({"a": 5, "k": 5}),
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn a_mapping_local_may_read_a_later_key() {
+    // Verified against pkl 0.33.1.
+    for (body, a) in [
+        ("local q = this[\"k\"]; [\"a\"] = q; [\"k\"] = 5", 5),
+        (
+            "local q = this[\"k\"]; local r = q + 1; [\"a\"] = r; [\"k\"] = 5",
+            6,
+        ),
+        ("local q = this[\"k\"]; [\"a\"] = 1; [\"k\"] = 5", 1),
+        ("local q = this[\"k\"]; [\"k\"] = 5; [\"a\"] = q", 5),
+    ] {
+        let src = format!("y = new Mapping {{ {body} }}\n");
+        assert_eq!(
+            eval(&src)["y"],
+            serde_json::json!({"a": a, "k": 5}),
+            "{src}"
+        );
+    }
+    let unread = "y = new Mapping { local q = this[\"k\"]; [\"a\"] = q }\n";
+    assert!(eval_fails(unread).contains("Cannot find key"));
+}
