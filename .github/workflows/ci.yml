@@ -31,22 +31,22 @@ jobs:
       - uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
         with:
           cache-generation: test-v1
-      - run: cargo test
-      - run: cargo test --all-features
-      - run: cargo test --no-default-features --features native-io
-      - run: cargo test --no-default-features --features reqwest --test reqwest
+      - run: mbx test
+      - run: mbx test --all-features
+      - run: mbx test --no-default-features --features native-io
+      - run: mbx test --no-default-features --features reqwest --test reqwest
       - name: Check that reqwest-only does not select ureq
         run: |
           if cargo tree --no-default-features --features reqwest | grep -q '[[:space:]]ureq v'; then
             echo "reqwest-only unexpectedly includes ureq"
             exit 1
           fi
-      - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: mbx clippy --all-targets --all-features -- -D warnings
       # Embedders build the evaluator without host IO, where items only those
       # features use are dead. The examples and tests need native-io.
-      - run: cargo clippy --lib --no-default-features --features eval-core -- -D warnings
-      - run: cargo clippy --lib --no-default-features --features package-zip -- -D warnings
-      - run: cargo check --no-default-features --features eval-core --tests
+      - run: mbx clippy --lib --no-default-features --features eval-core -- -D warnings
+      - run: mbx clippy --lib --no-default-features --features package-zip -- -D warnings
+      - run: mbx check --no-default-features --features eval-core --tests
       - run: cargo fmt --check
   windows:
     runs-on: windows-latest
@@ -60,9 +60,9 @@ jobs:
       - uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
         with:
           cache-generation: windows-v1
-      - run: cargo test --all-features --lib file_uri_path_preserves_unc_authority
-      - run: cargo test --all-features --test pkl_features encoded_file_uris_resolve_amends_imports_and_extends
-      - run: cargo test --all-features --test integration analyze_imports_decodes_file_uri_paths
+      - run: mbx test --all-features --lib file_uri_path_preserves_unc_authority
+      - run: mbx test --all-features --test pkl_features encoded_file_uris_resolve_amends_imports_and_extends
+      - run: mbx test --all-features --test integration analyze_imports_decodes_file_uri_paths
   msrv:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -82,7 +82,7 @@ jobs:
           cache-generation: msrv-v1
       - run: cargo msrv verify
       - name: Test the reqwest-only HTTP backend on the MSRV
-        run: cargo +1.89.0 test --no-default-features --features reqwest --test reqwest
+        run: mbx +1.89.0 test --no-default-features --features reqwest --test reqwest
   semver:
     runs-on: ubuntu-latest
     timeout-minutes: 10
