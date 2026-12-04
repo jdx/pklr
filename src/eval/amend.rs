@@ -4,6 +4,10 @@ use super::listing::bind_listing_member;
 use super::*;
 use crate::parser::TypeExpr;
 
+/// The variable that carries the elements of an element-only `Dynamic` into the
+/// body that adds members to it.
+pub(super) const ELEMENTS: &str = "\0pklr:elements";
+
 /// What every undefined-property message ends with.
 pub(super) const UNDEFINED_SUFFIX: &str = "but its value is undefined.";
 
@@ -1515,7 +1519,6 @@ impl Evaluator {
             // keeps its elements ahead of the amendment's.
             // The elements enter the body as a spread of a bound variable, so
             // a later amendment, which re-evaluates the body, still has them.
-            const ELEMENTS: &str = "\0pklr:elements";
             let mut body_scope = scope.child();
             body_scope.set("super", base.clone());
             body_scope.set(ELEMENTS, base.clone());
