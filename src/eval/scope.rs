@@ -22,8 +22,9 @@ pub(super) const ALIAS_FAILURES: &str = "\0pklr:alias-failures";
 /// is its `this` and is complete.
 pub(super) const CONSTRAINED_VALUE: &str = "\0pklr:constrained-value";
 
-/// Bound with a function that is a listing element: the positions of the
-/// elements that are such functions (see `refreshed_listing_this`).
+/// Bound with a function that is a listing element: a number naming the
+/// listing, then the positions of the elements that are such functions (see
+/// `refreshed_listing_this`).
 pub(super) const LISTING_FUNCTIONS: &str = "\0pklr:listing-functions";
 
 /// The `this` a call of a function element sees. Each function element in it is
@@ -35,20 +36,28 @@ fn refreshed_listing_this(captured: &ScopeMap) -> Option<Value> {
     else {
         return None;
     };
-    let mut items = list.to_vec();
-    for position in positions.iter() {
+    let mut refreshed = None;
+    for position in positions.iter().skip(1) {
         let Value::Int(position) = position else {
             continue;
         };
-        let Some(Value::Lambda(.., env)) = items.get_mut(*position as usize) else {
+        let position = *position as usize;
+        // A function may see another `this` than its listing, say under a
+        // constraint: only the listing's own elements are changed.
+        let Some(Value::Lambda(params, body, env)) = list.get(position) else {
             continue;
         };
-        // A listing built inside the function has its own elements.
-        if env.get(LISTING_FUNCTIONS) == Some(marker) {
-            Arc::make_mut(env).insert("this".into(), this.clone());
+        if env.get(LISTING_FUNCTIONS) != Some(marker) {
+            continue;
         }
+        let mut env = Arc::clone(env);
+        Arc::make_mut(&mut env).insert("this".into(), this.clone());
+        let function = Value::Lambda(Arc::clone(params), Arc::clone(body), env);
+        refreshed
+            .get_or_insert_with(|| list.clone())
+            .replace_function(position, function);
     }
-    Some(Value::List(ListValue::new(list.kind(), items)))
+    refreshed.map(Value::List)
 }
 
 /// Bound in the scope of a generator body, whose `this` is its receiver.
