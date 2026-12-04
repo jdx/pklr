@@ -126,9 +126,11 @@ impl Evaluator {
             );
         }
         check_stale_class_read(base_map, base_source, overlay_entries, current_scope)?;
-        let written_overlay = overlay_entries;
         let lifted = lift_when_overrides(&base_source.entries, overlay_entries);
         let overlay_entries = lifted.as_deref().unwrap_or(overlay_entries);
+        // A failing replay starts from here, before the rewrites that need
+        // bindings of their own.
+        let written_overlay = overlay_entries;
         if let Some(value) = self.try_eval_simple_class_amendment(
             base_map,
             base_source,
@@ -779,12 +781,16 @@ impl Evaluator {
                 if let Some(message) = failure {
                     // So does one an earlier amendment assigned, which
                     // was put back to be evaluated again.
-                    if overlay_assigned_properties.contains(prop.name.as_ref())
-                        || base_source
-                            .poisoned_members
-                            .as_deref()
-                            .is_some_and(|failed| failed.contains_key(&*prop.name))
-                    {
+                    // A value no assignment gives, as from a generator,
+                    // cannot be replayed and only keeps its failure.
+                    let replayable = assigns(written_overlay, &prop.name)
+                        || (!overlay_assigned_properties.contains(prop.name.as_ref())
+                            && last_assignment(base_entries, &prop.name).is_some()
+                            && base_source
+                                .poisoned_members
+                                .as_deref()
+                                .is_some_and(|failed| failed.contains_key(&*prop.name)));
+                    if replayable {
                         mistyped_overrides.insert(prop.name.clone(), message);
                         continue;
                     }
@@ -802,21 +808,27 @@ impl Evaluator {
         // again with each mistyped assignment failing, so that the members
         // reading it fail with it.
         if !mistyped_overrides.is_empty() {
-            // The overlay as written is rewritten again, with the bindings its
-            // rewrite needs; an assignment only the rewritten one has, as
-            // from a `when`, is replaced there.
-            let only_rewritten = mistyped_overrides
-                .keys()
-                .any(|name| assigns(overlay_entries, name) && !assigns(written_overlay, name));
-            let overlay = if only_rewritten {
-                overlay_entries
-            } else {
-                written_overlay
-            };
-            let failing = fail_mistyped_overrides(overlay, base_entries, &mistyped_overrides)?;
+            let failing = fail_mistyped_overrides(written_overlay, &mistyped_overrides);
+            // An inherited assignment is replaced where it is, so that it
+            // keeps the scope it was written in.
+            let mut failing_base = Arc::clone(base_source);
+            for (name, message) in &mistyped_overrides {
+                if assigns(written_overlay, name) {
+                    continue;
+                }
+                if let Some((index, prop)) = last_assignment(base_entries, name) {
+                    let source = Arc::make_mut(&mut failing_base);
+                    Arc::make_mut(&mut source.entries)[index] =
+                        Entry::Property(Arc::new(failed_property(prop, message)));
+                }
+            }
             let result =
-                self.eval_amended_object(base_map, base_source, &failing, current_scope, depth)?;
-            let written: Vec<Entry> = base_entries.iter().chain(overlay).cloned().collect();
+                self.eval_amended_object(base_map, &failing_base, &failing, current_scope, depth)?;
+            let written: Vec<Entry> = base_entries
+                .iter()
+                .chain(written_overlay)
+                .cloned()
+                .collect();
             return Ok(restore_assignments(result, &written, &mistyped_overrides));
         }
         // An amendment that now gives a member its value ends its earlier
@@ -3190,13 +3202,8 @@ impl super::analysis::Needle for MemberNames<'_> {
 /// `overlay` with each assignment named in `failures` replaced by one that
 /// raises its failure. A property assigned some other way, such as by a
 /// generator, cannot be replaced, so its failure is raised now.
-fn fail_mistyped_overrides(
-    overlay: &[Entry],
-    inherited: &[Entry],
-    failures: &IndexMap<Name, String>,
-) -> Result<Vec<Entry>> {
-    let mut replaced = HashSet::default();
-    let mut entries: Vec<Entry> = overlay
+fn fail_mistyped_overrides(overlay: &[Entry], failures: &IndexMap<Name, String>) -> Vec<Entry> {
+    overlay
         .iter()
         .map(|entry| match entry {
             Entry::Property(prop)
@@ -3206,26 +3213,25 @@ fn fail_mistyped_overrides(
                 let Some(message) = failures.get(prop.name.as_ref()) else {
                     return entry.clone();
                 };
-                replaced.insert(prop.name.clone());
                 Entry::Property(Arc::new(failed_property(prop, message)))
             }
             _ => entry.clone(),
         })
-        .collect();
-    for (name, message) in failures {
-        if replaced.contains(name) {
-            continue;
+        .collect()
+}
+
+/// The last assignment of `name` in `entries`, where no later `when` may
+/// assign it again.
+fn last_assignment<'a>(entries: &'a [Entry], name: &str) -> Option<(usize, &'a Property)> {
+    for (index, entry) in entries.iter().enumerate().rev() {
+        if let Some(prop) = assignment(entry, name) {
+            return Some((index, prop));
         }
-        let Some(prop) = inherited
-            .iter()
-            .rev()
-            .find_map(|entry| assignment(entry, name))
-        else {
-            return Err(Error::Eval(message.clone()));
-        };
-        entries.push(Entry::Property(Arc::new(failed_property(prop, message))));
+        if matches!(entry, Entry::WhenGenerator(generator) if when_mentions(generator, name)) {
+            return None;
+        }
     }
-    Ok(entries)
+    None
 }
 
 /// The property `entry` is, where it gives the member `name` a value.
