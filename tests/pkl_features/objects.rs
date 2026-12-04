@@ -9710,3 +9710,32 @@ fn a_skipped_branch_local_does_not_fail_on_a_missing_property() {
     let read = src.replace("if (false) q else 3", "q");
     assert!(eval_fails(&read).contains("Cannot find property `missing`"));
 }
+
+#[test]
+fn a_generated_element_reads_what_a_later_entry_replaces() {
+    // Verified against pkl 0.33.1.
+    for body in [
+        "when (true) { this[0] }; [0] = 9",
+        "when (true) { this[0] }; [0] = 9; this[0]",
+        "for (i in List(0)) { this[i] }; [0] = 9",
+        "when (true) { this[0] }; when (true) { [0] = 9 }",
+        "this[0]; for (i in List(0)) { [i] = 9 }",
+    ] {
+        let src = format!("local base = new Listing {{ 0 }}\ny = (base) {{ {body} }}\n");
+        let y = eval(&src)["y"].clone();
+        assert!(y.as_array().unwrap().iter().all(|v| v == 9), "{src}: {y}");
+    }
+}
+
+#[test]
+fn a_function_element_sees_the_elements_after_it() {
+    // Verified against pkl 0.33.1.
+    for src in [
+        "local l = new Listing { () -> this[1]; 5 }\n",
+        "local l = new Listing { when (true) { () -> this[1] }; 5 }\n",
+        "local base = new Listing { 0; 1 }\nlocal l = (base) { [0] = () -> this[1]; [1] = 5 }\n",
+    ] {
+        let src = format!("{src}y = l[0].apply()\n");
+        assert_eq!(eval(&src)["y"], 5, "{src}");
+    }
+}
