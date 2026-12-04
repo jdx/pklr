@@ -9768,3 +9768,50 @@ fn a_reader_of_an_inherited_member_failing_its_check_fails_too() {
     let error = eval_fails(&format!("{src}y = s.dep\n"));
     assert!(error.contains("Expected value of type"), "{error}");
 }
+
+#[test]
+fn a_later_iteration_may_replace_what_an_earlier_one_reads() {
+    // Verified against pkl 0.33.1.
+    for (body, expected) in [
+        ("when (i == 0) { this[1] } else { [1] = 9 }", vec![0, 9, 9]),
+        ("[i] = if (i == 0) this[1] + 1 else 9", vec![10, 9]),
+    ] {
+        let src = format!(
+            "local base = new Listing {{ 0; 1 }}\ny = (base) {{ for (i in List(0, 1)) {{ {body} }} }}\n"
+        );
+        assert_eq!(eval(&src)["y"], serde_json::json!(expected), "{src}");
+    }
+}
+
+#[test]
+fn function_elements_may_call_one_another() {
+    // Verified against pkl 0.33.1.
+    for (body, read) in [
+        ("() -> this[2]; this[0].apply(); 5", "l[1]"),
+        ("() -> this[1].apply(); () -> this[2]; 5", "l[0].apply()"),
+        (
+            "() -> this[3]; () -> this[0].apply(); () -> this[1].apply(); 5",
+            "l[2].apply()",
+        ),
+        (
+            "() -> this[3]; this[2].apply(); () -> this[0].apply(); 5",
+            "l[1]",
+        ),
+    ] {
+        let src = format!("local l = new Listing {{ {body} }}\ny = {read}\n");
+        assert_eq!(eval(&src)["y"], 5, "{src}");
+    }
+}
+
+#[test]
+fn a_function_in_a_constraint_reads_the_complete_map() {
+    // Verified against pkl 0.33.1.
+    for constraint in [
+        "Map<String, Int>((unused) -> this.length == 1)",
+        "Map(let (f = () -> this.length) f.apply() == 1)",
+        "Map(keys.toList().every((k) -> this.length == 1))",
+    ] {
+        let src = format!("y = Map(\"a\", 1) is {constraint}\n");
+        assert_eq!(eval(&src)["y"], true, "{src}");
+    }
+}
