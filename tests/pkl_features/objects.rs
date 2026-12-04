@@ -8705,3 +8705,53 @@ readsSelf = new C { when (h == 1) { h = 5 } }
         eval_fails("class C { h: Int = 1 }\nc = new C { when (true) { h = 5; when (1) {} } }\n");
     assert!(err.contains("Boolean"), "{err}");
 }
+
+#[cfg(unix)]
+#[test]
+fn resource_allowlist_matches_a_symlinked_module_path_as_spelled() {
+    // Verified against pkl 0.33.1: relative resources keep the module's
+    // spelling, so the allowlist names them through the symlink, not by the
+    // directory it points to.
+    let temp = TestTempDir::new("pklr_test_resources_symlinked_module");
+    let dir = temp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(dir.join("real/sub")).unwrap();
+    std::os::unix::fs::symlink("real", dir.join("link")).unwrap();
+    std::fs::write(dir.join("real/data.txt"), "allowed").unwrap();
+    std::fs::write(
+        dir.join("real/sub/main.pkl"),
+        "x = read(\".../data.txt\").text\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("real/main.pkl"), "x = read(\"data.txt\").text\n").unwrap();
+    let eval_allowing = |root: &str, module: &str| {
+        pklr::EvaluatorBuilder::new()
+            .allowed_resources(vec![format!("file:{}/", dir.join(root).display())])
+            .eval_to_json(&dir.join(module))
+    };
+    for module in ["link/main.pkl", "link/sub/main.pkl"] {
+        assert_eq!(eval_allowing("link", module).unwrap()["x"], "allowed");
+        let error = eval_allowing("real", module).unwrap_err().to_string();
+        assert!(error.contains("Refusing to read resource"), "{error}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn imported_classes_naming_themselves_complete_through_a_symlinked_directory() {
+    let temp = TestTempDir::new("pklr_test_symlinked_self_listing");
+    let dir = temp.path();
+    std::fs::create_dir_all(dir.join("real")).unwrap();
+    std::os::unix::fs::symlink("real", dir.join("link")).unwrap();
+    std::fs::write(
+        dir.join("real/lib.pkl"),
+        "class Node { s: String = \"d\"; children: Listing<Listing<Node>>? }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("real/main.pkl"),
+        "import \"lib.pkl\" as L\nn = new L.Node { children { new { new {} } } }\n",
+    )
+    .unwrap();
+    let json = pklr::eval_to_json(&dir.join("link/main.pkl")).unwrap();
+    assert_eq!(json["n"]["children"][0][0]["s"], "d");
+}
