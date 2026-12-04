@@ -383,3 +383,20 @@ fn comparing_reaches_a_deeply_nested_failure() {
         assert_fails(&format!("{src}y = {read}\n"), "set scheme");
     }
 }
+
+#[test]
+fn values_of_different_types_differ_without_being_read() {
+    const CLASSES: &str = "class S { m: String }\nclass T { m: String }\n";
+    for read in [
+        "new S {} == S",
+        "new S {} == new T {}",
+        "new S {} == new Dynamic {}",
+        "new S {} == null",
+        "new S {} == 1",
+        "List(new S {}) == List(new T {})",
+        "List(new S {}) == List(1, 2)",
+    ] {
+        let value = eval(&format!("{CLASSES}y = {read}\n")).unwrap();
+        assert_eq!(value, json!({"y": false}), "{read}");
+    }
+}

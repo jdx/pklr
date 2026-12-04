@@ -298,18 +298,33 @@ impl Evaluator {
         if same_storage(a, b) || fail_alike(a, b) {
             return Ok(());
         }
-        if let (Value::List(a_items), Value::List(b_items)) = (a, b)
-            && a_items.kind() == b_items.kind()
-            && a_items.kind() != ListKind::Set
-            && a_items.len() == b_items.len()
-        {
-            if !seen.insert((a_items.storage_addr(), b_items.storage_addr())) {
+        match (a, b) {
+            (Value::List(a_items), Value::List(b_items))
+                if a_items.kind() != b_items.kind() || a_items.len() != b_items.len() =>
+            {
                 return Ok(());
             }
-            return a_items
-                .iter()
-                .zip(b_items.iter())
-                .try_for_each(|(a, b)| self.raise_paired_failures(a, b, seen));
+            (Value::List(a_items), Value::List(b_items)) if a_items.kind() != ListKind::Set => {
+                if !seen.insert((a_items.storage_addr(), b_items.storage_addr())) {
+                    return Ok(());
+                }
+                return a_items
+                    .iter()
+                    .zip(b_items.iter())
+                    .try_for_each(|(a, b)| self.raise_paired_failures(a, b, seen));
+            }
+            // Values of different types or classes differ without being read.
+            (Value::Object(_, a_source), Value::Object(_, b_source))
+                if object_kinds_match(a_source.as_deref(), b_source.as_deref()) == Some(false) =>
+            {
+                return Ok(());
+            }
+            (Value::Failed(_), _) | (_, Value::Failed(_)) => {}
+            (Value::List(_), Value::List(_)) | (Value::Object(..), Value::Object(..)) => {}
+            // An element-only `Dynamic` is held as a list.
+            (Value::List(list), Value::Object(..)) | (Value::Object(..), Value::List(list))
+                if list.kind() == ListKind::Dynamic => {}
+            _ => return Ok(()),
         }
         self.raise_deep_failed(a)?;
         self.raise_deep_failed(b)

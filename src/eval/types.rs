@@ -1973,7 +1973,10 @@ pub(super) fn set_contains(set: &[Value], item: &Value) -> bool {
 /// by identity), and `None` when their members decide. An object without a
 /// source (a module, a `Map`, or a `Dynamic` built by a method) is not told
 /// apart from a `Dynamic` or a `Mapping`.
-fn object_kinds_match(a: Option<&ObjectSource>, b: Option<&ObjectSource>) -> Option<bool> {
+pub(super) fn object_kinds_match(
+    a: Option<&ObjectSource>,
+    b: Option<&ObjectSource>,
+) -> Option<bool> {
     fn class(src: Option<&ObjectSource>) -> Option<(&String, bool)> {
         let src = src?;
         let name = src.type_name.as_ref()?;
