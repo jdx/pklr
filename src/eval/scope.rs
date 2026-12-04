@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 use std::cell::RefCell;
 
 use rustc_hash::{FxBuildHasher, FxHashSet};
@@ -16,6 +17,10 @@ pub(super) const THIS_FAILURES: &str = "\0pklr:this-failures";
 /// Prefix of the binding a lambda keeps with a captured alias of `this`: the
 /// failed members of the object the alias names.
 pub(super) const ALIAS_FAILURES: &str = "\0pklr:alias-failures:";
+
+/// Bound in the scope of a type constraint to the value being checked, which
+/// is its `this` and is complete.
+pub(super) const CONSTRAINED_VALUE: &str = "\0pklr:constrained-value";
 
 /// Bound in the scope of a generator body, whose `this` is its receiver.
 pub(super) const RECEIVER_THIS: &str = "\0pklr:receiver-this";
@@ -254,6 +259,22 @@ impl Scope {
         body
     }
 
+    /// The scope to walk again, at this one, a body that was opened before: it
+    /// keeps the header that body had.
+    pub(super) fn rewalk_body(&self) -> Self {
+        let mut level = Some(self);
+        while let Some(scope) = level {
+            if scope.generator_header.is_some() {
+                break;
+            }
+            if scope.header.is_some() {
+                return self.child();
+            }
+            level = scope.parent.as_deref();
+        }
+        self.open_body()
+    }
+
     /// The header to capture along with this scope.
     fn kept_header(&self) -> HeaderScope {
         let mut level = Some(self);
@@ -279,16 +300,23 @@ impl Scope {
     }
 
     /// Where to evaluate an entry key, spread, condition or collection written
-    /// in the body evaluated here: around the body, unless it reads `super`.
-    pub(super) fn header_for(&self, expr: &Expr) -> &Scope {
+    /// in the body evaluated here: around the body, with the body's `super`.
+    pub(super) fn header_for(&self, expr: &Expr) -> Cow<'_, Scope> {
         // An internal name is bound by the evaluator in the body's own scope.
-        if matches!(expr, Expr::Ident(name) if name.starts_with('\0'))
-            || super::analysis::expr_mentions(expr, "super")
-        {
-            self
-        } else {
-            self.header()
+        if matches!(expr, Expr::Ident(name) if name.starts_with('\0')) {
+            return Cow::Borrowed(self);
         }
+        let header = self.header();
+        if !super::analysis::expr_mentions(expr, "super") {
+            return Cow::Borrowed(header);
+        }
+        let mut scope = header.child();
+        if let Some(parent) = self.get("super") {
+            scope.set("super", parent.clone());
+        }
+        scope.receiver_entries = self.receiver_entries.clone();
+        scope.receiver_list_base = self.receiver_list_base;
+        Cow::Owned(scope)
     }
 
     /// A copy of this body's scope for a `when` to run its body in.

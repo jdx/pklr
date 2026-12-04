@@ -9508,3 +9508,41 @@ fn a_body_reads_through_this_what_a_later_entry_writes() {
         assert!(error.contains(expected), "{src}: {error}");
     }
 }
+
+#[test]
+fn a_quoted_type_name_keeps_its_default_and_a_checked_map_is_complete() {
+    assert_eq!(
+        eval("typealias `Int<X>` = Dynamic\nclass Z { x: `Int<X>` }\ny = new Z {}.x\n")["y"],
+        serde_json::json!({})
+    );
+    for src in [
+        "typealias `C?` = Int\nclass Z { x: `C?` }\ny = new Z {}.x\n",
+        "abstract class `C?` {}\nclass Z { x: `C?` }\ny = new Z {}.x\n",
+    ] {
+        let error = eval_fails(src);
+        assert!(
+            error.contains("Tried to read property `x`"),
+            "{src}: {error}"
+        );
+    }
+    assert_eq!(
+        eval("y: Map<String, Int>(this.length == 1 && this.keys.length == 1) = Map(\"a\", 1)\n")["y"],
+        serde_json::json!({"a": 1})
+    );
+}
+
+#[test]
+fn a_header_that_reads_super_keeps_the_scope_around_the_body() {
+    for (src, expected) in [
+        (
+            "k = \"o\"\nlocal base = new Mapping { [\"o\"] = 0 }\ny = (base) { local k = \"i\"; [if (true) k else super.foo] = 1 }\n",
+            serde_json::json!({"o": 1}),
+        ),
+        (
+            "local xs = List(1)\ny = new Listing { local xs = List(2, 3); for (v in xs) { v }; super.length }\n",
+            serde_json::json!([1, 2]),
+        ),
+    ] {
+        assert_eq!(eval(src)["y"], expected, "{src}");
+    }
+}

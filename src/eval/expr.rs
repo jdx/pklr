@@ -604,7 +604,9 @@ impl Evaluator {
                 }
                 // An object that is still being built has no source yet; it is
                 // not a `Map`, and its members may still be coming.
-                let pending = matches!(obj, Value::Object(_, None))
+                let pending = matches!(&obj, Value::Object(members, None)
+                    if !matches!(scope.get(CONSTRAINED_VALUE),
+                        Some(Value::Object(checked, None)) if Arc::ptr_eq(checked, members)))
                     && (is_this_expr(obj_expr, scope)
                         || matches!(obj_expr.as_ref(), Expr::Ident(name)
                             if name == "module" || name == "outer"));

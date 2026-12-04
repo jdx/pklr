@@ -22,7 +22,7 @@ impl Evaluator {
             crate::stack::limit_hit();
             return Err(Error::Eval("maximum recursion depth exceeded".into()));
         }
-        let scope = scope.open_body();
+        let scope = scope.rewalk_body();
         let mut locals = inherited_locals.to_vec();
         for entry in entries {
             match entry {
@@ -43,7 +43,7 @@ impl Evaluator {
                     *position += 1;
                 }
                 Entry::DynProperty(index, expr) => {
-                    let index = self.eval_expr(index, scope.header_for(index), depth + 1)?;
+                    let index = self.eval_expr(index, &scope.header_for(index), depth + 1)?;
                     let Value::Int(index) = index else {
                         return Err(Error::Eval(
                             "listing index amendment requires an Int index".into(),
@@ -81,7 +81,7 @@ impl Evaluator {
                     *position = (*position).max(index + 1);
                 }
                 Entry::Spread(expr) => {
-                    let spread = self.eval_expr(expr, &scope, depth + 1)?;
+                    let spread = self.eval_expr(expr, &scope.header_for(expr), depth + 1)?;
                     self.raise_failed_spread(&spread)?;
                     let values = listing_spread_values(spread)?;
                     if target >= *position && target - *position < values.len() {
@@ -92,7 +92,7 @@ impl Evaluator {
                 Entry::ForGenerator(generator) => {
                     let collection = self.eval_expr(
                         &generator.collection,
-                        scope.header_for(&generator.collection),
+                        &scope.header_for(&generator.collection),
                         depth + 1,
                     )?;
                     for (key, item) in collection_to_items(collection)? {
@@ -128,7 +128,7 @@ impl Evaluator {
                 Entry::WhenGenerator(generator) => {
                     let condition = self.eval_expr(
                         &generator.condition,
-                        scope.header_for(&generator.condition),
+                        &scope.header_for(&generator.condition),
                         depth + 1,
                     )?;
                     let selected = if expect_bool(&condition)? {
@@ -266,7 +266,7 @@ impl Evaluator {
                 }
                 Entry::DynProperty(index, value) => {
                     let index =
-                        self.eval_expr(index, listing_scope.header_for(index), depth + 1)?;
+                        self.eval_expr(index, &listing_scope.header_for(index), depth + 1)?;
                     let Value::Int(index) = index else {
                         return Err(Error::Eval(format!(
                             "Expected key of type `Int`, but got type `{}`.",
@@ -305,14 +305,14 @@ impl Evaluator {
                     items[index] = self.defer_member_error(element)?;
                 }
                 Entry::Spread(expr) => {
-                    let value = self.eval_expr(expr, listing_scope.header_for(expr), depth + 1)?;
+                    let value = self.eval_expr(expr, &listing_scope.header_for(expr), depth + 1)?;
                     self.raise_failed_spread(&value)?;
                     items.extend(listing_spread_values(value)?.iter().cloned());
                 }
                 Entry::ForGenerator(generator) => {
                     let collection = self.eval_expr(
                         &generator.collection,
-                        listing_scope.header_for(&generator.collection),
+                        &listing_scope.header_for(&generator.collection),
                         depth + 1,
                     )?;
                     for (key, value) in collection_to_items(collection)? {
@@ -337,7 +337,7 @@ impl Evaluator {
                 Entry::WhenGenerator(generator) => {
                     let condition = self.eval_expr(
                         &generator.condition,
-                        listing_scope.header_for(&generator.condition),
+                        &listing_scope.header_for(&generator.condition),
                         depth + 1,
                     )?;
                     let selected = if expect_bool(&condition)? {

@@ -1076,7 +1076,7 @@ impl Evaluator {
                         scope
                     });
                     let entry_scope = mapping_scope.as_ref().unwrap_or(&entry_scope);
-                    let key_scope = entry_scope.header_for(key_expr);
+                    let key_scope = &entry_scope.header_for(key_expr);
                     let class_key = ev.class_key_of(key_expr, key_scope);
                     let key = class_key
                         .is_none()
@@ -1493,7 +1493,7 @@ impl Evaluator {
                     if &*prop.name == "default"
                         && (explicit_default.is_some() || !type_defaults.is_empty()) => {}
                 Entry::Spread(e) => {
-                    let val = ev.eval_expr(e, entry_scope.header_for(e), depth + 1)?;
+                    let val = ev.eval_expr(e, &entry_scope.header_for(e), depth + 1)?;
                     check_iterable(&val)?;
                     ev.raise_failed_spread(&val)?;
                     if let Value::List(items) = &val
@@ -1557,7 +1557,7 @@ impl Evaluator {
                 Entry::ForGenerator(fgen) => {
                     let collection = ev.eval_expr(
                         &fgen.collection,
-                        entry_scope.header_for(&fgen.collection),
+                        &entry_scope.header_for(&fgen.collection),
                         depth + 1,
                     )?;
                     for (k, v) in collection_to_items(collection)? {
@@ -1588,7 +1588,7 @@ impl Evaluator {
                 Entry::WhenGenerator(generator) => {
                     let condition = ev.eval_expr(
                         &generator.condition,
-                        entry_scope.header_for(&generator.condition),
+                        &entry_scope.header_for(&generator.condition),
                         depth + 1,
                     )?;
                     let selected = if expect_bool(&condition)? {
