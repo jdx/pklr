@@ -25,6 +25,13 @@ fn is_member_failure(error: &Error) -> bool {
     }
 }
 
+/// Whether `message` is a failure that a member of a class instance can keep
+/// until it is read. A name or property that was not found may be declared by
+/// the time the body around it is evaluated again, so it propagates.
+pub(super) fn is_deferrable_member_failure(message: &str) -> bool {
+    is_member_failure(&Error::Eval(message.to_string())) && !message.starts_with("Cannot find ")
+}
+
 /// The members of `value` that a read of the whole collection raises, as the
 /// first failed one.
 fn failed_member(value: &Value) -> Option<&Arc<str>> {
@@ -182,36 +189,108 @@ pub(super) fn same_storage(a: &Value, b: &Value) -> bool {
     }
 }
 
+/// Whether two instances of a class are the same, down to the members that
+/// failed. Pkl finds them equal, but reads every member of a `Dynamic`.
+fn fail_alike(a: &Value, b: &Value) -> bool {
+    let (Value::Object(a_map, Some(a_source)), Value::Object(b_map, Some(b_source))) = (a, b)
+    else {
+        return false;
+    };
+    // A failure further down is not compared, so it is read.
+    let nested = |map: &ObjectMap| map.values().any(|value| deep_failed(value).is_some());
+    a_source.type_name.is_some()
+        && a_source.poisoned_members.is_some()
+        && a_source.poisoned_members == b_source.poisoned_members
+        && !nested(a_map)
+        && !nested(b_map)
+        && values_eq(a, b)
+}
+
+/// Whether one object is a module and the other plainly is not: a
+/// `new Dynamic`, or an object with a member the module lacks. A module that
+/// amends another is not marked as one, so the mark alone differing says
+/// nothing, but it adds no member. It may have no source, like a `Map`, so an
+/// empty `Map` cannot be told from it.
+fn is_module_and_unlike(
+    a: (&ObjectMap, Option<&ObjectSource>),
+    b: (&ObjectMap, Option<&ObjectSource>),
+) -> bool {
+    let is_module = |source: Option<&ObjectSource>| source.is_some_and(|source| source.is_module);
+    let (module, other) = match (is_module(a.1), is_module(b.1)) {
+        (true, false) => (a, b),
+        (false, true) => (b, a),
+        _ => return false,
+    };
+    other
+        .1
+        .is_some_and(|source| source.kind == ObjectKind::Dynamic)
+        || !member_names(other).is_subset(&member_names(module))
+}
+
+/// The names of an object's members, failed ones included.
+fn member_names<'a>((map, source): (&'a ObjectMap, Option<&'a ObjectSource>)) -> HashSet<&'a str> {
+    let failed = source
+        .and_then(|source| source.poisoned_members.as_ref())
+        .into_iter()
+        .flat_map(|members| members.keys());
+    map.keys().chain(failed).map(|name| &**name).collect()
+}
+
+/// Whether an object is a `Dynamic`, and not a class instance, a module or a
+/// `Mapping`.
+fn is_untyped_dynamic(source: Option<&ObjectSource>) -> bool {
+    source.is_some_and(|source| {
+        source.type_name.is_none()
+            && !source.is_module
+            && source.kind.dynamic_as_object() == ObjectKind::Object
+    })
+}
+
 /// The first failed member anywhere inside `value`. A collection met again
-/// through another path is not walked twice.
-fn deep_failed<'v>(
-    value: &'v Value,
-    depth: usize,
-    seen: &mut HashSet<usize>,
-) -> Option<&'v Arc<str>> {
-    if depth > 64 {
-        return None;
-    }
-    match value {
-        Value::Failed(message) => Some(message),
-        Value::List(items) => {
-            if !seen.insert(items.storage_addr()) {
-                return None;
+/// through another path is not walked twice. The walk keeps its own stack, so
+/// it reaches a failure however deeply it is nested.
+fn deep_failed(value: &Value) -> Option<&str> {
+    let mut seen = HashSet::default();
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        let first_child = pending.len();
+        match value {
+            Value::Failed(message) => return Some(message),
+            Value::List(items) => {
+                if seen.insert(items.storage_addr()) {
+                    pending.extend(items.iter());
+                }
             }
-            items
-                .iter()
-                .find_map(|item| deep_failed(item, depth + 1, seen))
-        }
-        Value::Object(map, source) => {
-            if !seen.insert(Arc::as_ptr(map) as *const () as usize) {
-                return None;
+            Value::Object(map, source) => {
+                if !seen.insert(Arc::as_ptr(map) as *const () as usize) {
+                    continue;
+                }
+                // A class declaration's members are only its defaults, and a
+                // class is compared by identity.
+                if source
+                    .as_ref()
+                    .is_some_and(|source| source.kind == ObjectKind::Class)
+                {
+                    continue;
+                }
+                // A failed member of an instance, which reading every member
+                // raises.
+                if let Some(member) = source
+                    .as_ref()
+                    .and_then(|source| source.poisoned_members.as_ref())
+                    .and_then(|members| members.values().find(|member| member.rendered))
+                {
+                    return Some(&member.message);
+                }
+                pending.extend(map.values());
+                pending.extend(source.iter().flat_map(|source| source.elements.iter()));
             }
-            map.values()
-                .chain(source.iter().flat_map(|source| source.elements.iter()))
-                .find_map(|item| deep_failed(item, depth + 1, seen))
+            _ => {}
         }
-        _ => None,
+        // Popped from the end, so the first child goes last.
+        pending[first_child..].reverse();
     }
+    None
 }
 
 impl Evaluator {
@@ -237,7 +316,82 @@ impl Evaluator {
 
     /// Whether a member of `value` failed.
     pub(super) fn holds_failed(&self, value: &Value) -> bool {
-        self.failed_seen && deep_failed(value, 0, &mut HashSet::default()).is_some()
+        self.failed_seen && deep_failed(value).is_some()
+    }
+
+    /// The error comparing `a` with `b` raises. A value equals itself, and
+    /// the elements of two lists are compared in pairs. `false` when that
+    /// found the values different.
+    pub(super) fn raise_compared_failures(&self, a: &Value, b: &Value) -> Result<bool> {
+        if !self.failed_seen
+            || (self.raise_deep_failed(a).is_ok() && self.raise_deep_failed(b).is_ok())
+        {
+            return Ok(true);
+        }
+        self.raise_paired_failures(a, b, &mut HashSet::default())
+    }
+
+    /// `raise_compared_failures` for values holding a failure, returning
+    /// whether they are equal: like the comparison, it reads nothing past the
+    /// first difference. A pair of lists met again through another path is not
+    /// walked twice.
+    fn raise_paired_failures(
+        &self,
+        a: &Value,
+        b: &Value,
+        seen: &mut HashSet<(usize, usize)>,
+    ) -> Result<bool> {
+        if crate::stack::exhausted() {
+            crate::stack::limit_hit();
+            return Err(Error::Eval("maximum recursion depth exceeded".into()));
+        }
+        if same_storage(a, b) || fail_alike(a, b) {
+            return Ok(true);
+        }
+        match (a, b) {
+            // `Dynamic`s of different lengths are still read.
+            (Value::List(a_items), Value::List(b_items))
+                if a_items.kind() != b_items.kind()
+                    || (a_items.len() != b_items.len() && a_items.kind() != ListKind::Dynamic) =>
+            {
+                return Ok(false);
+            }
+            // The elements of a `Dynamic` are all read, like its members.
+            (Value::List(a_items), Value::List(b_items))
+                if !matches!(a_items.kind(), ListKind::Set | ListKind::Dynamic) =>
+            {
+                // The walk ends at a difference, so a pair met before was equal.
+                if !seen.insert((a_items.storage_addr(), b_items.storage_addr())) {
+                    return Ok(true);
+                }
+                for (a, b) in a_items.iter().zip(b_items.iter()) {
+                    if !self.raise_paired_failures(a, b, seen)? {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
+            }
+            // Values of different types or classes differ without being read.
+            (Value::Object(a_map, a_source), Value::Object(b_map, b_source))
+                if object_kinds_match(a_source.as_deref(), b_source.as_deref()) == Some(false)
+                    || is_module_and_unlike(
+                        (a_map, a_source.as_deref()),
+                        (b_map, b_source.as_deref()),
+                    ) =>
+            {
+                return Ok(false);
+            }
+            (Value::Failed(_), _) | (_, Value::Failed(_)) => {}
+            (Value::List(_), Value::List(_)) | (Value::Object(..), Value::Object(..)) => {}
+            // An element-only `Dynamic` is held as a list.
+            (Value::List(list), Value::Object(_, source))
+            | (Value::Object(_, source), Value::List(list))
+                if list.kind() == ListKind::Dynamic && is_untyped_dynamic(source.as_deref()) => {}
+            _ => return Ok(values_eq(a, b)),
+        }
+        self.raise_deep_failed(a)?;
+        self.raise_deep_failed(b)?;
+        Ok(values_eq(a, b))
     }
 
     /// The error of a failed member inside `value`, for an operation that
@@ -246,7 +400,7 @@ impl Evaluator {
         if !self.failed_seen {
             return Ok(());
         }
-        match deep_failed(value, 0, &mut HashSet::default()) {
+        match deep_failed(value) {
             Some(message) => Err(Error::Eval(message.to_string())),
             None => Ok(()),
         }

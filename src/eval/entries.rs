@@ -452,13 +452,6 @@ impl Evaluator {
                 let instance = self.eval_amended_object(map, source, &[], scope, depth);
                 self.active_typed_defaults.remove(class_identity.as_str());
                 let instance = instance?;
-                // A member the default leaves undefined is only an error if
-                // nothing amends it before it is read.
-                if let Some(message) = rendered_member_failure(&instance)
-                    .filter(|message| !message.ends_with("but its value is undefined."))
-                {
-                    return Err(Error::Eval(message.to_string()));
-                }
                 default = Some(instance);
             }
             if let Some(default) = &mut default {
@@ -691,7 +684,7 @@ impl Evaluator {
             this_source,
             failed_locals,
             failed_properties,
-            deferred_undefined: IndexMap::new(),
+            deferred_members: IndexMap::new(),
             non_const_members,
             bound_members,
             inherited_seeded,
@@ -827,7 +820,12 @@ impl Evaluator {
             .collect();
         // A body that yields only elements (`...list`, a generator) makes an
         // element-only `Dynamic`, as `new Dynamic { 1; 2 }` does.
-        if st.map.is_empty() && st.all_props.is_empty() && !st.elements.is_empty() {
+        // A `Dynamic` keeping a failed member of its base is not element-only.
+        let keeps_failed = cx.inherited_source.is_some_and(|source| {
+            source.kind == ObjectKind::Dynamic && source.poisoned_members.is_some()
+        });
+        if st.map.is_empty() && st.all_props.is_empty() && !st.elements.is_empty() && !keeps_failed
+        {
             return Ok(Value::List(ListValue::new(ListKind::Dynamic, st.elements)));
         }
         let source = ObjectSource {
@@ -848,8 +846,8 @@ impl Evaluator {
             elements: st.elements,
             mapping_value_types: Vec::new(),
             deprecated: collect_deprecated(entries),
-            poisoned_members: (!st.deferred_undefined.is_empty())
-                .then(|| Arc::new(std::mem::take(&mut st.deferred_undefined))),
+            poisoned_members: (!st.deferred_members.is_empty())
+                .then(|| Arc::new(std::mem::take(&mut st.deferred_members))),
             module_annotations: inherited_source
                 .and_then(|source| source.module_annotations.clone()),
             declared_as: None,
@@ -1255,6 +1253,13 @@ impl Evaluator {
                 );
                 let val = self.eval_expr(expr, &active_scope, cx.depth)?;
                 check_iterable(&val)?;
+                // A spread copies every member, so it reads them all.
+                if let Value::Object(_, source) = &val
+                    && let Some((_, member)) =
+                        super::members::rendered_poisoned_members(source.as_deref()).next()
+                {
+                    return Err(Error::Eval(member.message.clone()));
+                }
                 match val {
                     Value::Object(m, source) => {
                         if let Some(inherited) = cx.inherited_source
@@ -1292,6 +1297,7 @@ impl Evaluator {
                             m.iter().map(|(k, v)| (k.clone(), v.clone())),
                             cx.mapping_entries,
                         );
+                        replace_failed_members(cx, st, &m);
                         extend_object_entries(&mut st.map, &m, cx.mapping_entries);
                         st.member_entry_indices
                             .extend(m.keys().cloned().map(|key| (key, entry_index)));
@@ -1569,6 +1575,17 @@ impl Evaluator {
                 st.failed_properties.push((entry_index, message));
                 return Ok(());
             }
+            // Pkl evaluates a class member only when it is read, so a class
+            // or an instance that fails to evaluate one keeps the error: an
+            // amendment may change what the member reads, or replace it.
+            Err(Error::Eval(message))
+                if self.is_class_body(cx)
+                    && super::failed::is_deferrable_member_failure(&message) =>
+            {
+                drop(active_scope);
+                self.defer_class_member(cx, st, prop, message);
+                return Ok(());
+            }
             Err(error) => return Err(error),
         };
         // Release the entry scope first: it may share the object
@@ -1811,6 +1828,7 @@ impl Evaluator {
             m.iter().map(|(k, v)| (k.clone(), v.clone())),
             cx.mapping_entries,
         );
+        replace_failed_members(cx, st, m);
         for name in m.keys() {
             if body_member_is_non_const(body, name) {
                 st.non_const_members.insert(nm(name));
@@ -1950,14 +1968,8 @@ impl Evaluator {
                 };
                 // Only a class's defaults and its instances wait for a member
                 // to be supplied; an ordinary object has nothing to supply it.
-                let template = self
-                    .class_template_bodies
-                    .contains(&(Arc::as_ptr(cx.entries) as usize));
-                if template
-                    || cx.inherited_source.is_some_and(|source| {
-                        source.type_name.is_some() || source.type_identity.is_some()
-                    })
-                {
+                let template = self.is_class_template(cx);
+                if self.is_class_body(cx) {
                     for (entry_index, message) in std::mem::take(&mut st.failed_properties) {
                         let Some((sibling, hidden)) = valueless(&message) else {
                             st.failed_properties.push((entry_index, message));
@@ -1965,6 +1977,7 @@ impl Evaluator {
                         };
                         // A hidden sibling is not reported as undefined later,
                         // so an instance's member that read it keeps the error.
+                        self.failed_seen |= hidden && !template;
                         if hidden
                             && !template
                             && let Entry::Property(prop) = &cx.entries[entry_index]
@@ -1972,13 +1985,24 @@ impl Evaluator {
                             && !has_modifier(&prop.modifiers, Modifier::Local)
                         {
                             self.rendered_member_failed = true;
-                            st.deferred_undefined.insert(
+                            st.deferred_members.insert(
                                 prop.name.clone(),
                                 PoisonedMember {
                                     message: undefined_property_message(&sibling),
                                     rendered: true,
                                 },
                             );
+                        }
+                    }
+                }
+                if self.is_class_body(cx) {
+                    for (entry_index, message) in std::mem::take(&mut st.failed_properties) {
+                        if let Entry::Property(prop) = &cx.entries[entry_index]
+                            && super::failed::is_deferrable_member_failure(&message)
+                        {
+                            self.defer_class_member(cx, st, prop, message);
+                        } else {
+                            st.failed_properties.push((entry_index, message));
                         }
                     }
                 }
@@ -1989,6 +2013,48 @@ impl Evaluator {
             }
         }
         Ok(())
+    }
+
+    /// Whether `cx` is the body of a class declaration.
+    fn is_class_template(&self, cx: &BodyContext) -> bool {
+        self.class_template_bodies
+            .contains(&(Arc::as_ptr(cx.entries) as usize))
+    }
+
+    /// Whether `cx` is the body of a class or of an instance of one.
+    fn is_class_body(&self, cx: &BodyContext) -> bool {
+        self.is_class_template(cx)
+            || cx
+                .inherited_source
+                .is_some_and(|source| source.type_name.is_some() || source.type_identity.is_some())
+    }
+
+    /// Keep the failure of the member `prop`, to be raised when it is read, or
+    /// when the object is rendered if the member is part of its output.
+    fn defer_class_member(
+        &mut self,
+        cx: &BodyContext,
+        st: &mut BodyState,
+        prop: &Property,
+        message: String,
+    ) {
+        if cx.binds_declared(&prop.name) {
+            st.child_scope
+                .declare_poisoned(prop.name.clone(), message.clone());
+        } else {
+            st.child_scope.poison(prop.name.clone(), message.clone());
+        }
+        if has_modifier(&prop.modifiers, Modifier::Local) {
+            return;
+        }
+        let rendered = !has_modifier(&prop.modifiers, Modifier::Hidden);
+        // A class declaration is not output.
+        self.rendered_member_failed |= rendered && !self.is_class_template(cx);
+        // An operation that reads every member of a value looks for it.
+        self.failed_seen |= rendered;
+        st.map.shift_remove(&*prop.name);
+        st.deferred_members
+            .insert(prop.name.clone(), PoisonedMember { message, rendered });
     }
 
     /// Evaluate again the non-property output entries that failed while a
@@ -2053,6 +2119,24 @@ impl Evaluator {
             st.child_scope.set(name, val);
         }
         Ok(())
+    }
+}
+
+/// Values a spread or generator assigns replace members that failed, including
+/// ones still waiting to be retried.
+fn replace_failed_members(cx: &BodyContext, st: &mut BodyState, assigned: &ObjectMap) {
+    if st.deferred_members.is_empty() && st.failed_properties.is_empty() {
+        return;
+    }
+    for (name, value) in assigned {
+        let deferred = st.deferred_members.shift_remove(&**name).is_some();
+        let waiting = st.failed_properties.len();
+        st.failed_properties.retain(|(index, _)| {
+            !matches!(&cx.entries[*index], Entry::Property(prop) if *prop.name == **name)
+        });
+        if deferred || waiting != st.failed_properties.len() {
+            st.child_scope.set(name, value.clone());
+        }
     }
 }
 
@@ -2123,7 +2207,7 @@ struct BodyState<'a> {
     /// Members of a class instance that read a hidden property left undefined,
     /// with the read's error. They stay out of the object and raise it when
     /// read or rendered.
-    deferred_undefined: IndexMap<Name, PoisonedMember>,
+    deferred_members: IndexMap<Name, PoisonedMember>,
     /// The members a const local may not read.
     non_const_members: HashSet<Name>,
     bound_members: HashSet<Name>,

@@ -5,7 +5,7 @@ use super::*;
 use crate::parser::TypeExpr;
 
 /// What every undefined-property message ends with.
-const UNDEFINED_SUFFIX: &str = "but its value is undefined.";
+pub(super) const UNDEFINED_SUFFIX: &str = "but its value is undefined.";
 
 impl Evaluator {
     /// Rewrite assignments of untyped `new` on an instance to amend the
@@ -750,7 +750,10 @@ impl Evaluator {
             || matches!(&result, Value::Object(map, Some(source)) if has_stale_undefined(source, map)))
             && let Value::Object(map, Some(source)) = result
         {
-            self.rendered_member_failed |= type_failures.values().any(|member| member.rendered);
+            let rendered = type_failures.values().any(|member| member.rendered);
+            self.rendered_member_failed |= rendered;
+            // `==` and hashing look for failed members only once one is seen.
+            self.failed_seen |= rendered;
             let mut source = Arc::unwrap_or_clone(source);
             let mut poisoned = source
                 .poisoned_members
@@ -763,6 +766,42 @@ impl Evaluator {
             poisoned.extend(type_failures);
             source.poisoned_members = Some(Arc::new(poisoned));
             result = Value::Object(map, Some(Arc::new(source)));
+        }
+        // A `Dynamic` made from a typed object has no body that would fail
+        // again, so a failed member it keeps lasts until something assigns it.
+        if base_source.kind == ObjectKind::Dynamic
+            && let Some(failed) = &base_source.poisoned_members
+            && let Value::Object(map, Some(source)) = &mut result
+        {
+            let kept: Vec<_> = failed
+                .iter()
+                .filter(|(name, _)| {
+                    !map.contains_key(&***name)
+                        // A `local` of the same name overrides nothing.
+                        && !overlay_entries.iter().any(|entry| {
+                            matches!(entry, Entry::Property(prop)
+                                if prop.name == **name
+                                    && (prop.value.is_some() || prop.body.is_some())
+                                    && !has_modifier(&prop.modifiers, Modifier::Local))
+                        })
+                })
+                .collect();
+            if !kept.is_empty() {
+                let source = Arc::make_mut(source);
+                let mut poisoned = source
+                    .poisoned_members
+                    .as_deref()
+                    .cloned()
+                    .unwrap_or_default();
+                for (name, member) in kept {
+                    self.rendered_member_failed |= member.rendered;
+                    self.failed_seen |= member.rendered;
+                    poisoned
+                        .entry(name.clone())
+                        .or_insert_with(|| member.clone());
+                }
+                source.poisoned_members = Some(Arc::new(poisoned));
+            }
         }
         // Amending an object preserves its class identity (so `is Foo` and
         // output converters still match). eval_entries does not know the base

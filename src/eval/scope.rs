@@ -405,6 +405,18 @@ impl Scope {
         })
     }
 
+    /// The error of member `name` of the object `this` names here: a failure
+    /// recorded no further out than the body that binds `this`.
+    pub(super) fn this_member_poison(&self, name: &str) -> Option<&String> {
+        self.poisoned.get(name).or_else(|| {
+            if self.vars.contains_key("this") {
+                None
+            } else {
+                self.parent.as_ref()?.this_member_poison(name)
+            }
+        })
+    }
+
     pub(super) fn set_type_alias(
         &mut self,
         name: impl Into<Name>,

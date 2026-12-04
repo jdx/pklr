@@ -482,6 +482,12 @@ impl Evaluator {
                     .any(|property| **property == **name)
                     .then(|| source.scope().get(&**name).cloned())?
             };
+            if let Some(message) = poisoned_member_error(source.as_deref(), name) {
+                return match method {
+                    "hasProperty" => Ok(Some(Value::Bool(true))),
+                    _ => Err(Error::Eval(message)),
+                };
+            }
             let found = map.get(&**name).cloned().or_else(hidden);
             return match (method, found) {
                 ("hasProperty", found) => Ok(Some(Value::Bool(found.is_some()))),
@@ -770,10 +776,16 @@ impl Evaluator {
                 let key = args.first().and_then(|v| v.as_str()).unwrap_or("");
                 Ok(Some(Value::Bool(map.contains_key(key))))
             }
-            (Value::Object(map, source), "toMap") => Ok(Some(Value::Object(
-                reference_safe_members(map, source.as_deref()),
-                None,
-            ))),
+            (Value::Object(map, source), "toMap") => {
+                // A `Map` holds every member, so converting reads them all.
+                if let Some(member) = rendered_poisoned_members(source.as_deref()).next() {
+                    return Err(Error::Eval(member.1.message.clone()));
+                }
+                Ok(Some(Value::Object(
+                    reference_safe_members(map, source.as_deref()),
+                    None,
+                )))
+            }
             // `Map.toMapping()` is a `Mapping`, which can be amended.
             (Value::Object(map, source), "toMapping") => Ok(Some(Value::Object(
                 reference_safe_members(map, source.as_deref()),
@@ -831,6 +843,12 @@ impl Evaluator {
                 name @ ("hasProperty" | "getProperty" | "getPropertyOrNull"),
             ) if source.kind != ObjectKind::Mapping => {
                 let wanted = require_str_arg(args, 0, name)?;
+                if let Some(message) = poisoned_member_error(Some(source.as_ref()), wanted) {
+                    return match name {
+                        "hasProperty" => Ok(Some(Value::Bool(true))),
+                        _ => Err(Error::Eval(message)),
+                    };
+                }
                 let evaluated = source.evaluated_properties.iter().any(|p| &**p == wanted);
                 // Hidden properties are not in `map`; they live in the scope.
                 let found = map
@@ -876,12 +894,23 @@ impl Evaluator {
             }
             (Value::Object(map, source), "toDynamic") => {
                 let members = without_class_members(map, source.as_deref());
-                Ok(Some(stdlib::dynamic_object(members, |key| {
+                let mut dynamic = stdlib::dynamic_object(members, |key| {
                     self.mapping_key_values
                         .get(key)
                         .cloned()
                         .unwrap_or_else(|| crate::value::mapping_storage_value(key))
-                })))
+                });
+                // A member that failed is still a member of the `Dynamic`, and
+                // raises its error when read.
+                let failed: IndexMap<_, _> = rendered_poisoned_members(source.as_deref())
+                    .map(|(name, member)| (name.clone(), member.clone()))
+                    .collect();
+                if !failed.is_empty()
+                    && let Value::Object(_, Some(dynamic_source)) = &mut dynamic
+                {
+                    Arc::make_mut(dynamic_source).poisoned_members = Some(Arc::new(failed));
+                }
+                Ok(Some(dynamic))
             }
 
             // Int/Float methods

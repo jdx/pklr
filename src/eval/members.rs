@@ -337,12 +337,14 @@ impl Evaluator {
     }
 }
 
+#[cfg(not(feature = "native-io"))]
 /// The error of the first failed member rendering `value` would output: a
 /// failed property of a module object it contains.
 pub(super) fn rendered_member_failure(value: &Value) -> Option<&str> {
     rendered_member_failure_in(value, &mut HashSet::default())
 }
 
+#[cfg(not(feature = "native-io"))]
 /// A module's value can hold amended copies of itself (`(this) { ... }`), so
 /// its members share sub-objects and the same one is reachable many ways:
 /// each shared object is searched once, or the walk is exponential.
@@ -373,6 +375,17 @@ fn rendered_member_failure_in<'a>(value: &'a Value, seen: &mut HashSet<usize>) -
         Value::Failed(message) => Some(&**message),
         _ => None,
     }
+}
+
+/// The members of an object that failed to evaluate and that it outputs.
+pub(super) fn rendered_poisoned_members(
+    source: Option<&ObjectSource>,
+) -> impl Iterator<Item = (&Name, &PoisonedMember)> {
+    source
+        .and_then(|source| source.poisoned_members.as_deref())
+        .into_iter()
+        .flatten()
+        .filter(|(_, member)| member.rendered)
 }
 
 /// Return a deferred member error when that exact member is read.

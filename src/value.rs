@@ -506,11 +506,15 @@ impl ObjectSource {
     /// abstract module marker, or a bare Mapping tag), with no entries to
     /// rebuild the object from on amendment.
     pub(crate) fn is_metadata_only(&self) -> bool {
-        (self.poisoned_members.is_some()
-            || self.is_abstract
-            || self.module_annotations.is_some()
-            || !self.deprecated.is_empty()
-            || (matches!(self.kind, ObjectKind::Mapping) && self.mapping_value_types.is_empty()))
+        // A `Dynamic` made from a typed object whose members all failed keeps
+        // no entries, but is rebuilt like any other.
+        self.kind != ObjectKind::Dynamic
+            && (self.poisoned_members.is_some()
+                || self.is_abstract
+                || self.module_annotations.is_some()
+                || !self.deprecated.is_empty()
+                || (matches!(self.kind, ObjectKind::Mapping)
+                    && self.mapping_value_types.is_empty()))
             && self.entries.is_empty()
             && self.evaluated_properties.is_empty()
             && self.type_name.is_none()

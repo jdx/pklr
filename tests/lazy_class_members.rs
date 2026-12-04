@@ -1,0 +1,534 @@
+//! A class member that fails to evaluate is an error only when it is read, as
+//! in pkl: an amendment may change what it reads first.
+
+#![cfg(feature = "native-io")]
+
+use serde_json::json;
+
+fn eval(src: &str) -> pklr::Result<serde_json::Value> {
+    let dir = std::env::temp_dir().join(format!(
+        "pklr_lazy_class_members_{}_{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("test.pkl");
+    std::fs::write(&path, src).unwrap();
+    let result = pklr::eval_to_json(&path);
+    std::fs::remove_dir_all(&dir).unwrap();
+    result
+}
+
+#[track_caller]
+fn assert_fails(src: &str, message: &str) {
+    match eval(src) {
+        Ok(value) => panic!("expected `{message}`, got {value}\n{src}"),
+        Err(error) => assert!(error.to_string().contains(message), "{error}\n{src}"),
+    }
+}
+
+const REQUIRED: &str = r#"
+open class Step { check: String? }
+class S extends Step {
+  hidden scheme: String
+  check = "echo \(scheme)"
+}
+local x = new S {}
+"#;
+
+const UNDEFINED: &str = "Tried to read property `scheme` but its value is undefined.";
+
+#[test]
+fn required_property_is_reported_through_converters() {
+    for converter in [
+        "(s) -> s.toDynamic()",
+        "(s) -> s.toMap()",
+        "(s) -> new Dynamic { kind = \"step\"; ...s.toMap().mapValues((_, v) -> v).toDynamic() }",
+    ] {
+        assert_fails(
+            &format!(
+                "{REQUIRED}y = x\noutput {{ renderer {{ converters {{ [Step] = {converter} }} }} }}\n"
+            ),
+            UNDEFINED,
+        );
+    }
+}
+
+#[test]
+fn converting_an_object_keeps_its_failed_members() {
+    for read in [
+        "x.toMap()",
+        "x.toDynamic()",
+        "x.toDynamic().check",
+        "x.toDynamic().toMap().keys",
+        "(x.toDynamic()) { extra = 1 }",
+        "new Dynamic { ...x.toDynamic() }",
+    ] {
+        assert_fails(&format!("{REQUIRED}y = {read}\n"), UNDEFINED);
+    }
+}
+
+#[test]
+fn converted_dynamic_can_replace_a_failed_member() {
+    let value = eval(&format!(
+        "{REQUIRED}y = (x.toDynamic()) {{ check = \"ok\" }}\n"
+    ))
+    .unwrap();
+    assert_eq!(value, json!({"y": {"check": "ok"}}));
+}
+
+const THROWS: &str = r#"
+open class Step { check: String? }
+class S extends Step {
+  hidden scheme: String?
+  check = "echo \(scheme ?? throw("set scheme"))"
+}
+"#;
+
+#[test]
+fn amending_an_instance_that_throws_evaluates_late() {
+    for src in [
+        "y = new S { scheme = \"ok\" }",
+        "y = (new S {}) { scheme = \"ok\" }",
+        "local x = new S {}\ny = (x) { scheme = \"ok\" }",
+        "local x: S = new {}\ny = (x) { scheme = \"ok\" }",
+        "y = (new S {}) { check = \"echo ok\" }",
+    ] {
+        let value = eval(&format!("{THROWS}{src}\n")).unwrap();
+        assert_eq!(value, json!({"y": {"check": "echo ok"}}), "{src}");
+    }
+}
+
+#[test]
+fn instance_that_throws_fails_when_the_member_is_read() {
+    for read in [
+        "new S {}",
+        "new S {}.check",
+        "new Listing { new S {} }",
+        "new S {}.toString()",
+        "\"\\(new S {})\"",
+        "new S {} == new S { scheme = \"ok\" }",
+        "new S {}.getProperty(\"check\")",
+        "Set(new S {})",
+        "new JsonRenderer {}.renderValue(new S {})",
+    ] {
+        assert_fails(&format!("{THROWS}y = {read}\n"), "set scheme");
+    }
+}
+
+#[test]
+fn members_that_are_not_read_do_not_fail() {
+    let value = eval(
+        r#"
+class S {
+  n = 0
+  hidden h = throw("never")
+  check = if (n == 0) throw("boom") else "ok"
+}
+local x = new S {}
+a = x.n
+b = x.hasProperty("check")
+"#,
+    )
+    .unwrap();
+    assert_eq!(value, json!({"a": 0, "b": true}));
+}
+
+#[test]
+fn subclass_member_that_throws_can_be_amended() {
+    let value = eval(
+        r#"
+open class A { n = 1; check = "a" }
+class B extends A {
+  check = if (n == 1) throw("b") else "b\(n)"
+  quoted = "<\(check)>"
+  through = this.check
+}
+y = new B { n = 2 }
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        value,
+        json!({"y": {"n": 2, "check": "b2", "quoted": "<b2>", "through": "b2"}})
+    );
+}
+
+#[test]
+fn null_coalescing_short_circuits() {
+    let value = eval(
+        r#"
+local s: String? = "ok"
+a = s ?? throw("no")
+b = "ok" ?? throw("no")
+c = s.toUpperCase() ?? throw("no")
+"#,
+    )
+    .unwrap();
+    assert_eq!(value, json!({"a": "ok", "b": "ok", "c": "OK"}));
+}
+
+#[test]
+fn comparing_collections_reads_their_members() {
+    for read in [
+        "a == b",
+        "a != b",
+        "Set(new S {}).length",
+        "new S {} == new S { scheme = \"ok\" }",
+    ] {
+        assert_fails(
+            &format!(
+                "{THROWS}local a = List(new S {{}})\nlocal b = List(new S {{ scheme = \"ok\" }})\ny = {read}\n"
+            ),
+            "set scheme",
+        );
+    }
+    let value = eval(&format!("{THROWS}local a = List(new S {{}})\ny = a == a\n")).unwrap();
+    assert_eq!(value, json!({"y": true}));
+}
+
+#[test]
+fn instances_that_fail_alike_are_equal() {
+    for src in [
+        format!("{THROWS}y = new S {{}} == new S {{}}\n"),
+        "class S { hidden m: String; check = m }\ny = new S {} == new S {}\n".to_string(),
+    ] {
+        assert_eq!(eval(&src).unwrap(), json!({"y": true}), "{src}");
+    }
+}
+
+#[test]
+fn comparing_reads_an_undefined_hidden_property() {
+    for read in ["new S {} == new S { m = \"a\" }", "Set(new S {}).length"] {
+        assert_fails(
+            &format!("class S {{ hidden m: String; check = m }}\ny = {read}\n"),
+            "Tried to read property `m` but its value is undefined.",
+        );
+    }
+}
+
+#[test]
+fn printing_a_class_reads_no_member() {
+    let value =
+        eval("class S { check = throw(\"boom\") }\ny = S.toString().endsWith(\"S\")\n").unwrap();
+    assert_eq!(value, json!({"y": true}));
+}
+
+#[test]
+fn a_local_does_not_replace_a_failed_member() {
+    assert_fails(
+        "class S { check = throw(\"boom\") }\nlocal x = new S {}\ny = (x.toDynamic()) { local check = \"ok\" }\n",
+        "boom",
+    );
+}
+
+#[test]
+fn spread_and_generated_values_replace_a_failed_member() {
+    for body in [
+        "...new Dynamic { check = \"ok\" }",
+        "when (true) { check = \"ok\" }",
+        "when (true) { local q = \"ok\"; check = q }",
+    ] {
+        let value = eval(&format!(
+            "class S {{ check = throw(\"boom\") }}\nlocal x = new S {{ {body} }}\ny = x.check\n"
+        ))
+        .unwrap();
+        assert_eq!(value, json!({"y": "ok"}), "{body}");
+    }
+}
+
+#[test]
+fn lists_of_the_same_failed_instances_are_equal() {
+    for src in [
+        "local a = List(x)\nlocal b = List(x)\ny = a == b",
+        "y = List(new S {}) == List(new S {})",
+    ] {
+        let value = eval(&format!("{THROWS}local x = new S {{}}\n{src}\n")).unwrap();
+        assert_eq!(value, json!({"y": true}), "{src}");
+    }
+    for read in [
+        "Set(x) == Set(x)",
+        "new T { s = x } == new T { s = x }",
+        "List(x) == List(new S { scheme = \"ok\" })",
+    ] {
+        assert_fails(
+            &format!("{THROWS}class T {{ s: S }}\nlocal x = new S {{}}\ny = {read}\n"),
+            "set scheme",
+        );
+    }
+}
+
+#[test]
+fn another_objects_missing_property_is_not_a_failed_member() {
+    assert_fails(
+        "class S { check = throw(\"boom\"); other = new Dynamic {}.check }\ny = new S {}.other\n",
+        "Cannot find property `check`",
+    );
+}
+
+#[test]
+fn spread_replaces_a_failed_member_that_has_later_siblings() {
+    let value = eval(
+        "class S { check = throw(\"boom\"); z = \"\" }\ny = new S { ...new Dynamic { check = \"ok\" } }\n",
+    )
+    .unwrap();
+    assert_eq!(value, json!({"y": {"check": "ok", "z": ""}}));
+}
+
+#[test]
+fn comparing_reads_an_unset_required_property() {
+    for read in [
+        "new S {} == new S { m = \"a\" }",
+        "new S { n = 1 } != new S { m = \"a\" }",
+        "local x: S = new {}\ny = x == new S { m = \"a\" }",
+        "Set(new S {}).length",
+    ] {
+        let read = if read.starts_with("local") {
+            read.to_string()
+        } else {
+            format!("y = {read}")
+        };
+        assert_fails(
+            &format!("class S {{ m: String; n = 0 }}\n{read}\n"),
+            "Tried to read property `m` but its value is undefined.",
+        );
+    }
+    let value = eval("class S { m: String }\ny = new S {} == new S {}\n").unwrap();
+    assert_eq!(value, json!({"y": true}));
+}
+
+#[test]
+fn comparing_reads_an_imported_modules_required_property() {
+    let dir = std::env::temp_dir().join(format!("pklr_required_module_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("m.pkl"), "req: String\n").unwrap();
+    let path = dir.join("test.pkl");
+    std::fs::write(&path, "import \"m.pkl\"\ny = m == (m) { req = \"a\" }\n").unwrap();
+    let result = pklr::eval_to_json(&path);
+    std::fs::remove_dir_all(&dir).unwrap();
+    let error = result.expect_err("`req` is unset").to_string();
+    assert!(
+        error.contains("Tried to read property `req` but its value is undefined."),
+        "{error}"
+    );
+}
+
+#[test]
+fn hidden_members_reading_a_failed_one_through_this_do_not_fail_unread() {
+    const CLASS: &str = "class S { hidden a = throw(\"boom\"); hidden b = this.a; hidden c = \"\\(this.b)\"; z = 1 }\n";
+    for (read, expected) in [
+        ("y = new S {}", json!({"y": {"z": 1}})),
+        (
+            "local x = new S { a = \"ok\" }\ny = x.c",
+            json!({"y": "ok"}),
+        ),
+    ] {
+        assert_eq!(
+            eval(&format!("{CLASS}{read}\n")).unwrap(),
+            expected,
+            "{read}"
+        );
+    }
+    assert_fails(&format!("{CLASS}local x = new S {{}}\ny = x.c\n"), "boom");
+}
+
+#[test]
+fn comparing_shared_lists_stops_at_a_difference() {
+    // Each list holds the previous one twice: 2^40 leaves, 40 lists.
+    let mut src = String::from(
+        "class S { n = 1; u = throw(\"u\") }\nunrelated = new S {}.n\nlocal a0 = 0\nlocal b0 = 1\n",
+    );
+    for i in 1..=40 {
+        for list in ["a", "b"] {
+            src += &format!("local {list}{i} = List({list}{}, {list}{})\n", i - 1, i - 1);
+        }
+    }
+    src += "y = a40 == b40\n";
+    assert_eq!(eval(&src).unwrap(), json!({"unrelated": 1, "y": false}));
+}
+
+#[test]
+fn this_does_not_report_an_enclosing_failure() {
+    for src in [
+        "class S { check = throw(\"boom\"); i = new Dynamic { other = this.check } }\nlocal x = new S {}\ny = x.i\n",
+        "local check = throw(\"boom\")\ny = new Dynamic { other = this.check }\n",
+    ] {
+        assert_fails(src, "Cannot find property `check`");
+    }
+}
+
+#[test]
+fn amending_a_converted_dynamic_with_an_element_keeps_its_failed_members() {
+    const CLASS: &str =
+        "class S { check = throw(\"boom\") }\nlocal x = (new S {}.toDynamic()) { 1 }\n";
+    for read in ["x", "x.check"] {
+        assert_fails(&format!("{CLASS}y = {read}\n"), "boom");
+    }
+    let value = eval(&format!("{CLASS}y = x[0]\n")).unwrap();
+    assert_eq!(value, json!({"y": 1}));
+}
+
+#[test]
+fn comparing_reaches_a_deeply_nested_failure() {
+    let mut src =
+        format!("{THROWS}local a0 = new S {{}}\nlocal b0 = new S {{ scheme = \"ok\" }}\n");
+    for i in 1..=70 {
+        src += &format!(
+            "local a{i} = List(a{})\nlocal b{i} = List(b{})\n",
+            i - 1,
+            i - 1
+        );
+    }
+    for read in ["a70 == b70", "Set(a70).length"] {
+        assert_fails(&format!("{src}y = {read}\n"), "set scheme");
+    }
+}
+
+#[test]
+fn values_of_different_types_differ_without_being_read() {
+    const CLASSES: &str = "class S { m: String }\nclass T { m: String }\n";
+    for read in [
+        "new S {} == S",
+        "new S {} == new T {}",
+        "new S {} == new Dynamic {}",
+        "new S {} == null",
+        "new S {} == 1",
+        "List(new S {}) == List(new T {})",
+        "List(new S {}) == List(1, 2)",
+    ] {
+        let value = eval(&format!("{CLASSES}y = {read}\n")).unwrap();
+        assert_eq!(value, json!({"y": false}), "{read}");
+    }
+}
+
+#[test]
+fn comparing_lists_reads_nothing_past_the_first_difference() {
+    const CLASS: &str = "class S { check = throw(\"boom\") }\n";
+    const OK: &str = "new S { check = \"ok\" }";
+    for (read, expected) in [
+        (format!("List(0, new S {{}}) == List(1, {OK})"), false),
+        (format!("List(0, new S {{}}) != List(1, {OK})"), true),
+        (
+            format!("List(List(0), new S {{}}) == List(List(1), {OK})"),
+            false,
+        ),
+    ] {
+        let value = eval(&format!("{CLASS}y = {read}\n")).unwrap();
+        assert_eq!(value, json!({"y": expected}), "{read}");
+    }
+    assert_fails(
+        &format!("{CLASS}y = List(new S {{}}, 0) == List({OK}, 1)\n"),
+        "boom",
+    );
+}
+
+#[test]
+fn comparing_dynamics_reads_their_failed_members() {
+    const CLASS: &str = "class S { check = throw(\"boom\") }\nlocal x = new S {}\n";
+    for read in [
+        "new S {}.toDynamic() == new S {}.toDynamic()",
+        "(new S {}.toDynamic()) { new S {} } == (new S {}.toDynamic()) { new S {} }",
+        "new Dynamic { new S {} } == new Dynamic { new S {} }",
+        "new Dynamic { x } == new Dynamic { x }",
+    ] {
+        assert_fails(&format!("{CLASS}y = {read}\n"), "boom");
+    }
+}
+
+#[test]
+fn classes_do_not_read_their_defaults() {
+    let value = eval(
+        "class T { check = throw(\"boom\") }\nclass S { child = new T {} }\nclass U {}\nn = new T { check = \"\" }.check\ny = Set(S, U).length\n",
+    )
+    .unwrap();
+    assert_eq!(value, json!({"n": "", "y": 2}));
+}
+
+#[test]
+fn a_dynamic_differs_from_an_instance_or_mapping_without_reading_it() {
+    for (read, expected) in [
+        ("new Dynamic { 1 } == new S {}", false),
+        ("new S {} == new Dynamic { 1 }", false),
+        ("new Dynamic { 1 } != new S {}", true),
+        ("new Dynamic { 1 } == Map(\"k\", new S {})", false),
+        (
+            "new Dynamic { 1 } == new Mapping { [\"k\"] = new S {} }",
+            false,
+        ),
+    ] {
+        let value = eval(&format!("class S {{ m: String }}\ny = {read}\n")).unwrap();
+        assert_eq!(value, json!({"y": expected}), "{read}");
+    }
+}
+
+#[test]
+fn a_dynamic_differs_from_a_module_without_reading_it() {
+    let dir = std::env::temp_dir().join(format!("pklr_dynamic_module_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("m.pkl"), "req: String\n").unwrap();
+    let path = dir.join("test.pkl");
+    std::fs::write(
+        &path,
+        "import \"m.pkl\"\na = new Dynamic { 1 } == m\nb = m == new Dynamic { 1 }\nc = new Dynamic { x = 1 } == m\nd = (m) {} == new Dynamic { 1 }\n",
+    )
+    .unwrap();
+    let result = pklr::eval_to_json(&path);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(
+        result.unwrap(),
+        json!({"a": false, "b": false, "c": false, "d": false})
+    );
+}
+
+#[test]
+fn comparing_dynamics_of_different_lengths_reads_them() {
+    assert_fails(
+        "class F { check = throw(\"boom\") }\ny = new Dynamic { 1; new F {} } == new Dynamic { 2 }\n",
+        "boom",
+    );
+}
+
+#[test]
+fn comparing_a_module_with_one_amending_it_reads_the_unset_property() {
+    let dir = std::env::temp_dir().join(format!("pklr_amending_module_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("m.pkl"), "req: String\n").unwrap();
+    std::fs::write(dir.join("set.pkl"), "amends \"m.pkl\"\nreq = \"a\"\n").unwrap();
+    std::fs::write(dir.join("unset.pkl"), "amends \"m.pkl\"\n").unwrap();
+    let results: Vec<_> = ["set", "unset"]
+        .into_iter()
+        .map(|other| {
+            let path = dir.join(format!("test_{other}.pkl"));
+            std::fs::write(
+                &path,
+                format!("import \"m.pkl\"\nimport \"{other}.pkl\"\ny = m == {other}\n"),
+            )
+            .unwrap();
+            pklr::eval_to_json(&path)
+        })
+        .collect();
+    std::fs::remove_dir_all(&dir).unwrap();
+    for result in results {
+        let error = result.expect_err("`req` is unset").to_string();
+        assert!(
+            error.contains("Tried to read property `req` but its value is undefined."),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn a_module_differs_from_a_map_or_object_with_other_members_without_reading_it() {
+    let dir = std::env::temp_dir().join(format!("pklr_module_unlike_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("m.pkl"), "req: String\n").unwrap();
+    let path = dir.join("test.pkl");
+    std::fs::write(
+        &path,
+        "import \"m.pkl\"\nlocal o: Dynamic = new { x = 1 }\na = m != Map(\"a\", 1)\nb = Map(\"x\", 1) == m\nc = m == o\n",
+    )
+    .unwrap();
+    let result = pklr::eval_to_json(&path);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(result.unwrap(), json!({"a": true, "b": false, "c": false}));
+}

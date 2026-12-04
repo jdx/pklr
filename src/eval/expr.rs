@@ -7,7 +7,10 @@ impl Evaluator {
     /// expressions evaluated, are answered here without allocating the boxed
     /// future that a recursive evaluation needs.
     pub(super) fn eval_expr(&mut self, expr: &Expr, scope: &Scope, depth: usize) -> Result<Value> {
+        // Comparing values that hold a failed member can raise it, which
+        // only the evaluator does.
         if depth <= self.max_depth
+            && !(self.failed_seen && matches!(expr, Expr::Binop(..)))
             && let Some(result) = eval_simple_expr(expr, scope, depth, self.max_depth)
         {
             return result;
@@ -532,6 +535,10 @@ impl Evaluator {
                 }
                 let obj = self.eval_field_base(obj_expr, field, scope, depth)?;
                 self.raise_failed_members(&obj, field)?;
+                // Not behind `failed_seen`: a hidden member sets no flag.
+                if let Some(message) = failed_this_member(obj_expr, &obj, field, scope) {
+                    return Err(Error::Eval(message));
+                }
                 if let Value::Object(_, Some(source)) = &obj
                     && source.kind == ObjectKind::Reference
                 {
@@ -762,6 +769,14 @@ impl Evaluator {
                                         crate::value::mapping_storage_keys_equal(stored, &key_str)
                                     })
                                     .map(|(_, value)| value.clone())
+                            })
+                            // An integer key of a `Dynamic` names an element.
+                            .or_else(|| match (&key, &source) {
+                                (Value::Int(index), Some(source)) => usize::try_from(*index)
+                                    .ok()
+                                    .and_then(|index| source.elements.get(index))
+                                    .cloned(),
+                                _ => None,
                             })
                             .ok_or_else(|| {
                                 Error::Eval(
@@ -1063,7 +1078,19 @@ impl Evaluator {
         }
 
         let l = self.eval_expr(left, scope, depth + 1)?;
+        // `??` short-circuits too: `x ?? throw("...")` only throws for null.
+        if matches!(op, BinOp::NullCoalesce) && !is_null_value(&l) {
+            return Ok(l);
+        }
         let r = self.eval_expr(right, scope, depth + 1)?;
+        // Comparing two objects reads all their members.
+        // A value equals itself without reading any.
+        if matches!(op, BinOp::Eq | BinOp::Ne) {
+            // It also knows values that differ though `values_eq` cannot tell.
+            if !self.raise_compared_failures(&l, &r)? {
+                return Ok(Value::Bool(matches!(op, BinOp::Ne)));
+            }
+        }
         match op {
             BinOp::Pipe => {
                 // x |> f  is equivalent to  f(x)
@@ -1161,6 +1188,9 @@ pub(super) fn eval_simple_expr(
                     eval_simple_expr(right, scope, depth + 1, max_depth)?
                         .and_then(|r| stdlib::logical_right(*op, &l, &r).map(Value::Bool)),
                 );
+            }
+            if matches!(op, BinOp::NullCoalesce) && !is_null_value(&l) {
+                return Some(Ok(l));
             }
             let r = match eval_simple_expr(right, scope, depth + 1, max_depth)? {
                 Ok(r) => r,
@@ -1543,6 +1573,21 @@ fn class_property_error(source: Option<&ObjectSource>, field: &str) -> Option<St
     Some(format!(
         "Cannot find property `{field}` in object of type `Class`."
     ))
+}
+
+/// The failure of `this.field` inside the body that declares `field`: a member
+/// that failed is not yet in `this`, but is poisoned in the scope.
+#[inline(never)]
+fn failed_this_member(base: &Expr, this: &Value, field: &str, scope: &Scope) -> Option<String> {
+    if !matches!(base, Expr::Ident(name) if name == "this")
+        || !matches!(this, Value::Object(members, _) if !members.contains_key(field))
+    {
+        return None;
+    }
+    scope
+        .this_member_poison(field)
+        .filter(|message| !message.starts_with("undefined variable"))
+        .cloned()
 }
 
 /// The error a read of `field` on an object with this source raises before the

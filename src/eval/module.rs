@@ -1011,6 +1011,7 @@ impl Evaluator {
             {
                 let message = undefined_property_message(&prop.name);
                 self.rendered_member_failed = true;
+                self.failed_seen = true;
                 poisoned_members.insert(
                     prop.name.clone(),
                     PoisonedMember {
