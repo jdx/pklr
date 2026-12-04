@@ -9033,18 +9033,13 @@ fn imported_classes_naming_themselves_complete_through_a_symlinked_directory() {
 fn a_captured_this_alias_does_not_read_a_failed_local() {
     // A local is not a property of `this`, so its failure is not what the
     // read reports.
-    for read in ["t?.a", "this?.a"] {
+    for read in ["t.a", "t?.a", "this?.a"] {
         let src = format!(
             "local d = new Dynamic {{ local t = this; local a = throw(\"boom\"); x = 1; f = () -> {read}; r = f.apply() }}\ny = d.r\n"
         );
-        let error = Evaluator::new()
-            .eval_source(&src, std::path::Path::new("test.pkl"))
-            .err()
-            .map(|e| e.to_string());
-        assert!(
-            !error.as_deref().unwrap_or_default().contains("boom"),
-            "{src}: {error:?}"
-        );
+        let error = eval_fails(&src);
+        assert!(error.contains("Cannot find property `a`"), "{src}: {error}");
+        assert!(!error.contains("boom"), "{src}: {error}");
     }
 }
 
