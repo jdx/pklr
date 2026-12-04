@@ -321,6 +321,7 @@ pub(crate) type NameSet = rustc_hash::FxHashSet<Arc<str>>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CapturedScope {
+    pub header: crate::eval::HeaderScope,
     pub values: ScopeMap,
     /// Names in `values` declared in a lexically enclosing body.
     pub declared: NameSet,
@@ -488,6 +489,10 @@ impl ObjectSource {
 
     /// Names in `scope` declared in a lexically enclosing body, which an
     /// inherited member of an inner object must not shadow.
+    pub(crate) fn scope_header(&self) -> &crate::eval::HeaderScope {
+        &self.captured.parts().header
+    }
+
     pub(crate) fn scope_declared(&self) -> &NameSet {
         &self.captured.parts().declared
     }

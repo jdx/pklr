@@ -74,6 +74,7 @@ pub(crate) use remote::{parse_triple_dot_path, resolve_triple_dot};
 pub(crate) use resource::DEFAULT_ALLOWED_RESOURCES;
 pub(crate) use resource::file_uri_path;
 use resource::{absolute_clean, file_uri};
+pub(crate) use scope::HeaderScope;
 pub(crate) use scope::Scope as ListScope;
 pub(crate) use scope::SourceScope;
 use scope::*;

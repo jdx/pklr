@@ -557,11 +557,11 @@ impl<'m> Walker<'m> {
     fn entry(&mut self, entry: &'m Entry, owner: usize) -> Option<ConstViolation> {
         match entry {
             Entry::Property(prop) => self.property(prop, owner),
-            Entry::DynProperty(key, value) | Entry::Predicate(key, value) => {
-                self.expr(key).or_else(|| self.expr(value))
-            }
-            Entry::Spread(value) | Entry::Elem(value) => self.expr(value),
-            Entry::ForGenerator(generator) => self.expr(&generator.collection).or_else(|| {
+            Entry::DynProperty(key, value) => self.header(key).or_else(|| self.expr(value)),
+            Entry::Predicate(key, value) => self.expr(key).or_else(|| self.expr(value)),
+            Entry::Spread(value) => self.header(value),
+            Entry::Elem(value) => self.expr(value),
+            Entry::ForGenerator(generator) => self.header(&generator.collection).or_else(|| {
                 let names = generator
                     .key_var
                     .iter()
@@ -573,7 +573,7 @@ impl<'m> Walker<'m> {
                 result
             }),
             Entry::WhenGenerator(generator) => self
-                .expr(&generator.condition)
+                .header(&generator.condition)
                 .or_else(|| self.entries(&generator.body, owner))
                 .or_else(|| {
                     generator
@@ -589,6 +589,24 @@ impl<'m> Walker<'m> {
                 self.members.pop();
                 found
             }
+        }
+    }
+
+    /// Walk a key, spread, condition or collection, which is read around the
+    /// body it is written in.
+    fn header(&mut self, expr: &'m Expr) -> Option<ConstViolation> {
+        let body = self
+            .frames
+            .iter()
+            .rposition(|frame| matches!(frame.kind, Kind::Object | Kind::Class));
+        match body {
+            Some(index) if index > 0 => {
+                let frame = self.frames.remove(index);
+                let found = self.expr(expr);
+                self.frames.insert(index, frame);
+                found
+            }
+            _ => self.expr(expr),
         }
     }
 

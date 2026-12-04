@@ -15,7 +15,11 @@ impl Evaluator {
         if !super::amend::when_mentions(generator, field) {
             return false;
         }
-        let branch = match self.eval_expr(&generator.condition, scope, depth) {
+        let branch = match self.eval_expr(
+            &generator.condition,
+            scope.header_for(&generator.condition),
+            depth,
+        ) {
             Ok(Value::Bool(true)) => Some(&generator.body),
             Ok(Value::Bool(false)) => generator.else_body.as_ref(),
             _ => return true,
@@ -257,7 +261,7 @@ impl Evaluator {
             crate::stack::limit_hit();
             return Err(Error::Eval("maximum recursion depth exceeded".into()));
         }
-        let scope = scope.child();
+        let scope = scope.open_body();
         for entry in entries {
             match entry {
                 // Locals are values, not members. Evaluating a local that
@@ -270,36 +274,47 @@ impl Evaluator {
                     keys.insert(prop.name.as_ref().into(), ());
                 }
                 Entry::DynProperty(key, _) => {
-                    let key = self.eval_expr(key, &scope, depth + 1)?;
+                    let key = self.eval_expr(key, scope.header_for(key), depth + 1)?;
                     keys.insert(value_to_key(&key)?, ());
                 }
                 Entry::Spread(expr) => {
-                    let value = self.eval_expr(expr, &scope, depth + 1)?;
+                    let value = self.eval_expr(expr, scope.header_for(expr), depth + 1)?;
                     check_iterable(&value)?;
                     if let Value::Object(map, _) = value {
                         keys.extend(map.keys().map(|key| (key.clone(), ())));
                     }
                 }
                 Entry::ForGenerator(generator) => {
-                    let collection = self.eval_expr(&generator.collection, &scope, depth + 1)?;
+                    let collection = self.eval_expr(
+                        &generator.collection,
+                        scope.header_for(&generator.collection),
+                        depth + 1,
+                    )?;
                     for (key, value) in collection_to_items(collection)? {
                         let mut iter = scope.child();
-                        iter.set(&generator.val_var, value);
+                        iter.set(&generator.val_var, value.clone());
                         if let Some(name) = &generator.key_var {
-                            iter.set(name, key);
+                            iter.set(name, key.clone());
                         }
+                        let variables = std::iter::once((generator.val_var.as_str(), value))
+                            .chain(generator.key_var.as_deref().map(|name| (name, key)));
+                        scope.open_generator(&mut iter, variables);
                         self.eval_receiver_keys(&generator.body, &iter, depth + 1, keys)?;
                     }
                 }
                 Entry::WhenGenerator(generator) => {
-                    let condition = self.eval_expr(&generator.condition, &scope, depth + 1)?;
+                    let condition = self.eval_expr(
+                        &generator.condition,
+                        scope.header_for(&generator.condition),
+                        depth + 1,
+                    )?;
                     let selected = if expect_bool(&condition)? {
                         Some(generator.body.as_slice())
                     } else {
                         generator.else_body.as_deref().map(Vec::as_slice)
                     };
                     if let Some(body) = selected {
-                        self.eval_receiver_keys(body, &scope, depth + 1, keys)?;
+                        self.eval_receiver_keys(body, &scope.generator_scope(), depth + 1, keys)?;
                     }
                 }
                 _ => {}
@@ -321,12 +336,12 @@ impl Evaluator {
             crate::stack::limit_hit();
             return Err(Error::Eval("maximum recursion depth exceeded".into()));
         }
-        let scope = scope.child();
+        let scope = scope.open_body();
         for entry in entries {
             match entry {
                 Entry::Elem(_) => *length += 1,
                 Entry::DynProperty(index, _) => {
-                    let index = self.eval_expr(index, &scope, depth + 1)?;
+                    let index = self.eval_expr(index, scope.header_for(index), depth + 1)?;
                     if let Value::Int(index) = index
                         && usize::try_from(index).ok() == Some(*length)
                     {
@@ -337,29 +352,45 @@ impl Evaluator {
                 // reads super.length while counting would re-enter this walk.
                 Entry::Property(prop) if has_modifier(&prop.modifiers, Modifier::Local) => {}
                 Entry::Spread(expr) => {
-                    let value = self.eval_expr(expr, &scope, depth + 1)?;
+                    let value = self.eval_expr(expr, scope.header_for(expr), depth + 1)?;
                     *length += listing_spread_values(value)?.len();
                 }
                 Entry::ForGenerator(generator) => {
-                    let collection = self.eval_expr(&generator.collection, &scope, depth + 1)?;
+                    let collection = self.eval_expr(
+                        &generator.collection,
+                        scope.header_for(&generator.collection),
+                        depth + 1,
+                    )?;
                     for (key, value) in collection_to_items(collection)? {
                         let mut iter = scope.child();
-                        iter.set(&generator.val_var, value);
+                        iter.set(&generator.val_var, value.clone());
                         if let Some(name) = &generator.key_var {
-                            iter.set(name, key);
+                            iter.set(name, key.clone());
                         }
+                        let variables = std::iter::once((generator.val_var.as_str(), value))
+                            .chain(generator.key_var.as_deref().map(|name| (name, key)));
+                        scope.open_generator(&mut iter, variables);
                         self.eval_listing_length(&generator.body, &iter, depth + 1, length)?;
                     }
                 }
                 Entry::WhenGenerator(generator) => {
-                    let condition = self.eval_expr(&generator.condition, &scope, depth + 1)?;
+                    let condition = self.eval_expr(
+                        &generator.condition,
+                        scope.header_for(&generator.condition),
+                        depth + 1,
+                    )?;
                     let selected = if expect_bool(&condition)? {
                         Some(generator.body.as_slice())
                     } else {
                         generator.else_body.as_deref().map(Vec::as_slice)
                     };
                     if let Some(body) = selected {
-                        self.eval_listing_length(body, &scope, depth + 1, length)?;
+                        self.eval_listing_length(
+                            body,
+                            &scope.generator_scope(),
+                            depth + 1,
+                            length,
+                        )?;
                     }
                 }
                 _ => {}

@@ -1867,7 +1867,8 @@ fn mapping_amendment_computed_keys_see_the_bodys_bindings() {
         r#"
 class Foo { names: Listing<String> }
 local m = Map("a", new Foo { names { "orig" } }).toMapping()
-res = (m) { local k = "a"; [k] { names { "new" } } }
+local k = "a"
+res = (m) { local k = "unseen"; [k] { names { "new" } } }
 res2 = (m) { when (false) { [throw("unused")] {} } }
 "#,
     );

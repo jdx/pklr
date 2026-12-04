@@ -89,7 +89,33 @@ pub(crate) struct Scope {
     pub(super) alias_module: Option<Arc<PathBuf>>,
     pub(super) receiver_entries: Option<Arc<Vec<Entry>>>,
     pub(super) receiver_list_base: Option<usize>,
+    /// What entry keys, spreads, `when` conditions and `for` collections of
+    /// the body owning this scope see: the scope around the body.
+    pub(super) header: Option<Arc<Scope>>,
+    /// On a scope a generator evaluates its body in, the header of that body,
+    /// which belongs to the same object.
+    pub(super) generator_header: Option<Arc<Scope>>,
+    /// Set on a body whose headers name something it declares too, so what
+    /// captures its scope for an object keeps the header to replay with.
+    pub(super) keeps_header: bool,
     pub(super) parent: Option<Arc<Scope>>,
+}
+
+/// The header of a body (see [`Scope::header`]) kept with its captured scope.
+/// It takes no part in comparing what captured it.
+#[derive(Clone, Default)]
+pub(crate) struct HeaderScope(pub(super) Option<Arc<Scope>>);
+
+impl PartialEq for HeaderScope {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for HeaderScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HeaderScope")
+    }
 }
 
 /// Empty maps shared by new scopes. Most scopes never bind anything at some
@@ -151,6 +177,9 @@ impl Default for Scope {
             alias_module: None,
             receiver_entries: None,
             receiver_list_base: None,
+            header: None,
+            generator_header: None,
+            keeps_header: false,
             parent: None,
         }
     }
@@ -212,6 +241,76 @@ impl Scope {
                 Value::Object(Arc::new(identities), None),
             );
         }
+    }
+
+    /// The scope of a body opened at this one.
+    pub(super) fn open_body(&self) -> Self {
+        let mut body = self.child();
+        body.header = Some(
+            self.generator_header
+                .clone()
+                .unwrap_or_else(|| Arc::new(self.clone())),
+        );
+        body
+    }
+
+    /// The header to capture along with this scope.
+    fn kept_header(&self) -> HeaderScope {
+        let mut level = Some(self);
+        while let Some(scope) = level {
+            if let Some(header) = &scope.header {
+                return HeaderScope(scope.keeps_header.then(|| Arc::clone(header)));
+            }
+            level = scope.parent.as_deref();
+        }
+        HeaderScope::default()
+    }
+
+    /// The scope the entry headers of the body evaluated here see.
+    pub(super) fn header(&self) -> &Scope {
+        let mut level = Some(self);
+        while let Some(scope) = level {
+            if let Some(header) = &scope.header {
+                return header;
+            }
+            level = scope.parent.as_deref();
+        }
+        self
+    }
+
+    /// Where to evaluate an entry key, spread, condition or collection written
+    /// in the body evaluated here: around the body, unless it reads `super`.
+    pub(super) fn header_for(&self, expr: &Expr) -> &Scope {
+        // An internal name is bound by the evaluator in the body's own scope.
+        if matches!(expr, Expr::Ident(name) if name.starts_with('\0'))
+            || super::analysis::expr_mentions(expr, "super")
+        {
+            self
+        } else {
+            self.header()
+        }
+    }
+
+    /// A copy of this body's scope for a `when` to run its body in.
+    pub(super) fn generator_scope(&self) -> Scope {
+        let mut scope = self.clone();
+        self.open_generator(&mut scope, []);
+        scope
+    }
+
+    /// Mark `scope`, which a generator of the body evaluated here runs its
+    /// body in, with the header that body has, binding the generator's
+    /// variables.
+    pub(super) fn open_generator<'a>(
+        &self,
+        scope: &mut Scope,
+        variables: impl IntoIterator<Item = (&'a str, Value)>,
+    ) {
+        let mut header = self.header().child();
+        for (name, value) in variables {
+            header.set(name, value);
+        }
+        scope.generator_header = Some(Arc::new(header));
     }
 
     pub(super) fn child(&self) -> Self {
@@ -693,6 +792,7 @@ impl Scope {
 /// The bindings an object's definition saw, flattened.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct SourceScopeParts {
+    pub(crate) header: HeaderScope,
     pub(crate) values: ScopeMap,
     pub(crate) declared: NameSet,
     pub(crate) module_identities: IndexMap<String, String>,
@@ -730,6 +830,7 @@ impl PendingScope {
             module_identities.shift_remove(name);
         }
         SourceScopeParts {
+            header: self.scope.kept_header(),
             values,
             declared: self.scope.flatten_declared(),
             module_identities,
@@ -979,6 +1080,7 @@ pub(super) fn capture_scope_names<'a>(
         }
     }
     CapturedScope {
+        header: HeaderScope::default(),
         values: scope.flatten_names(names),
         declared,
         body_members: HashSet::default(),
@@ -991,6 +1093,7 @@ pub(super) fn capture_scope_names<'a>(
 
 pub(super) fn capture_scope(scope: &Scope) -> CapturedScope {
     CapturedScope {
+        header: HeaderScope::default(),
         values: scope.flatten(),
         declared: scope.flatten_declared(),
         body_members: HashSet::default(),
@@ -1014,6 +1117,7 @@ pub(super) fn object_source_type_namespace(source: &ObjectSource) -> Option<Stri
 pub(super) fn capture_object_source_scope(source: &ObjectSource) -> CapturedScope {
     let type_namespace = object_source_type_namespace(source);
     CapturedScope {
+        header: source.scope_header().clone(),
         values: source.scope().clone(),
         declared: source.scope_declared().clone(),
         body_members: source.body_members.clone(),
@@ -1030,6 +1134,10 @@ pub(super) fn restore_scope(captured: &CapturedScope) -> Scope {
     // whole instead of rehashing every binding into a new map.
     let mut scope = Scope {
         type_namespace: captured.type_namespace.clone(),
+        // A body replayed at this scope keeps the header it had.
+        header: captured.header.0.clone(),
+        generator_header: captured.header.0.clone(),
+        keeps_header: captured.header.0.is_some(),
         ..Scope::default()
     };
     if !captured.values.is_empty() {
@@ -1123,10 +1231,21 @@ impl EntryOwners {
         owned: &HashSet<Name>,
     ) -> Scope {
         let mut cache = self.bindings.borrow_mut();
-        let cached = cache.entry(key).or_insert_with(|| ObjectBindings {
-            scope: lexical.child(),
-            hidden: FxHashSet::default(),
-            seen: Vec::new(),
+        let cached = cache.entry(key).or_insert_with(|| {
+            let mut scope = lexical.child();
+            // The lexical scope is the one around the entry's body, unless
+            // it is a body's own, captured with the header around it.
+            if lexical.header.is_none() {
+                scope.header = lexical
+                    .generator_header
+                    .clone()
+                    .or_else(|| scope.parent.clone());
+            }
+            ObjectBindings {
+                scope,
+                hidden: FxHashSet::default(),
+                seen: Vec::new(),
+            }
         });
         update_object_bindings(cached, lexical, object, owned);
         cached.scope.clone()

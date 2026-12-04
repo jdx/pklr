@@ -562,7 +562,8 @@ impl Evaluator {
         // the key's surface syntax.
         let mapping_entries = mapping_context
             || inherited_source.is_some_and(|source| source.kind == ObjectKind::Mapping);
-        let mut child_scope = scope.child();
+        let mut child_scope = scope.open_body();
+        child_scope.keeps_header |= headers_name_a_member(entries);
         if crate::parser::BARE_GET_CLASS.load(std::sync::atomic::Ordering::Relaxed) {
             child_scope.set(THIS_CLASS, this_class(inherited_source, mapping_entries));
         }
@@ -1310,7 +1311,7 @@ impl Evaluator {
                     &cx.entry_owners,
                     cx.own_body_scope(),
                 );
-                let val = self.eval_expr(expr, &active_scope, cx.depth)?;
+                let val = self.eval_expr(expr, active_scope.header_for(expr), cx.depth)?;
                 check_iterable(&val)?;
                 // A spread copies every member, so it reads them all. The
                 // elements an amendment inherits are not read.
@@ -1388,17 +1389,24 @@ impl Evaluator {
                     &cx.entry_owners,
                     cx.own_body_scope(),
                 );
-                let collection = self.eval_expr(&fgen.collection, &active_scope, cx.depth)?;
+                let collection = self.eval_expr(
+                    &fgen.collection,
+                    active_scope.header_for(&fgen.collection),
+                    cx.depth,
+                )?;
                 let items = collection_to_items(collection)?;
                 let resume = std::mem::take(&mut st.resume_from);
                 for (iteration, (k, v)) in items.into_iter().enumerate().skip(resume) {
                     // Where the loop stands if this iteration fails.
                     st.failed_iteration = iteration;
                     let mut iter_scope = shadowed(active_scope.child(), &st.shadow);
-                    iter_scope.set(&fgen.val_var, v);
+                    iter_scope.set(&fgen.val_var, v.clone());
                     if let Some(key_var) = &fgen.key_var {
-                        iter_scope.set(key_var, k);
+                        iter_scope.set(key_var, k.clone());
                     }
+                    let variables = std::iter::once((fgen.val_var.as_str(), v))
+                        .chain(fgen.key_var.as_deref().map(|name| (name, k)));
+                    active_scope.open_generator(&mut iter_scope, variables);
                     let body_val = self.eval_entries_with_lexical_scopes(
                         &fgen.body,
                         &iter_scope,
@@ -1438,11 +1446,15 @@ impl Evaluator {
                     &cx.entry_owners,
                     cx.own_body_scope(),
                 );
-                let cond = self.eval_expr(&wgen.condition, &condition_scope, cx.depth)?;
+                let cond = self.eval_expr(
+                    &wgen.condition,
+                    condition_scope.header_for(&wgen.condition),
+                    cx.depth,
+                )?;
                 // From here a failure is in the body, which may read a later
                 // member.
                 st.failed_iteration = 0;
-                let active_scope = shadowed(condition_scope, &st.shadow);
+                let active_scope = shadowed(condition_scope.generator_scope(), &st.shadow);
                 if expect_bool(&cond)? {
                     let body_val = self.eval_entries_with_lexical_scopes(
                         &wgen.body,
@@ -1749,10 +1761,11 @@ impl Evaluator {
             &cx.entry_owners,
             cx.own_body_scope(),
         );
-        let class_key = self.class_key_of(key_expr, &active_scope);
+        let key_scope = active_scope.header_for(key_expr);
+        let class_key = self.class_key_of(key_expr, key_scope);
         let key = class_key
             .is_none()
-            .then(|| self.eval_expr(key_expr, &active_scope, cx.depth))
+            .then(|| self.eval_expr(key_expr, key_scope, cx.depth))
             .transpose()?;
         let key_str = match class_key {
             Some(key) => key,
@@ -2809,8 +2822,14 @@ pub(super) fn this_member_reads_non_const(
             StringInterpPart::Expr(expr) => this_member_reads_non_const(expr, non_const_members),
             StringInterpPart::Literal(_) => None,
         }),
-        // New and anonymous-object bodies create their own receivers.
-        Expr::New(..) | Expr::InferredNew(..) | Expr::ObjectBody(..) | _ => None,
+        // New and anonymous-object bodies create their own receivers, but
+        // their headers still read this one.
+        Expr::New(_, entries, _) | Expr::InferredNew(_, entries) | Expr::ObjectBody(entries) => {
+            body_headers(entries)
+                .into_iter()
+                .find_map(|expr| this_member_reads_non_const(expr, non_const_members))
+        }
+        _ => None,
     }
 }
 
@@ -3224,4 +3243,43 @@ fn receiver_failures(scope: &Scope, members: &ReceiverMembers<'_>) -> ObjectMap 
     failures.retain(|name, _| !members.own.contains_key(&**name));
     failures.extend(members.failures());
     failures
+}
+
+/// The keys, spreads, conditions and collections written in a body, which are
+/// evaluated around it.
+fn body_headers(entries: &[Entry]) -> Vec<&Expr> {
+    fn headers<'a>(entries: &'a [Entry], found: &mut Vec<&'a Expr>) {
+        for entry in entries {
+            match entry {
+                Entry::DynProperty(key, _) => found.push(key),
+                Entry::Spread(expr) => found.push(expr),
+                Entry::ForGenerator(generator) => {
+                    found.push(&generator.collection);
+                    headers(&generator.body, found);
+                }
+                Entry::WhenGenerator(generator) => {
+                    found.push(&generator.condition);
+                    headers(&generator.body, found);
+                    if let Some(body) = &generator.else_body {
+                        headers(body, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut found = Vec::new();
+    headers(entries, &mut found);
+    found
+}
+
+/// Whether a key, spread, condition or collection of this body names something
+/// the body declares too, so that it reads differently around the body.
+pub(super) fn headers_name_a_member(entries: &[Entry]) -> bool {
+    body_headers(entries).into_iter().any(|expr| {
+        let mut refs = HashSet::default();
+        super::analysis::collect_expr_refs(expr, &mut refs, &HashSet::default());
+        refs.iter()
+            .any(|name| &**name == "this" || declares(entries, name))
+    })
 }

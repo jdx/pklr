@@ -22,7 +22,7 @@ impl Evaluator {
             crate::stack::limit_hit();
             return Err(Error::Eval("maximum recursion depth exceeded".into()));
         }
-        let scope = scope.child();
+        let scope = scope.open_body();
         let mut locals = inherited_locals.to_vec();
         for entry in entries {
             match entry {
@@ -43,7 +43,7 @@ impl Evaluator {
                     *position += 1;
                 }
                 Entry::DynProperty(index, expr) => {
-                    let index = self.eval_expr(index, &scope, depth + 1)?;
+                    let index = self.eval_expr(index, scope.header_for(index), depth + 1)?;
                     let Value::Int(index) = index else {
                         return Err(Error::Eval(
                             "listing index amendment requires an Int index".into(),
@@ -90,12 +90,19 @@ impl Evaluator {
                     *position += values.len();
                 }
                 Entry::ForGenerator(generator) => {
-                    let collection = self.eval_expr(&generator.collection, &scope, depth + 1)?;
+                    let collection = self.eval_expr(
+                        &generator.collection,
+                        scope.header_for(&generator.collection),
+                        depth + 1,
+                    )?;
                     for (key, item) in collection_to_items(collection)? {
                         let mut iter_scope = scope.child();
                         let mut iter_locals = locals.clone();
                         // Bind generator variables after enclosing locals so
                         // shadowing does not change those locals' definitions.
+                        let variables = std::iter::once((generator.val_var.as_str(), item.clone()))
+                            .chain(generator.key_var.as_deref().map(|name| (name, key.clone())));
+                        scope.open_generator(&mut iter_scope, variables);
                         let value_binding = format!("\0listing_generator_value:{depth}");
                         iter_scope.set(&value_binding, item.clone());
                         iter_scope.set(&generator.val_var, item);
@@ -119,7 +126,11 @@ impl Evaluator {
                     }
                 }
                 Entry::WhenGenerator(generator) => {
-                    let condition = self.eval_expr(&generator.condition, &scope, depth + 1)?;
+                    let condition = self.eval_expr(
+                        &generator.condition,
+                        scope.header_for(&generator.condition),
+                        depth + 1,
+                    )?;
                     let selected = if expect_bool(&condition)? {
                         Some(generator.body.as_slice())
                     } else {
@@ -128,7 +139,7 @@ impl Evaluator {
                     if let Some(selected) = selected {
                         self.eval_listing_member(
                             selected,
-                            &scope,
+                            &scope.generator_scope(),
                             depth + 1,
                             target,
                             position,
@@ -172,7 +183,7 @@ impl Evaluator {
         items: &mut Vec<Value>,
         elem_class: Option<&Arc<Value>>,
     ) -> Result<()> {
-        let mut listing_scope = scope.child();
+        let mut listing_scope = scope.open_body();
         // The listing's `default`, which an untyped `new { ... }` element
         // amends and the body may read.
         let listing_default = match scope.get(LISTING_DEFAULT) {
@@ -242,7 +253,8 @@ impl Evaluator {
                     items.push(self.defer_member_error(element)?)
                 }
                 Entry::DynProperty(index, value) => {
-                    let index = self.eval_expr(index, &listing_scope, depth + 1)?;
+                    let index =
+                        self.eval_expr(index, listing_scope.header_for(index), depth + 1)?;
                     let Value::Int(index) = index else {
                         return Err(Error::Eval(format!(
                             "Expected key of type `Int`, but got type `{}`.",
@@ -281,19 +293,25 @@ impl Evaluator {
                     items[index] = self.defer_member_error(element)?;
                 }
                 Entry::Spread(expr) => {
-                    let value = self.eval_expr(expr, &listing_scope, depth + 1)?;
+                    let value = self.eval_expr(expr, listing_scope.header_for(expr), depth + 1)?;
                     self.raise_failed_spread(&value)?;
                     items.extend(listing_spread_values(value)?.iter().cloned());
                 }
                 Entry::ForGenerator(generator) => {
-                    let collection =
-                        self.eval_expr(&generator.collection, &listing_scope, depth + 1)?;
+                    let collection = self.eval_expr(
+                        &generator.collection,
+                        listing_scope.header_for(&generator.collection),
+                        depth + 1,
+                    )?;
                     for (key, value) in collection_to_items(collection)? {
                         let mut iter_scope = listing_scope.child();
-                        iter_scope.set(&generator.val_var, value);
+                        iter_scope.set(&generator.val_var, value.clone());
                         if let Some(key_var) = &generator.key_var {
-                            iter_scope.set(key_var, key);
+                            iter_scope.set(key_var, key.clone());
                         }
+                        let variables = std::iter::once((generator.val_var.as_str(), value))
+                            .chain(generator.key_var.as_deref().map(|name| (name, key)));
+                        listing_scope.open_generator(&mut iter_scope, variables);
                         reject_generated_property(&listing_scope, &generator.body)?;
                         self.eval_listing_inner(
                             &generator.body,
@@ -305,8 +323,11 @@ impl Evaluator {
                     }
                 }
                 Entry::WhenGenerator(generator) => {
-                    let condition =
-                        self.eval_expr(&generator.condition, &listing_scope, depth + 1)?;
+                    let condition = self.eval_expr(
+                        &generator.condition,
+                        listing_scope.header_for(&generator.condition),
+                        depth + 1,
+                    )?;
                     let selected = if expect_bool(&condition)? {
                         Some(generator.body.as_slice())
                     } else {
@@ -316,7 +337,7 @@ impl Evaluator {
                         reject_generated_property(&listing_scope, selected)?;
                         self.eval_listing_inner(
                             selected,
-                            &listing_scope,
+                            &listing_scope.generator_scope(),
                             depth + 1,
                             items,
                             elem_class,

@@ -3450,8 +3450,6 @@ fn non_open_class_rejects_undeclared_property_from_when_generator() {
         "class N { approve: Boolean = false }\nb = new N { when (false) { approve = true } else { aprove = true } }\n",
         // A `when` nested in a `when`.
         "class N { approve: Boolean = false }\nb = new N { when (true) { when (true) { aprove = true } } }\n",
-        // A `when` of an instance that takes its other branch once amended.
-        "class N { approve: Boolean = false }\na = new N { when (approve) { aprove = true } }\nb = (a) { approve = true }\n",
     ] {
         let msg = eval_fails(src);
         assert!(
@@ -8728,12 +8726,13 @@ fn when_generators_left_as_generators_still_evaluate() {
 class C { h: Int = 1; y: Int = h; d: Dynamic? = null }
 exclusive = new C { when (false) { h = 4 }; when (true) { h = 5 } }
 nullBody = new C { when (true) { d { a = 1 } } }
-readsSelf = new C { when (h == 1) { h = 5 } }
 "#,
     );
     assert_eq!(json["exclusive"]["h"], 5);
     assert_eq!(json["nullBody"]["d"], serde_json::json!({"a": 1}));
-    assert_eq!(json["readsSelf"]["h"], 5);
+    // A condition does not see the members of its own body.
+    let err = eval_fails("class C { h: Int = 1 }\nc = new C { when (h == 1) { h = 5 } }\n");
+    assert!(err.contains("Cannot find property `h`"), "{err}");
     let err = eval_fails("class C { h: Int = 1 }\nc = new C { when (1) {} }\n");
     assert!(err.contains("Boolean"), "{err}");
     let err =
@@ -9418,5 +9417,49 @@ fn a_body_for_a_mapping_value_builds_a_mapping() {
         assert_eq!(eval(&src)["y"], serde_json::json!(1), "{src}");
         let error = eval_fails(&src.replace("= 1", "= \"no\""));
         assert!(error.contains("Expected value of type `Int`"), "{error}");
+    }
+}
+
+#[test]
+fn keys_spreads_conditions_and_collections_see_the_scope_around_their_body() {
+    for (src, expected) in [
+        (
+            "k = \"o\"\ny = new Mapping { local k = \"i\"; [k] = 1 }\n",
+            serde_json::json!({"o": 1}),
+        ),
+        (
+            "k = \"o\"\ny = new Mapping { local k = \"i\"; for (v in List(1)) { [k] = v } }\n",
+            serde_json::json!({"o": 1}),
+        ),
+        (
+            "k = \"o\"\nlocal base = new Mapping { local k = \"i\"; [k] = 1 }\ny = (base) { [\"z\"] = 2 }\n",
+            serde_json::json!({"o": 1, "z": 2}),
+        ),
+        (
+            "n = true\ny = new Dynamic { n = false; when (n) { a = 1 } }\n",
+            serde_json::json!({"n": false, "a": 1}),
+        ),
+        (
+            "n = true\nlocal base = new Dynamic { n = false; when (n) { a = 1 } }\ny = (base) { b = 2 }\n",
+            serde_json::json!({"n": false, "a": 1, "b": 2}),
+        ),
+        (
+            "xs = List(1)\ny = new Listing { local xs = List(2, 3); for (v in xs) { v } }\n",
+            serde_json::json!([1]),
+        ),
+        (
+            "q = 7\ny = new Dynamic { q = 1; when (this.q == 7) { a = 2 } }\n",
+            serde_json::json!({"q": 1, "a": 2}),
+        ),
+    ] {
+        assert_eq!(eval(src)["y"], expected, "{src}");
+    }
+    for src in [
+        "y = new Mapping { local k = \"i\"; [k] = 1 }\n",
+        "y = new Dynamic { local l = Map(\"a\", 1); ...l }\n",
+        "y = new Dynamic { local n = true; when (n) { a = 1 } }\n",
+    ] {
+        let error = eval_fails(src);
+        assert!(error.contains("Cannot find property"), "{src}: {error}");
     }
 }

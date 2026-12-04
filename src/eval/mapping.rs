@@ -990,7 +990,8 @@ impl Evaluator {
         defined_keys: &mut HashSet<Arc<str>>,
         bind_mapping_this: bool,
     ) -> Result<()> {
-        let mut entry_scope = scope.child();
+        let mut entry_scope = scope.open_body();
+        entry_scope.keeps_header |= super::entries::headers_name_a_member(entries);
         let mut deferred_lambdas: Vec<(Name, &crate::parser::Expr)> = Vec::new();
         for entry in entries {
             match entry {
@@ -1071,10 +1072,11 @@ impl Evaluator {
                         scope
                     });
                     let entry_scope = mapping_scope.as_ref().unwrap_or(&entry_scope);
-                    let class_key = self.class_key_of(key_expr, entry_scope);
+                    let key_scope = entry_scope.header_for(key_expr);
+                    let class_key = self.class_key_of(key_expr, key_scope);
                     let key = class_key
                         .is_none()
-                        .then(|| self.eval_expr(key_expr, entry_scope, depth + 1))
+                        .then(|| self.eval_expr(key_expr, key_scope, depth + 1))
                         .transpose()?;
                     let key_str = match class_key {
                         Some(key) => key,
@@ -1492,7 +1494,7 @@ impl Evaluator {
                     if &*prop.name == "default"
                         && (explicit_default.is_some() || !type_defaults.is_empty()) => {}
                 Entry::Spread(e) => {
-                    let val = self.eval_expr(e, &entry_scope, depth + 1)?;
+                    let val = self.eval_expr(e, entry_scope.header_for(e), depth + 1)?;
                     check_iterable(&val)?;
                     self.raise_failed_spread(&val)?;
                     if let Value::List(items) = &val
@@ -1554,13 +1556,20 @@ impl Evaluator {
                     }
                 }
                 Entry::ForGenerator(fgen) => {
-                    let collection = self.eval_expr(&fgen.collection, &entry_scope, depth + 1)?;
+                    let collection = self.eval_expr(
+                        &fgen.collection,
+                        entry_scope.header_for(&fgen.collection),
+                        depth + 1,
+                    )?;
                     for (k, v) in collection_to_items(collection)? {
                         let mut iter_scope = entry_scope.child();
-                        iter_scope.set(&fgen.val_var, v);
+                        iter_scope.set(&fgen.val_var, v.clone());
                         if let Some(kv) = &fgen.key_var {
-                            iter_scope.set(kv, k);
+                            iter_scope.set(kv, k.clone());
                         }
+                        let variables = std::iter::once((fgen.val_var.as_str(), v))
+                            .chain(fgen.key_var.as_deref().map(|name| (name, k)));
+                        entry_scope.open_generator(&mut iter_scope, variables);
                         self.eval_mapping_body(
                             &fgen.body,
                             &iter_scope,
@@ -1578,8 +1587,11 @@ impl Evaluator {
                     }
                 }
                 Entry::WhenGenerator(generator) => {
-                    let condition =
-                        self.eval_expr(&generator.condition, &entry_scope, depth + 1)?;
+                    let condition = self.eval_expr(
+                        &generator.condition,
+                        entry_scope.header_for(&generator.condition),
+                        depth + 1,
+                    )?;
                     let selected = if expect_bool(&condition)? {
                         Some(generator.body.as_slice())
                     } else {
@@ -1588,7 +1600,7 @@ impl Evaluator {
                     if let Some(selected) = selected {
                         self.eval_mapping_body(
                             selected,
-                            &entry_scope,
+                            &entry_scope.generator_scope(),
                             depth + 1,
                             map,
                             type_defaults,

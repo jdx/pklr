@@ -506,6 +506,8 @@ impl Evaluator {
         // rather than rebinding each name.
         let mut eval_scope = Scope {
             type_namespace: object_source_type_namespace(base_source),
+            // The base's entries keep the header their body had.
+            generator_header: base_source.scope_header().0.clone(),
             ..Scope::default()
         };
         if !base_scope.is_empty() {
