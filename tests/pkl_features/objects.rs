@@ -9678,3 +9678,17 @@ fn emptiness_checks_read_no_values() {
         serde_json::json!({"a": true, "b": false, "c": true})
     );
 }
+
+#[test]
+fn a_waiting_generated_element_waits_with_the_enclosing_body() {
+    // Verified against pkl 0.33.1.
+    for body in [
+        "this[2]; when (true) { this[0] }; 5",
+        "this[2]; for (i in List(0)) { this[i] }; 5",
+        "when (true) { this[1] }; 5",
+    ] {
+        let src = format!("y = new Listing {{ {body} }}\n");
+        let y = eval(&src)["y"].clone();
+        assert!(y.as_array().unwrap().iter().all(|v| v == 5), "{src}: {y}");
+    }
+}

@@ -170,9 +170,9 @@ impl Evaluator {
         if super::entries_mention(entries, "outer") {
             let mut with_outer = scope.child();
             super::entries::bind_outer(&mut with_outer, scope, entries, &[]);
-            return self.eval_listing_inner(entries, &with_outer, depth, items, elem_class);
+            return self.eval_listing_inner(entries, &with_outer, depth, items, elem_class, None);
         }
-        self.eval_listing_inner(entries, scope, depth, items, elem_class)
+        self.eval_listing_inner(entries, scope, depth, items, elem_class, None)
     }
 
     fn eval_listing_inner(
@@ -182,6 +182,7 @@ impl Evaluator {
         depth: usize,
         items: &mut Vec<Value>,
         elem_class: Option<&Arc<Value>>,
+        enclosing: Option<&mut Vec<(usize, Expr, Scope)>>,
     ) -> Result<()> {
         let mut listing_scope = scope.open_body();
         // The listing's `default`, which an untyped `new { ... }` element
@@ -219,6 +220,8 @@ impl Evaluator {
                 .count();
         // Elements that read through `this` one still to come.
         let mut waiting: Vec<(usize, Expr, Scope)> = Vec::new();
+        // A generator body's enclosing one may still add what an element reads.
+        let may_add = enclosing.is_some() || entries_may_add(entries);
         // The elements this body replaces, by the entry that does: until it
         // has, `this` does not have them.
         let mut replaced: Vec<(usize, usize)> = Vec::new();
@@ -278,7 +281,7 @@ impl Evaluator {
                     });
                     let rewritten = element;
                     let element = self.eval_expr(&rewritten, &listing_scope, depth + 1);
-                    if reads_this && is_pending_element(&element, entries_may_add(entries)) {
+                    if reads_this && is_pending_element(&element, may_add) {
                         waiting.push((items.len(), rewritten, listing_scope.clone()));
                         items.push(Value::Failed(PENDING_ELEMENT.into()));
                     } else {
@@ -288,7 +291,7 @@ impl Evaluator {
                 Entry::Elem(expr) => {
                     let (expr, elem_scope) = typed_listing_elem(expr, &listing_scope, elem_class);
                     let element = self.eval_expr(&expr, &elem_scope, depth + 1);
-                    if reads_this && is_pending_element(&element, entries_may_add(entries)) {
+                    if reads_this && is_pending_element(&element, may_add) {
                         waiting.push((items.len(), expr, elem_scope));
                         items.push(Value::Failed(PENDING_ELEMENT.into()));
                     } else {
@@ -336,7 +339,7 @@ impl Evaluator {
                         let (value, elem_scope) =
                             typed_listing_elem(value, &listing_scope, elem_class);
                         let element = self.eval_expr(&value, &elem_scope, depth + 1);
-                        if reads_this && is_pending_element(&element, entries_may_add(entries)) {
+                        if reads_this && is_pending_element(&element, may_add) {
                             waiting.push((index, value, elem_scope));
                             items[index] = Value::Failed(PENDING_ELEMENT.into());
                             continue;
@@ -372,6 +375,7 @@ impl Evaluator {
                             depth + 1,
                             items,
                             elem_class,
+                            Some(&mut waiting),
                         )?;
                     }
                 }
@@ -394,11 +398,17 @@ impl Evaluator {
                             depth + 1,
                             items,
                             elem_class,
+                            Some(&mut waiting),
                         )?;
                     }
                 }
                 _ => {}
             }
+        }
+        // Those of a generator body wait with the body around it.
+        if let Some(enclosing) = enclosing {
+            enclosing.append(&mut waiting);
+            return Ok(());
         }
         // Evaluate them now, until none recovers: what is left reads itself.
         let mut recovered = true;
