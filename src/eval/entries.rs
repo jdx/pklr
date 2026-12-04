@@ -737,6 +737,8 @@ impl Evaluator {
             defined_by_layer: None,
             retries_done: false,
             awaits_key: false,
+            awaits_member: false,
+            awaiting: Vec::new(),
         };
         self.record_unset_members(&cx, &mut st);
         // First pass: collect locals, class definitions, and type aliases in
@@ -815,17 +817,28 @@ impl Evaluator {
             let last_key =
                 *last_key.get_or_insert_with(|| entries.iter().rposition(entry_may_write_key));
             st.awaits_key = awaits_later_key(entries, entry_index, last_key);
-            let rollback = (!st.failed_locals.is_empty() || st.awaits_key).then(|| st.clone());
+            st.awaits_member = reads_awaiting(entry, &st.awaiting);
+            let rollback = (!st.failed_locals.is_empty() || st.awaits_key || st.awaits_member)
+                .then(|| st.clone());
             let result = self.eval_output_entry(&cx, &mut st, entry_index, entry);
             let awaited = std::mem::take(&mut st.awaits_key);
+            let awaited_member = std::mem::take(&mut st.awaits_member);
             match result {
                 Ok(()) => {}
                 Err(Error::Eval(message))
                     if rollback.is_some()
                         && (!st.failed_locals.is_empty()
+                            || awaited_member
                             || (awaited && missing_key(&message).is_some())) =>
                 {
                     st = rollback.expect("checked by the guard");
+                    st.awaits_key = false;
+                    st.awaits_member = false;
+                    if let Entry::Property(prop) = entry
+                        && (awaited || awaited_member)
+                    {
+                        st.awaiting.push(prop.name.clone());
+                    }
                     failed_entries.push(FailedEntry {
                         index: entry_index,
                         message,
@@ -1668,7 +1681,9 @@ impl Evaluator {
         let value = match evaluated {
             Ok(value) => value,
             // The whole entry waits for the key a later one writes.
-            Err(Error::Eval(message)) if st.awaits_key && missing_key(&message).is_some() => {
+            Err(Error::Eval(message))
+                if st.awaits_member || (st.awaits_key && missing_key(&message).is_some()) =>
+            {
                 return Err(Error::Eval(message));
             }
             // What can never be found waits with them, to be kept as the
@@ -2318,8 +2333,10 @@ impl Evaluator {
                         entry_index,
                         cx.entries.iter().rposition(entry_may_write_key),
                     );
+                st.awaits_member = !st.retries_done && reads_awaiting(entry, &st.awaiting);
                 let result = self.eval_output_entry(cx, st, entry_index, entry);
                 st.awaits_key = false;
+                st.awaits_member = false;
                 match result {
                     Ok(()) => {
                         recovered_entry = true;
@@ -2611,6 +2628,11 @@ struct BodyState<'a> {
     /// The entry being evaluated reads `this` and a later one may write the
     /// key it reads, so a key it does not find is not yet its failure.
     awaits_key: bool,
+    /// The entry being evaluated reads a member that waits for such a key,
+    /// so no failure of it is final yet.
+    awaits_member: bool,
+    /// The members that wait for a key.
+    awaiting: Vec<Name>,
 }
 
 /// Whether a body needs its dynamic member names tracked for duplicates: it
@@ -2730,6 +2752,13 @@ fn entry_may_write_key(entry: &Entry) -> bool {
 
 /// Whether the entry at `index` reads `this` before the last entry of the body
 /// that may write a key.
+/// Whether `entry` reads one of the members in `awaiting`.
+fn reads_awaiting(entry: &Entry, awaiting: &[Name]) -> bool {
+    awaiting
+        .iter()
+        .any(|name| entries_mention(std::slice::from_ref(entry), name))
+}
+
 pub(super) fn entry_mentions_this(entry: &Entry) -> bool {
     entries_mention(std::slice::from_ref(entry), "this")
 }
