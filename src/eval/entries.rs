@@ -1603,6 +1603,7 @@ impl Evaluator {
                     && super::failed::is_deferrable_member_failure(&message)
                 {
                     st.child_scope.record_this_failure(&prop.name, &message);
+                    forget_receiver_value(cx, st, &prop.name);
                 }
                 st.failed_properties.push((entry_index, message));
                 return Ok(());
@@ -2145,6 +2146,7 @@ impl Evaluator {
         // An operation that reads every member of a value looks for it.
         self.failed_seen |= rendered;
         st.child_scope.record_this_failure(&prop.name, &message);
+        forget_receiver_value(cx, st, &prop.name);
         st.map.shift_remove(&*prop.name);
         st.deferred_members
             .insert(prop.name.clone(), PoisonedMember { message, rendered });
@@ -2574,6 +2576,23 @@ pub(super) fn check_member_kinds(
         )));
     }
     Ok(())
+}
+
+/// In a generator body, `this` is the receiver, whose value of a member the
+/// body fails to assign must not be read in its place.
+fn forget_receiver_value(cx: &BodyContext, st: &mut BodyState, name: &str) {
+    if cx.receiver_members.is_none() || !st.all_props.contains_key(name) {
+        return;
+    }
+    cx.entry_owners.release_this(&st.this_aliases);
+    release_this_aliases(&mut st.child_scope, &st.this_aliases);
+    Arc::make_mut(&mut st.all_props).shift_remove(name);
+    refresh_this_aliases(
+        &mut st.child_scope,
+        &st.this_aliases,
+        &st.all_props,
+        st.this_source.as_ref(),
+    );
 }
 
 /// The members a generator body's receiver holds so far: those of the object

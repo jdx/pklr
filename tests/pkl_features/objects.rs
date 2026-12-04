@@ -8796,3 +8796,21 @@ fn imported_classes_naming_themselves_complete_through_a_symlinked_directory() {
     let json = pklr::eval_to_json(&dir.join("link/main.pkl")).unwrap();
     assert_eq!(json["n"]["children"][0][0]["s"], "d");
 }
+
+#[test]
+fn a_captured_this_alias_does_not_read_a_failed_local() {
+    for read in ["t?.a", "this?.a"] {
+        let src = format!(
+            "local d = new Dynamic {{ local t = this; local a = throw(\"boom\"); x = 1; f = () -> {read}; r = f.apply() ?? 2 }}\ny = d.r\n"
+        );
+        assert_eq!(eval(&src)["y"], serde_json::json!(2), "{src}");
+    }
+}
+
+#[test]
+fn this_does_not_read_the_inherited_value_of_a_member_a_generator_fails() {
+    let error = eval_fails(
+        "local base = new Dynamic { a = 2 }\nlocal d = (base) { when (true) { a = throw(\"boom\"); c = this.a } }\ny = d.c\n",
+    );
+    assert!(error.contains("boom"), "{error}");
+}
