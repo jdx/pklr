@@ -778,3 +778,31 @@ fn interpolating_an_object_reports_a_nested_failed_member() {
         assert_fails(&format!("{src}\n"), "boom");
     }
 }
+
+#[test]
+fn a_null_safe_read_of_this_reports_a_failed_member() {
+    const FAILED: &str = "a = throw(\"boom\")";
+    for body in [
+        "b = this?.a",
+        "f = () -> this?.a; b = f.apply()",
+        "local t = this; b = t?.a",
+    ] {
+        assert_fails(
+            &format!("local d = new Dynamic {{ {FAILED}; {body} }}\ny = d.b\n"),
+            "boom",
+        );
+    }
+    assert_fails(
+        "local d = new Dynamic { when (true) { a = throw(\"boom\") }; b = this?.a }\ny = d.b\n",
+        "boom",
+    );
+    assert_fails(
+        "class C { m: Int; b = this?.m }\ny = new C {}.b\n",
+        "Tried to read property `m` but its value is undefined.",
+    );
+    let value = eval(&format!(
+        "local d = new Dynamic {{ {FAILED}; b = this?.a; c = 1 }}\ny = d.c\nz = (d) {{ a = 3 }}.b\n"
+    ))
+    .unwrap();
+    assert_eq!(value, json!({"y": 1, "z": 3}));
+}

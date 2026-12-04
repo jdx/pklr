@@ -694,6 +694,12 @@ impl Evaluator {
             Expr::NullSafeField(obj_expr, field) => {
                 let obj = self.eval_field_base(obj_expr, field, scope, depth)?;
                 self.raise_failed_members(&obj, field)?;
+                // `?.` skips a null receiver, not a member that failed.
+                if scope.this_failure(field).is_some()
+                    && let Some(message) = failed_this_member(obj_expr, &obj, field, scope)
+                {
+                    return Err(Error::Eval(message));
+                }
                 match &obj {
                     Value::Null => Ok(Value::Null),
                     Value::Object(_, Some(source)) if source.kind == ObjectKind::Reference => {
@@ -1594,12 +1600,14 @@ fn class_property_error(source: Option<&ObjectSource>, field: &str) -> Option<St
     ))
 }
 
-/// The failure of `this.field` inside the body that declares `field`: a member
-/// that failed is not yet in `this`, but is poisoned in the scope.
+/// The failure of `this.field`, or of `field` read through a local alias of
+/// `this`, inside the body that declares `field`: a member that failed is not
+/// in `this`, but is poisoned in the scope.
 #[inline(never)]
 fn failed_this_member(base: &Expr, this: &Value, field: &str, scope: &Scope) -> Option<String> {
-    if !matches!(base, Expr::Ident(name) if name == "this")
-        || !matches!(this, Value::Object(members, _) if !members.contains_key(field))
+    if !matches!(this, Value::Object(members, _) if !members.contains_key(field))
+        || !matches!(base, Expr::Ident(name)
+            if name == "this" || scope.visible_this_aliases().iter().any(|alias| **alias == **name))
     {
         return None;
     }

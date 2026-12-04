@@ -1577,6 +1577,11 @@ impl Evaluator {
                 } else {
                     st.child_scope.poison(prop.name.clone(), message.clone());
                 }
+                if !has_modifier(&prop.modifiers, Modifier::Local)
+                    && super::failed::is_deferrable_member_failure(&message)
+                {
+                    st.child_scope.record_this_failure(&prop.name, &message);
+                }
                 st.failed_properties.push((entry_index, message));
                 return Ok(());
             }
@@ -2076,6 +2081,7 @@ impl Evaluator {
             let mut member = member.clone();
             member.rendered &= !hidden;
             st.child_scope.poison(name.clone(), member.message.clone());
+            st.child_scope.record_this_failure(name, &member.message);
             st.map.shift_remove(&**name);
             st.deferred_members.insert(name.clone(), member);
         }
@@ -2104,6 +2110,7 @@ impl Evaluator {
         self.rendered_member_failed |= rendered && !self.is_class_template(cx);
         // An operation that reads every member of a value looks for it.
         self.failed_seen |= rendered;
+        st.child_scope.record_this_failure(&prop.name, &message);
         st.map.shift_remove(&*prop.name);
         st.deferred_members
             .insert(prop.name.clone(), PoisonedMember { message, rendered });

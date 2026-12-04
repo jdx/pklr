@@ -443,6 +443,28 @@ impl Scope {
         }
     }
 
+    /// Like `this_member_poison`, but only of failures recorded as those of a
+    /// member of `this`: a failed `local` is poisoned too, and is no member.
+    pub(super) fn this_failure(&self, name: &str) -> Option<&str> {
+        self.recorded_this_failure(name).or_else(|| {
+            if self.vars.contains_key("this") {
+                None
+            } else {
+                self.parent.as_ref()?.this_failure(name)
+            }
+        })
+    }
+
+    /// Record that reading member `name` of `this` raises `message`.
+    pub(super) fn record_this_failure(&mut self, name: &str, message: &str) {
+        let mut failures = match self.vars.get(THIS_FAILURES) {
+            Some(Value::Object(failures, _)) => (**failures).clone(),
+            _ => ObjectMap::default(),
+        };
+        failures.insert(name.into(), Value::String(message.into()));
+        self.set_this_failures(failures);
+    }
+
     /// Every error `this_member_poison` can report here, for a lambda to keep
     /// with the `this` it captures.
     pub(super) fn this_failures(&self) -> ObjectMap {
