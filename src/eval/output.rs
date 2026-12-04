@@ -511,6 +511,10 @@ impl Evaluator {
             return Err(Error::Eval("expected a yaml.Parser".into()));
         };
         let text = Self::parser_source(args)?;
+        super::members::raise_failed_members(
+            parser,
+            &["mode", "useMapping", "maxCollectionAliases", "converters"],
+        )?;
         let mode = match settings.get("mode") {
             Some(Value::String(mode)) => super::yaml_parser::Mode::parse(mode),
             _ => Some(super::yaml_parser::Mode::Compat),
@@ -546,6 +550,7 @@ impl Evaluator {
             return Err(Error::Eval("expected a json.Parser".into()));
         };
         let text = Self::parser_source(args)?;
+        super::members::raise_failed_members(parser, &["useMapping", "converters"])?;
         let use_mapping = matches!(settings.get("useMapping"), Some(Value::Bool(true)));
         let converters = Converters::from_mapping(settings.get("converters"))?;
         super::parsers::parse_json(&text, use_mapping, &converters, &mut Invoker(self, depth))
@@ -669,16 +674,19 @@ impl Evaluator {
                 output_value_is_explicit = output_has_explicit_value(&output);
             }
         }
-        // Rendering reads these, and the object lacks one that failed.
-        if let Value::Object(_, source) = &output
-            && let Some((_, member)) = super::members::rendered_poisoned_members(source.as_deref())
-                .find(|(name, _)| matches!(&***name, "text" | "bytes" | "renderer" | "value"))
-        {
-            return Err(Error::Eval(member.message.clone()));
-        }
         self.output_sets_value = output_value_is_explicit;
         self.module_output = Some(output);
         Ok(())
+    }
+
+    /// Raise the error of the first of these members of the module's `output`
+    /// that failed, for a render that reads them: the object lacks it.
+    #[cfg(feature = "native-io")]
+    fn raise_failed_output(&self, names: &[&str]) -> Result<()> {
+        match &self.module_output {
+            Some(output) => super::members::raise_failed_members(output, names),
+            None => Ok(()),
+        }
     }
 
     /// Render `ModuleOutput.text` only when `super.text` is evaluated.
@@ -688,10 +696,11 @@ impl Evaluator {
         let Value::Object(context, _) = context else {
             return Err(Error::Eval("invalid ModuleOutput text context".into()));
         };
-        let Value::Object(output, _) = context
+        let output = context
             .get("output")
-            .ok_or_else(|| Error::Eval("missing ModuleOutput text output".into()))?
-        else {
+            .ok_or_else(|| Error::Eval("missing ModuleOutput text output".into()))?;
+        super::members::raise_failed_members(output, &["value", "renderer"])?;
+        let Value::Object(output, _) = output else {
             return Err(Error::Eval("invalid ModuleOutput text output".into()));
         };
         let implicit_value = context
@@ -981,6 +990,9 @@ impl Evaluator {
 
     #[cfg(feature = "native-io")]
     fn module_json(&mut self, module: Value) -> Result<serde_json::Value> {
+        // pkl evaluates `output.text` for any format, and the JSON is built
+        // from `value` and `renderer`.
+        self.raise_failed_output(&["text", "bytes", "value", "renderer"])?;
         let module_failure = self.implicit_module_failure(&module);
         let (value, top_kind) = self.output_value(module);
         let (kind, renderer) = self.output_renderer(RendererKind::Json);
@@ -1017,6 +1029,8 @@ impl Evaluator {
         let module = self.eval_file(path);
         self.output_format = RendererKind::Json;
         let module = module?;
+        // An `output.text` that is set reads neither `value` nor `renderer`.
+        self.raise_failed_output(&["text", "bytes"])?;
         match self.output_member("text") {
             Some(Value::String(text)) => return Ok(text.to_string()),
             Some(other) => {
@@ -1027,6 +1041,7 @@ impl Evaluator {
             }
             None => {}
         }
+        self.raise_failed_output(&["value", "renderer"])?;
         let module_failure = self.implicit_module_failure(&module);
         let (value, top_kind) = self.output_value(module);
         let (kind, renderer) = self.output_renderer(RendererKind::Pcf);

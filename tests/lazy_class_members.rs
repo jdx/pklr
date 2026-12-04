@@ -19,6 +19,20 @@ fn eval(src: &str) -> pklr::Result<serde_json::Value> {
     result
 }
 
+fn eval_text(src: &str) -> pklr::Result<String> {
+    let dir = std::env::temp_dir().join(format!(
+        "pklr_lazy_class_members_text_{}_{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("test.pkl");
+    std::fs::write(&path, src).unwrap();
+    let result = pklr::EvaluatorBuilder::new().eval_to_text(&path);
+    std::fs::remove_dir_all(&dir).unwrap();
+    result
+}
+
 #[track_caller]
 fn assert_fails(src: &str, message: &str) {
     match eval(src) {
@@ -644,4 +658,111 @@ fn output_members_that_fail_are_reported() {
     for output in ["value = throw(\"boom\")", "renderer = throw(\"boom\")"] {
         assert_fails(&format!("n = 1\noutput {{ {output} }}\n"), "boom");
     }
+}
+
+#[test]
+fn a_failed_renderer_or_parser_setting_is_reported() {
+    for src in [
+        "y = new JsonRenderer { indent = throw(\"boom\") }.renderValue(1)",
+        "y = new PcfRenderer { indent = throw(\"boom\") }.renderValue(1)",
+        "y = new YamlRenderer { mode = throw(\"boom\") }.renderValue(1)",
+        "n = 1\noutput { renderer { converters = throw(\"boom\") } }",
+        "n = 1\noutput { renderer = new JsonRenderer { omitNullProperties = throw(\"boom\") } }",
+        "import \"pkl:json\"\ny = new json.Parser { useMapping = throw(\"boom\") }.parse(\"{}\")",
+        "import \"pkl:json\"\ny = new json.Parser { converters = throw(\"boom\") }.parse(\"{}\")",
+        "import \"pkl:yaml\"\ny = new yaml.Parser { mode = throw(\"boom\") }.parse(\"a: 1\")",
+    ] {
+        assert_fails(&format!("{src}\n"), "boom");
+    }
+}
+
+#[test]
+fn output_text_does_not_read_the_value_or_renderer() {
+    for output in [
+        "text = \"ok\"; value = throw(\"unused\")",
+        "text = \"ok\"; renderer = throw(\"unused\")",
+    ] {
+        let text = eval_text(&format!("n = 1\noutput {{ {output} }}\n")).unwrap();
+        assert_eq!(text, "ok", "{output}");
+    }
+    for output in [
+        "value = throw(\"boom\")",
+        "renderer = throw(\"boom\")",
+        "text = throw(\"boom\")",
+    ] {
+        let error = eval_text(&format!("n = 1\noutput {{ {output} }}\n")).unwrap_err();
+        assert!(error.to_string().contains("boom"), "{error}\n{output}");
+    }
+}
+
+#[test]
+fn a_failed_generated_member_is_still_checked() {
+    for (src, message) in [
+        (
+            "y = new Dynamic { n = 1; when (true) { a = throw(\"boom\") }; when (true) { a = 1 } }.n",
+            "Duplicate definition of member `a`.",
+        ),
+        (
+            "y = new Dynamic { n = 1; a = 2; when (true) { a = throw(\"boom\") } }.n",
+            "Duplicate definition of member `a`.",
+        ),
+        (
+            "class C { n = 1 }\ny = new C { when (true) { zzz = throw(\"boom\") } }.n",
+            "cannot add property 'zzz' to non-open class C",
+        ),
+        (
+            "class C { n = 1; fixed f = 2 }\ny = new C { when (true) { f = throw(\"boom\") } }.n",
+            "Cannot assign to fixed property `f`.",
+        ),
+    ] {
+        assert_fails(&format!("{src}\n"), message);
+    }
+}
+
+#[test]
+fn a_generated_failure_replaces_the_inherited_value() {
+    const BASE: &str = "local base = new Dynamic { a = 2 }\n";
+    assert_fails(
+        &format!("{BASE}y = ((base) {{ when (true) {{ a = throw(\"boom\") }}; c = this.a }}).c\n"),
+        "boom",
+    );
+    let value = eval(&format!(
+        "{BASE}local m = (base) {{ when (true) {{ a = throw(\"boom\") }} }}\ny = (m) {{ a = 7 }}\n"
+    ))
+    .unwrap();
+    assert_eq!(value, json!({"y": {"a": 7}}));
+    // The base body, and its failing generator, is evaluated again.
+    let value = eval(
+        "local m = new Dynamic { b = 1; when (true) { a = throw(\"boom\") } }\ny = (m) { a = 7; c = this.a }\n",
+    )
+    .unwrap();
+    assert_eq!(value, json!({"y": {"a": 7, "b": 1, "c": 7}}));
+}
+
+#[test]
+fn a_starred_literal_union_has_its_default() {
+    for ty in ["*\"a\" | String", "*\"a\" | \"b\""] {
+        let value = eval(&format!("class C {{ x: {ty} }}\ny = new C {{}}\n")).unwrap();
+        assert_eq!(value, json!({"y": {"x": "a"}}), "{ty}");
+    }
+}
+
+#[test]
+fn super_text_reports_a_failed_inherited_value() {
+    let dir = std::env::temp_dir().join(format!(
+        "pklr_lazy_class_members_super_{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("base.pkl"),
+        "open module base\nn = 1\noutput { value = throw(\"boom\") }\n",
+    )
+    .unwrap();
+    let path = dir.join("child.pkl");
+    std::fs::write(&path, "amends \"base.pkl\"\noutput { text = super.text }\n").unwrap();
+    let result = pklr::EvaluatorBuilder::new().eval_to_text(&path);
+    std::fs::remove_dir_all(&dir).unwrap();
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("boom"), "{error}");
 }

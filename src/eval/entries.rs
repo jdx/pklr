@@ -1160,6 +1160,8 @@ impl Evaluator {
         recovered: bool,
     ) -> Result<()> {
         st.generated.remove(prop.name.as_ref());
+        // An assignment replaces a member an earlier generator failed to give.
+        st.deferred_members.shift_remove(&*prop.name);
         if cx.binds_declared(&prop.name) {
             st.child_scope.declare(&prop.name, value.clone());
         } else {
@@ -1800,22 +1802,24 @@ impl Evaluator {
         m: &ObjectMap,
         source: Option<Arc<ObjectSource>>,
     ) -> Result<()> {
+        // A member that failed is defined by the generator all the same.
+        let defined = with_failed_names(m, source.as_deref());
         if let Some(inherited) = cx.inherited_source {
-            if let Some(message) = immutable_copied_member_error(m.keys(), inherited) {
+            if let Some(message) = immutable_copied_member_error(defined.keys(), inherited) {
                 return Err(Error::Eval(message));
             }
             // A generator's properties are the amended instance's own, so a
             // closed class refuses one it does not declare.
-            if !m.is_empty() {
-                check_generated_class_members(inherited, m)?;
+            if !defined.is_empty() {
+                check_generated_class_members(inherited, &defined)?;
             }
         }
         if cx.track_dynamic_members {
-            check_generated_duplicates(cx, entry_index, m)?;
+            check_generated_duplicates(cx, entry_index, &defined)?;
             record_generated_members(
                 st.defined_by_layer.get_or_insert_default(),
                 entry_layer(cx.entry_scopes, entry_index),
-                m,
+                &defined,
                 body,
                 cx.mapping_entries,
             )?;
@@ -2168,6 +2172,22 @@ impl Evaluator {
         }
         Ok(())
     }
+}
+
+/// `generated` with the names of the members that failed in the generator's
+/// body, for the checks on what it defines.
+fn with_failed_names<'a>(
+    generated: &'a ObjectMap,
+    source: Option<&ObjectSource>,
+) -> std::borrow::Cow<'a, ObjectMap> {
+    let Some(failed) = source.and_then(|source| source.poisoned_members.as_ref()) else {
+        return std::borrow::Cow::Borrowed(generated);
+    };
+    let mut defined = generated.clone();
+    for name in failed.keys() {
+        defined.insert((**name).into(), Value::Null);
+    }
+    std::borrow::Cow::Owned(defined)
 }
 
 /// Values a spread or generator assigns replace members that failed, including

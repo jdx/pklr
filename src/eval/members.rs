@@ -388,6 +388,22 @@ pub(super) fn rendered_poisoned_members(
         .filter(|(_, member)| member.rendered)
 }
 
+/// Raise the error of the first of `names` that failed on `object`, for
+/// built-in code that reads those members and would take one missing from the
+/// object as unset.
+pub(super) fn raise_failed_members(object: &Value, names: &[&str]) -> Result<()> {
+    let Value::Object(_, source) = object else {
+        return Ok(());
+    };
+    match names
+        .iter()
+        .find_map(|name| poisoned_member_error(source.as_deref(), name))
+    {
+        Some(message) => Err(Error::Eval(message)),
+        None => Ok(()),
+    }
+}
+
 /// Return a deferred member error when that exact member is read.
 pub(super) fn poisoned_member_error(source: Option<&ObjectSource>, field: &str) -> Option<String> {
     source
