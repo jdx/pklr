@@ -443,3 +443,20 @@ fn classes_do_not_read_their_defaults() {
     .unwrap();
     assert_eq!(value, json!({"n": "", "y": 2}));
 }
+
+#[test]
+fn a_dynamic_differs_from_an_instance_or_mapping_without_reading_it() {
+    for (read, expected) in [
+        ("new Dynamic { 1 } == new S {}", false),
+        ("new S {} == new Dynamic { 1 }", false),
+        ("new Dynamic { 1 } != new S {}", true),
+        ("new Dynamic { 1 } == Map(\"k\", new S {})", false),
+        (
+            "new Dynamic { 1 } == new Mapping { [\"k\"] = new S {} }",
+            false,
+        ),
+    ] {
+        let value = eval(&format!("class S {{ m: String }}\ny = {read}\n")).unwrap();
+        assert_eq!(value, json!({"y": expected}), "{read}");
+    }
+}

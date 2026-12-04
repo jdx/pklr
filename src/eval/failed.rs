@@ -206,6 +206,13 @@ fn fail_alike(a: &Value, b: &Value) -> bool {
         && values_eq(a, b)
 }
 
+/// Whether an object is a `Dynamic`, and not a class instance or a `Mapping`.
+fn is_untyped_dynamic(source: Option<&ObjectSource>) -> bool {
+    source.is_some_and(|source| {
+        source.type_name.is_none() && source.kind.dynamic_as_object() == ObjectKind::Object
+    })
+}
+
 /// The first failed member anywhere inside `value`. A collection met again
 /// through another path is not walked twice. The walk keeps its own stack, so
 /// it reaches a failure however deeply it is nested.
@@ -338,8 +345,9 @@ impl Evaluator {
             (Value::Failed(_), _) | (_, Value::Failed(_)) => {}
             (Value::List(_), Value::List(_)) | (Value::Object(..), Value::Object(..)) => {}
             // An element-only `Dynamic` is held as a list.
-            (Value::List(list), Value::Object(..)) | (Value::Object(..), Value::List(list))
-                if list.kind() == ListKind::Dynamic => {}
+            (Value::List(list), Value::Object(_, source))
+            | (Value::Object(_, source), Value::List(list))
+                if list.kind() == ListKind::Dynamic && is_untyped_dynamic(source.as_deref()) => {}
             _ => return Ok(values_eq(a, b)),
         }
         self.raise_deep_failed(a)?;
