@@ -9253,3 +9253,13 @@ fn retried_entries_keep_their_order_through_this() {
     assert_eq!(out["y"], order);
     assert_eq!(out["z"], order);
 }
+
+#[test]
+fn a_skipped_branch_local_does_not_fail_on_a_missing_property() {
+    // Verified against pkl 0.33.1.
+    let src = "local base = new Dynamic { a = 0 }\n\
+               y = (base) {\n  when (true) {\n    local q = new Dynamic {}.missing\n    a = if (false) q else 3\n  }\n}\n";
+    assert_eq!(eval(src)["y"]["a"], 3);
+    let read = src.replace("if (false) q else 3", "q");
+    assert!(eval_fails(&read).contains("Cannot find property `missing`"));
+}

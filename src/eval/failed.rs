@@ -13,7 +13,7 @@ use super::*;
 /// only when the member is read. The others belong to evaluation as a whole:
 /// a name that a retry may bind later, the recursion limit that moves
 /// evaluation to a larger stack, and cancellation.
-fn is_member_failure(error: &Error) -> bool {
+pub(super) fn is_member_failure(error: &Error) -> bool {
     match error {
         Error::Eval(message) => {
             !message.starts_with("undefined variable")
