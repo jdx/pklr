@@ -643,6 +643,7 @@ impl Evaluator {
             })
             .collect::<HashSet<_>>();
         let mut type_failures = IndexMap::new();
+        let mut mistyped_overrides = IndexMap::new();
         if let Value::Object(map, source) = &result {
             let mut member_scope: Option<Scope> = None;
             for entry in base_entries.iter() {
@@ -668,6 +669,16 @@ impl Evaluator {
                             rendered: true,
                         },
                     );
+                    continue;
+                }
+                // A member that already failed has no value to check; what the
+                // scope holds for it is not its own.
+                if !map.contains_key(prop.name.as_ref())
+                    && source
+                        .as_ref()
+                        .and_then(|source| source.poisoned_members.as_ref())
+                        .is_some_and(|failed| failed.contains_key(&*prop.name))
+                {
                     continue;
                 }
                 // A name the class declares as a listing alias may mean
@@ -739,7 +750,8 @@ impl Evaluator {
                     let message =
                         self.type_mismatch_message(type_ann, value, Some(&prop.name), check_scope);
                     if overlay_assigned_properties.contains(prop.name.as_ref()) {
-                        return Err(Error::Eval(message));
+                        mistyped_overrides.insert(prop.name.clone(), message);
+                        continue;
                     }
                     type_failures.insert(
                         prop.name.clone(),
@@ -750,6 +762,13 @@ impl Evaluator {
                     );
                 }
             }
+        }
+        // Pkl checks an assigned value only when the property is read. Evaluate
+        // again with each mistyped assignment failing, so that the members
+        // reading it fail with it.
+        if !mistyped_overrides.is_empty() {
+            let failing = fail_mistyped_overrides(overlay_entries, &mistyped_overrides)?;
+            return self.eval_amended_object(base_map, base_source, &failing, current_scope, depth);
         }
         // An amendment that now gives a member its value ends its earlier
         // undefined state.
@@ -3095,5 +3114,39 @@ struct MemberNames<'a>(&'a dyn Fn(&str) -> bool);
 impl super::analysis::Needle for MemberNames<'_> {
     fn is(&self, ident: &str) -> bool {
         (self.0)(ident)
+    }
+}
+
+/// `overlay` with each assignment named in `failures` replaced by one that
+/// raises its failure. A property assigned some other way, such as by a
+/// generator, cannot be replaced, so its failure is raised now.
+fn fail_mistyped_overrides(
+    overlay: &[Entry],
+    failures: &IndexMap<Name, String>,
+) -> Result<Vec<Entry>> {
+    let mut replaced = HashSet::default();
+    let entries = overlay
+        .iter()
+        .map(|entry| match entry {
+            Entry::Property(prop)
+                if !has_modifier(&prop.modifiers, Modifier::Local)
+                    && (prop.value.is_some() || prop.body.is_some()) =>
+            {
+                let Some(message) = failures.get(prop.name.as_ref()) else {
+                    return entry.clone();
+                };
+                replaced.insert(prop.name.clone());
+                let mut prop = Property::clone(prop);
+                prop.type_ann = None;
+                prop.body = None;
+                prop.value = Some(Expr::Throw(Box::new(Expr::String(message.as_str().into()))));
+                Entry::Property(Arc::new(prop))
+            }
+            _ => entry.clone(),
+        })
+        .collect();
+    match failures.iter().find(|(name, _)| !replaced.contains(*name)) {
+        Some((_, message)) => Err(Error::Eval(message.clone())),
+        None => Ok(entries),
     }
 }

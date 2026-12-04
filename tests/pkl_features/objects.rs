@@ -8811,3 +8811,33 @@ fn dynamic_elements_and_entries_fail_only_when_read() {
         assert!(error.contains("boom"), "{src}{error}");
     }
 }
+
+#[test]
+fn a_mistyped_amendment_fails_only_when_read() {
+    let class = "class S { check: String = \"a\"; other: Int = 1; dep = check + \"!\" }\n";
+    for (amendment, expr, expected) in [
+        ("new S { check = 5 }", "s.other", serde_json::json!(1)),
+        ("(new S {}) { check = 5 }", "s.other", serde_json::json!(1)),
+        (
+            "new S { when (true) { check = 5 } }",
+            "s.other",
+            serde_json::json!(1),
+        ),
+        (
+            "new S { check = 5 }",
+            "(s) { check = \"z\" }",
+            serde_json::json!({"check": "z", "other": 1, "dep": "z!"}),
+        ),
+    ] {
+        let src = format!("{class}local s = {amendment}\ny = {expr}\n");
+        assert_eq!(eval(&src)["y"], expected, "{src}");
+    }
+    for expr in ["s.check", "s.dep", "s", "(s) { other = 2 }"] {
+        let src = format!("{class}local s = new S {{ check = 5 }}\ny = {expr}\n");
+        let error = eval_fails(&src);
+        assert!(
+            error.contains("Expected value of type `String`"),
+            "{src}{error}"
+        );
+    }
+}
