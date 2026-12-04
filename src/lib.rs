@@ -53,8 +53,6 @@ pub struct EvalOutcome {
 /// Evaluate a Pkl file and return its contents as JSON.
 #[cfg(feature = "native-io")]
 pub fn eval_to_json(path: &Path) -> Result<serde_json::Value> {
-    // Temporary, to measure a rebuild after a source change.
-    std::hint::black_box(1u8);
     EvaluatorBuilder::new().eval_to_json(path)
 }
 

@@ -31,8 +31,6 @@ jobs:
       - uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
         with:
           cache-generation: test-v1
-          # Temporary, to measure a restore on this pull request.
-          save-on-pull-request: true
       - run: cargo test
       - run: cargo test --all-features
       - run: cargo test --no-default-features --features native-io
@@ -62,8 +60,6 @@ jobs:
       - uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
         with:
           cache-generation: windows-v1
-          # Temporary, to measure a restore on this pull request.
-          save-on-pull-request: true
       - run: cargo test --all-features --lib file_uri_path_preserves_unc_authority
       - run: cargo test --all-features --test pkl_features encoded_file_uris_resolve_amends_imports_and_extends
       - run: cargo test --all-features --test integration analyze_imports_decodes_file_uri_paths
@@ -84,8 +80,6 @@ jobs:
         with:
           toolchain: "1.89.0"
           cache-generation: msrv-v1
-          # Temporary, to measure a restore on this pull request.
-          save-on-pull-request: true
       - run: cargo msrv verify
       - name: Test the reqwest-only HTTP backend on the MSRV
         run: cargo +1.89.0 test --no-default-features --features reqwest --test reqwest
