@@ -651,6 +651,7 @@ impl Evaluator {
             .collect::<HashSet<_>>();
         let mut type_failures = IndexMap::new();
         let mut mistyped_overrides = IndexMap::new();
+        let mut newly_mistyped = IndexMap::new();
         if let Value::Object(map, source) = &result {
             let mut member_scope: Option<Scope> = None;
             for entry in base_entries.iter() {
@@ -787,16 +788,18 @@ impl Evaluator {
                     // was put back to be evaluated again.
                     // A value no assignment gives, as from a generator,
                     // cannot be replayed and only keeps its failure.
-                    let replayable = assigns(written_overlay, &prop.name)
-                        || (!overlay_assigned_properties.contains(prop.name.as_ref())
-                            && last_assignment(base_entries, &prop.name).is_some()
-                            && base_source
-                                .poisoned_members
-                                .as_deref()
-                                .is_some_and(|failed| failed.contains_key(&*prop.name)));
-                    if replayable {
+                    let inherited = !overlay_assigned_properties.contains(prop.name.as_ref())
+                        && last_assignment(base_entries, &prop.name).is_some();
+                    let failed_before = base_source
+                        .poisoned_members
+                        .as_deref()
+                        .is_some_and(|failed| failed.contains_key(&*prop.name));
+                    if assigns(written_overlay, &prop.name) || (inherited && failed_before) {
                         mistyped_overrides.insert(prop.name.clone(), message);
                         continue;
+                    }
+                    if inherited {
+                        newly_mistyped.insert(prop.name.clone(), message.clone());
                     }
                     type_failures.insert(
                         prop.name.clone(),
@@ -807,6 +810,12 @@ impl Evaluator {
                     );
                 }
             }
+        }
+        // An inherited member that only now fails its check may fail because
+        // of an assignment above: that one is replayed first, which checks it
+        // again.
+        if mistyped_overrides.is_empty() {
+            mistyped_overrides = newly_mistyped;
         }
         // Pkl checks an assigned value only when the property is read. Evaluate
         // again with each mistyped assignment failing, so that the members
