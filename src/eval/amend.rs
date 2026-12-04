@@ -2932,9 +2932,12 @@ fn when_assigns_only(generator: &crate::parser::WhenGenerator, names: &mut Vec<A
 }
 
 fn branch_assigns_only(body: &Body, names: &mut Vec<Arc<str>>) -> bool {
-    body.iter().all(|entry| match entry {
-        Entry::Property(prop) => {
-            prop.modifiers.is_empty()
+    liftable_locals(body)
+        && body.iter().all(|entry| match entry {
+            // A branch's locals go with the values that read them.
+            Entry::Property(prop) if has_modifier(&prop.modifiers, Modifier::Local) => true,
+            Entry::Property(prop) => {
+                prop.modifiers.is_empty()
                 && prop.annotations.is_empty()
                 && prop.type_ann.is_none()
                 && !prop.is_method
@@ -2947,21 +2950,74 @@ fn branch_assigns_only(body: &Body, names: &mut Vec<Arc<str>>) -> bool {
                     names.push(prop.name.clone());
                     true
                 }
-        }
-        Entry::WhenGenerator(nested) => {
-            let mut inner = Vec::new();
-            // A nested generator that assigns nothing would lose its
-            // condition, which must still be a Boolean.
-            when_assigns_only(nested, &mut inner)
-                && !inner.is_empty()
-                && inner.iter().all(|name| !names.contains(name))
-                && {
-                    names.extend(inner);
-                    true
-                }
-        }
-        _ => false,
+            }
+            Entry::WhenGenerator(nested) => {
+                let mut inner = Vec::new();
+                // A nested generator that assigns nothing would lose its
+                // condition, which must still be a Boolean.
+                when_assigns_only(nested, &mut inner)
+                    && !inner.is_empty()
+                    && inner.iter().all(|name| !names.contains(name))
+                    && {
+                        names.extend(inner);
+                        true
+                    }
+            }
+            _ => false,
+        })
+}
+
+/// Whether each `local` of a branch can become a `let` around a value that
+/// reads it: a plain value that reads no local at or after itself, and whose
+/// name the branch does not also assign.
+fn liftable_locals(body: &Body) -> bool {
+    let locals: Vec<&Arc<Property>> = body_locals(body).collect();
+    locals.iter().enumerate().all(|(index, local)| {
+        local.type_ann.is_none()
+            && local.annotations.is_empty()
+            && local.body.is_none()
+            && !local.is_method
+            && local.modifiers.len() == 1
+            && local.value.as_ref().is_some_and(|value| {
+                let mut refs = HashSet::default();
+                collect_expr_refs(value, &mut refs, &HashSet::default());
+                !locals[index..]
+                    .iter()
+                    .any(|later| refs.contains(&later.name))
+            })
+            && !body.iter().any(|entry| {
+                matches!(entry, Entry::Property(prop)
+                    if prop.name == local.name && !has_modifier(&prop.modifiers, Modifier::Local))
+            })
     })
+}
+
+fn body_locals(body: &Body) -> impl Iterator<Item = &Arc<Property>> {
+    body.iter().filter_map(|entry| match entry {
+        Entry::Property(prop) if has_modifier(&prop.modifiers, Modifier::Local) => Some(prop),
+        _ => None,
+    })
+}
+
+/// `value` inside a `let` for each local of `body` it reads, directly or
+/// through another of them.
+fn with_branch_locals(body: &Body, mut value: Expr) -> Expr {
+    let mut refs = HashSet::default();
+    collect_expr_refs(&value, &mut refs, &HashSet::default());
+    let locals: Vec<&Arc<Property>> = body_locals(body).collect();
+    for local in locals.into_iter().rev() {
+        if let Some(bound) = &local.value
+            && refs.contains(&local.name)
+        {
+            collect_expr_refs(bound, &mut refs, &HashSet::default());
+            value = Expr::Let(
+                local.name.to_string(),
+                Box::new(bound.clone()),
+                Box::new(value),
+            );
+        }
+    }
+    value
 }
 
 /// The value `generator` gives the member `name`: what the branch taken
@@ -2974,13 +3030,20 @@ fn when_value(
 ) -> Option<Expr> {
     let branch = |body: Option<&Body>| -> Option<Expr> {
         let assigned = body.and_then(|body| {
-            body.iter().find_map(|entry| match entry {
-                Entry::Property(prop) if &*prop.name == name => Some(prop.value.clone()),
-                Entry::WhenGenerator(nested) if when_mentions(nested, name) => {
-                    Some(when_value(nested, name, base_has_value))
-                }
-                _ => None,
-            })
+            body.iter()
+                .find_map(|entry| match entry {
+                    Entry::Property(prop)
+                        if &*prop.name == name
+                            && !has_modifier(&prop.modifiers, Modifier::Local) =>
+                    {
+                        Some(prop.value.clone())
+                    }
+                    Entry::WhenGenerator(nested) if when_mentions(nested, name) => {
+                        Some(when_value(nested, name, base_has_value))
+                    }
+                    _ => None,
+                })
+                .map(|value| value.map(|value| with_branch_locals(body, value)))
         });
         match assigned {
             Some(value) => value,

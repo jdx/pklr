@@ -700,6 +700,12 @@ impl Evaluator {
                 {
                     return Err(Error::Eval(message));
                 }
+                // A member of `this` that is not bound yet is read as `.`
+                // reads it, so that the read waits for the member.
+                if is_unbound_this_member(obj_expr, &obj, field, scope) {
+                    let read = Expr::Field(obj_expr.clone(), field.clone());
+                    return self.eval_expr(&read, scope, depth + 1);
+                }
                 match &obj {
                     Value::Null => Ok(Value::Null),
                     Value::Object(_, Some(source)) if source.kind == ObjectKind::Reference => {
@@ -1600,14 +1606,27 @@ fn class_property_error(source: Option<&ObjectSource>, field: &str) -> Option<St
     ))
 }
 
+/// Whether `base` is `this`, or a local alias of it, and `this` holds no
+/// `field`. A failed `local` of that name is not such a member.
+#[inline(never)]
+fn is_unbound_this_member(base: &Expr, this: &Value, field: &str, scope: &Scope) -> bool {
+    matches!(this, Value::Object(members, _) if !members.contains_key(field))
+        && is_this_expr(base, scope)
+        && scope.poison_of(field).is_none()
+}
+
+fn is_this_expr(expr: &Expr, scope: &Scope) -> bool {
+    matches!(expr, Expr::Ident(name)
+        if name == "this" || scope.visible_this_aliases().iter().any(|alias| **alias == **name))
+}
+
 /// The failure of `this.field`, or of `field` read through a local alias of
 /// `this`, inside the body that declares `field`: a member that failed is not
 /// in `this`, but is poisoned in the scope.
 #[inline(never)]
 fn failed_this_member(base: &Expr, this: &Value, field: &str, scope: &Scope) -> Option<String> {
     if !matches!(this, Value::Object(members, _) if !members.contains_key(field))
-        || !matches!(base, Expr::Ident(name)
-            if name == "this" || scope.visible_this_aliases().iter().any(|alias| **alias == **name))
+        || !is_this_expr(base, scope)
     {
         return None;
     }

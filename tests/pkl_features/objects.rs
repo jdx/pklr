@@ -8736,3 +8736,42 @@ fn an_amendment_overrides_what_an_inherited_generator_assigns() {
         assert_eq!(eval(src)["y"], expected, "{src}");
     }
 }
+
+#[test]
+fn reads_of_this_see_members_defined_later_in_the_body() {
+    for (src, expected) in [
+        // `?.` waits for the member, as `.` does.
+        (
+            "y = new Dynamic { b = this?.a; a = 1 }\n",
+            serde_json::json!({"a": 1, "b": 1}),
+        ),
+        (
+            "y = new Dynamic { local t = this; b = t?.a; a = 1 }\n",
+            serde_json::json!({"a": 1, "b": 1}),
+        ),
+        // A `when` with a `local` overrides in the base member's place.
+        (
+            "local base = new Dynamic { a = 2 }\ny = (base) { c = this.a; when (true) { local q = 1; local s = q + 2; a = s } }\n",
+            serde_json::json!({"a": 3, "c": 3}),
+        ),
+        (
+            "local base = new Dynamic { a = 2 }\ny = (base) { c = a; when (false) { local q = 1; a = q } }\n",
+            serde_json::json!({"a": 2, "c": 2}),
+        ),
+        // A lambda reads the object as it ends up.
+        (
+            "local d = new Dynamic { f = () -> this.m; m = 1 }\ny = d.f.apply()\n",
+            serde_json::json!(1),
+        ),
+        (
+            "class C { m: Int; f = () -> m }\ny = new C { when (true) { m = 1 } }.f.apply()\n",
+            serde_json::json!(1),
+        ),
+    ] {
+        assert_eq!(eval(src)["y"], expected, "{src}");
+    }
+    let error = eval_fails(
+        "local base = new Dynamic { a = 2 }\ny = (base) { c = this.a; when (true) { local q = 1; a = throw(\"boom\") } }.c\n",
+    );
+    assert!(error.contains("boom"), "{error}");
+}

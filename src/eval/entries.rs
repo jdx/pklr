@@ -810,6 +810,7 @@ impl Evaluator {
         // Evaluate deferred local lambdas (function definitions) AFTER all
         // properties so they capture overridden values (late binding).
         self.bind_deferred_lambdas(&cx, &mut st)?;
+        self.rebind_member_lambdas(&cx, &mut st)?;
         let hidden_aliases = unused_this_aliases
             .iter()
             // A binding of the same name made by this body shadows the alias.
@@ -2156,6 +2157,74 @@ impl Evaluator {
             if !recovered_entry {
                 return Err(Error::Eval(failed_entries[0].1.clone()));
             }
+        }
+        Ok(())
+    }
+
+    /// Bind again each lambda property that reads a member a later entry
+    /// bound: it captured the object as it was when it was written.
+    fn rebind_member_lambdas(&mut self, cx: &BodyContext, st: &mut BodyState) -> Result<()> {
+        let Some(last_bound) = st.member_entry_indices.values().copied().max() else {
+            return Ok(());
+        };
+        for (entry_index, entry) in cx.entries.iter().enumerate().take(last_bound) {
+            let Entry::Property(prop) = entry else {
+                continue;
+            };
+            let Some(expr @ Expr::Lambda(..)) = &prop.value else {
+                continue;
+            };
+            if has_modifier(&prop.modifiers, Modifier::Local)
+                || prop.body.is_some()
+                || !matches!(st.all_props.get(&*prop.name), Some(Value::Lambda(..)))
+                || st.member_entry_indices.get(&*prop.name) != Some(&entry_index)
+            {
+                continue;
+            }
+            let mut refs = HashSet::default();
+            collect_expr_refs(expr, &mut refs, &HashSet::default());
+            let reads_later = refs.iter().any(|name| {
+                &**name == "this"
+                    || st.this_aliases.contains(name)
+                    || st
+                        .member_entry_indices
+                        .get(name)
+                        .is_some_and(|bound| *bound > entry_index)
+            });
+            if !reads_later {
+                continue;
+            }
+            let active_scope = scope_for_object_entry(
+                entry_index,
+                &st.child_scope,
+                cx.entry_scopes,
+                &cx.entry_owners,
+                cx.own_body_scope(),
+            );
+            let evaluated = self.eval_property(prop, &active_scope, cx.depth);
+            drop(active_scope);
+            let Some(value) = evaluated? else {
+                continue;
+            };
+            if cx.binds_declared(&prop.name) {
+                st.child_scope.declare(&prop.name, value.clone());
+            } else {
+                st.child_scope.set(&prop.name, value.clone());
+            }
+            if let Some(member) = st.map.get_mut(&*prop.name) {
+                *member = value.clone();
+            }
+            cx.entry_owners.release_this(&st.this_aliases);
+            release_this_aliases(&mut st.child_scope, &st.this_aliases);
+            if let Some(member) = Arc::make_mut(&mut st.all_props).get_mut(&*prop.name) {
+                *member = value.into_entry_value();
+            }
+            refresh_this_aliases(
+                &mut st.child_scope,
+                &st.this_aliases,
+                &st.all_props,
+                st.this_source.as_ref(),
+            );
         }
         Ok(())
     }
