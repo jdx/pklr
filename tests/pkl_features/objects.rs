@@ -9631,3 +9631,17 @@ fn the_last_mapping_entry_waits_for_a_waiting_key() {
             .contains("Cannot find key")
     );
 }
+
+#[test]
+fn readers_of_a_waiting_replacement_wait_with_it() {
+    // Verified against pkl 0.33.1.
+    let src = "local m = new Mapping<String, Int> { [\"a\"] = 0 }\n\
+               y = (m) { [\"a\"] = this[\"c\"]; [\"b\"] = this[\"a\"]; [\"c\"] = 2 }\n";
+    assert_eq!(eval(src)["y"], serde_json::json!({"a": 2, "b": 2, "c": 2}));
+    let src = "local m = new Mapping { [\"a\"] = 0; [\"z\"] = 1 }\n\
+               y = (m) { [\"a\"] = this[\"c\"]; [\"b\"] = this[\"a\"] + 1; [\"z\"] = this[\"b\"]; [\"c\"] = 2 }\n";
+    assert_eq!(
+        eval(src)["y"],
+        serde_json::json!({"a": 2, "b": 3, "z": 3, "c": 2})
+    );
+}
