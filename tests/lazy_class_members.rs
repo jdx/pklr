@@ -346,3 +346,24 @@ fn comparing_shared_lists_stops_at_a_difference() {
     src += "y = a40 == b40\n";
     assert_eq!(eval(&src).unwrap(), json!({"unrelated": 1, "y": false}));
 }
+
+#[test]
+fn this_does_not_report_an_enclosing_failure() {
+    for src in [
+        "class S { check = throw(\"boom\"); i = new Dynamic { other = this.check } }\nlocal x = new S {}\ny = x.i\n",
+        "local check = throw(\"boom\")\ny = new Dynamic { other = this.check }\n",
+    ] {
+        assert_fails(src, "Cannot find property `check`");
+    }
+}
+
+#[test]
+fn amending_a_converted_dynamic_with_an_element_keeps_its_failed_members() {
+    const CLASS: &str =
+        "class S { check = throw(\"boom\") }\nlocal x = (new S {}.toDynamic()) { 1 }\n";
+    for read in ["x", "x.check"] {
+        assert_fails(&format!("{CLASS}y = {read}\n"), "boom");
+    }
+    let value = eval(&format!("{CLASS}y = x[0]\n")).unwrap();
+    assert_eq!(value, json!({"y": 1}));
+}

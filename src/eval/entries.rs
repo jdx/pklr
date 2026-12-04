@@ -820,7 +820,12 @@ impl Evaluator {
             .collect();
         // A body that yields only elements (`...list`, a generator) makes an
         // element-only `Dynamic`, as `new Dynamic { 1; 2 }` does.
-        if st.map.is_empty() && st.all_props.is_empty() && !st.elements.is_empty() {
+        // A `Dynamic` keeping a failed member of its base is not element-only.
+        let keeps_failed = cx.inherited_source.is_some_and(|source| {
+            source.kind == ObjectKind::Dynamic && source.poisoned_members.is_some()
+        });
+        if st.map.is_empty() && st.all_props.is_empty() && !st.elements.is_empty() && !keeps_failed
+        {
             return Ok(Value::List(ListValue::new(ListKind::Dynamic, st.elements)));
         }
         let source = ObjectSource {

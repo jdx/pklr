@@ -770,6 +770,14 @@ impl Evaluator {
                                     })
                                     .map(|(_, value)| value.clone())
                             })
+                            // An integer key of a `Dynamic` names an element.
+                            .or_else(|| match (&key, &source) {
+                                (Value::Int(index), Some(source)) => usize::try_from(*index)
+                                    .ok()
+                                    .and_then(|index| source.elements.get(index))
+                                    .cloned(),
+                                _ => None,
+                            })
                             .ok_or_else(|| {
                                 Error::Eval(
                                     missing_member_error(&source, obj_expr, &key_str, scope)
@@ -1574,7 +1582,7 @@ fn failed_this_member(base: &Expr, this: &Value, field: &str, scope: &Scope) -> 
         return None;
     }
     scope
-        .poison_of(field)
+        .this_member_poison(field)
         .filter(|message| !message.starts_with("undefined variable"))
         .cloned()
 }

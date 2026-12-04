@@ -291,6 +291,10 @@ impl Evaluator {
         b: &Value,
         seen: &mut HashSet<(usize, usize)>,
     ) -> Result<()> {
+        if crate::stack::exhausted() {
+            crate::stack::limit_hit();
+            return Err(Error::Eval("maximum recursion depth exceeded".into()));
+        }
         if same_storage(a, b) || fail_alike(a, b) {
             return Ok(());
         }
