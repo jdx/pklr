@@ -9263,3 +9263,23 @@ fn a_read_of_a_class_that_a_surrounding_body_declares_later_waits_for_it() {
         assert_eq!(eval(&src)["y"], serde_json::json!(true), "{src}");
     }
 }
+
+#[test]
+fn a_deferred_mistyped_assignment_keeps_the_declared_type_for_later_amendments() {
+    let base = "class S { flag = false; check: String = \"a\"; other: Int = 1 }\nlocal s = new S { check = if (flag) \"ok\" else 5 }\nlocal t = (s) { other = 2 }\n";
+    for read in ["((t) { other = 3 }).check", "((t) { check = 6 }).check"] {
+        let error = eval_fails(&format!("{base}y = {read}\n"));
+        assert!(
+            error.contains("Expected value of type `String`"),
+            "{read}: {error}"
+        );
+    }
+    let src = format!("{base}y = ((t) {{ check = \"set\" }}).check\n");
+    assert_eq!(eval(&src)["y"], serde_json::json!("set"));
+}
+
+#[test]
+fn a_deferred_body_amendment_still_amends_the_inherited_value() {
+    let src = "class C { kept = 7; n = 1 }\nclass S { limit = 1; child: C(n <= limit) = new C { kept = 8 } }\nlocal s = new S { child { n = 2 } }\ny = ((s) { limit = 3 }).child\n";
+    assert_eq!(eval(src)["y"], serde_json::json!({"kept": 8, "n": 2}));
+}
