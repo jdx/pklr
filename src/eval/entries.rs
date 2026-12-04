@@ -595,12 +595,15 @@ impl Evaluator {
                     .iter()
                     .map(|(key, value)| (key.clone(), value.clone())),
             );
+            // A member that failed has no value left over from an outer body.
+            let failed = receiver_failures(scope, members);
+            receiver.retain(|key, _| !failed.contains_key(&**key));
             Arc::new(receiver)
         });
         if let Some(members) = receiver_members {
             child_scope.set(RECEIVER_THIS, Value::Bool(true));
             // The receiver lacks its failed members; reading one raises.
-            child_scope.set_this_failures(members.failures());
+            child_scope.set_this_failures(receiver_failures(scope, members));
         }
         let this_aliases = Vec::<Name>::new();
         // With `pkl:ref` in use, `this` of an instance body keeps the class it
@@ -2216,7 +2219,7 @@ impl Evaluator {
                     Ok(()) => {
                         recovered_entry = true;
                         failed_entries[at].done = true;
-                        restore_places(st, &before, &mut failed_entries, at);
+                        restore_places(cx.entries, st, &before, &mut failed_entries, at);
                     }
                     Err(Error::Eval(message)) => {
                         *st = before;
@@ -3066,8 +3069,25 @@ struct FailedEntry {
 
 /// Move what the entry `failed[at]` added, since `before`, to where the entry
 /// was written, and the places of the entries after it along.
-fn restore_places(st: &mut BodyState, before: &BodyState, failed: &mut [FailedEntry], at: usize) {
-    let (index, element, member) = (failed[at].index, failed[at].element, failed[at].member);
+fn restore_places(
+    entries: &[Entry],
+    st: &mut BodyState,
+    before: &BodyState,
+    failed: &mut [FailedEntry],
+    at: usize,
+) {
+    let (index, element, mut member) = (failed[at].index, failed[at].element, failed[at].member);
+    // Pkl lists properties before entries, and one that recovered since the
+    // entry failed may stand past its place.
+    for (position, key) in before.map.keys().enumerate() {
+        if st
+            .member_entry_indices
+            .get(&**key)
+            .is_some_and(|written| matches!(entries.get(*written), Some(Entry::Property(_))))
+        {
+            member = member.max(position + 1);
+        }
+    }
     let elements = st.elements.len().saturating_sub(before.elements.len());
     if elements > 0 {
         let added = st.elements.split_off(before.elements.len());
@@ -3084,4 +3104,13 @@ fn restore_places(st: &mut BodyState, before: &BodyState, failed: &mut [FailedEn
         later.element += elements;
         later.member += members;
     }
+}
+
+/// The failed members of the receiver of a generator body written in `scope`:
+/// those already kept, and those still waiting for a retry.
+fn receiver_failures(scope: &Scope, members: &ReceiverMembers<'_>) -> ObjectMap {
+    let mut failures = scope.this_failures();
+    failures.retain(|name, _| !members.own.contains_key(&**name));
+    failures.extend(members.failures());
+    failures
 }

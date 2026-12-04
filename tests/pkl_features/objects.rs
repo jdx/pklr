@@ -9136,3 +9136,21 @@ fn a_spread_reads_every_entry_and_element() {
         assert!(eval_fails(&src).contains("boom"), "{src}");
     }
 }
+
+#[test]
+fn a_nested_generator_does_not_read_a_value_a_failure_replaced() {
+    let src = "local base = new Dynamic { a = 1 }\ny = ((base) { when (true) { a = throw(\"boom\"); when (true) { b = this.a } } }).b\n";
+    assert!(eval_fails(src).contains("boom"));
+}
+
+#[test]
+fn an_inherited_mistyped_assignment_keeps_the_scope_it_was_written_in() {
+    let src = "local x = \"wrong\"\nclass S { flag = false; check: String = \"a\"; other: Int = 1 }\nlocal function make(x) = new S { check = if (flag) x else 5 }\nlocal s = make(\"ok\")\nlocal t = (s) { other = 2 }\ny = ((t) { flag = true }).check\n";
+    assert_eq!(eval(src)["y"], serde_json::json!("ok"));
+}
+
+#[test]
+fn a_mistyped_assignment_in_a_when_leaves_siblings_readable() {
+    let src = "class S { check: String = \"a\"; child: Dynamic = new Dynamic { x = 1 } }\nlocal s = new S { when (true) { check = 5 }; child = new { x = 2 } }\ny = s.child.x\n";
+    assert_eq!(eval(src)["y"], serde_json::json!(2));
+}

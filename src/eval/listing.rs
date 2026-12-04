@@ -81,7 +81,9 @@ impl Evaluator {
                     *position = (*position).max(index + 1);
                 }
                 Entry::Spread(expr) => {
-                    let values = listing_spread_values(self.eval_expr(expr, &scope, depth + 1)?)?;
+                    let spread = self.eval_expr(expr, &scope, depth + 1)?;
+                    self.raise_failed_spread(&spread)?;
+                    let values = listing_spread_values(spread)?;
                     if target >= *position && target - *position < values.len() {
                         *value = Some(values[target - *position].clone());
                     }
