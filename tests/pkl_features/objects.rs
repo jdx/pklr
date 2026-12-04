@@ -8814,3 +8814,19 @@ fn this_does_not_read_the_inherited_value_of_a_member_a_generator_fails() {
     );
     assert!(error.contains("boom"), "{error}");
 }
+
+#[test]
+fn a_lambda_reads_the_failure_of_a_module_member_through_this() {
+    for read in ["this.a", "this?.a"] {
+        let src =
+            format!("hidden a = throw(\"boom\")\nhidden f = () -> {read}\ny = f.apply() ?? 2\n");
+        assert!(eval_fails(&src).contains("boom"), "{src}");
+    }
+}
+
+#[test]
+fn a_generator_body_reads_the_failure_of_a_receiver_member() {
+    let src = "local d = new Dynamic { a = throw(\"boom\"); when (true) { b = this.a }; c = 1 }\ny = d.c\n";
+    assert_eq!(eval(src)["y"], serde_json::json!(1));
+    assert!(eval_fails(&src.replace("d.c", "d.b")).contains("boom"));
+}
