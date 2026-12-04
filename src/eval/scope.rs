@@ -13,9 +13,9 @@ pub(super) type Name = Arc<str>;
 /// Hidden binding beside a `this`: an object of the messages that reading its
 /// members raises (see `Scope::this_member_poison`).
 pub(super) const THIS_FAILURES: &str = "\0pklr:this-failures";
-/// Prefix of the binding a lambda keeps with a captured alias of `this`: the
-/// failed members of the object the alias names.
-pub(super) const ALIAS_FAILURES: &str = "\0pklr:alias-failures:";
+/// The binding a lambda keeps with the aliases of `this` it captures: for each,
+/// the failed members of the object it names.
+pub(super) const ALIAS_FAILURES: &str = "\0pklr:alias-failures";
 
 /// Bound in the scope of a generator body, whose `this` is its receiver.
 pub(super) const RECEIVER_THIS: &str = "\0pklr:receiver-this";
@@ -283,6 +283,16 @@ impl Scope {
         names
     }
 
+    /// Whether any name in this scope may stand for an object's `this`.
+    pub(super) fn has_this_aliases(&self) -> bool {
+        !self.this_aliases.is_empty()
+            || self.vars.contains_key(ALIAS_FAILURES)
+            || self
+                .parent
+                .as_ref()
+                .is_some_and(|parent| parent.has_this_aliases())
+    }
+
     /// What `name` is known to be if it stands for an object's `this`: a
     /// `local` alias, or one a lambda captured with its failed members.
     pub(super) fn this_alias(&self, name: &str) -> Option<ThisAlias<'_>> {
@@ -292,7 +302,10 @@ impl Scope {
                 if scope.this_aliases.contains(name) {
                     return Some(ThisAlias::Local(scope));
                 }
-                return match scope.vars.get(format!("{ALIAS_FAILURES}{name}").as_str()) {
+                let Some(Value::Object(by_alias, _)) = scope.vars.get(ALIAS_FAILURES) else {
+                    return None;
+                };
+                return match by_alias.get(name) {
                     Some(Value::Object(failures, _)) => Some(ThisAlias::Captured(failures)),
                     _ => None,
                 };
@@ -463,13 +476,13 @@ impl Scope {
     /// recorded no further out than the body that binds `this`.
     pub(super) fn this_member_poison(&self, name: &str) -> Option<&str> {
         self.poisoned.get(name).map(String::as_str).or_else(|| {
-            if self.recorded_this_failure(name).is_some() {
-                self.recorded_this_failure(name)
-            } else if self.vars.contains_key("this") {
-                None
-            } else {
-                self.parent.as_ref()?.this_member_poison(name)
-            }
+            self.recorded_this_failure(name).or_else(|| {
+                if self.vars.contains_key("this") {
+                    None
+                } else {
+                    self.parent.as_ref()?.this_member_poison(name)
+                }
+            })
         })
     }
 
