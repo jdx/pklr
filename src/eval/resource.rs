@@ -215,22 +215,19 @@ impl Evaluator {
     /// before asking the host whether that candidate exists.
     fn resolve_resource_local_path(&mut self, module: &Path, uri: &str) -> Result<PathBuf> {
         let Some(triple_dot) = parse_triple_dot_path(uri)? else {
-            // Resolve the module identity, not the target: canonicalizing a
+            // Resolve the module's directory, not the target: canonicalizing a
             // missing resource would fail and lose a valid native base path.
+            // As in pkl, an absolute path keeps its spelling: resolving its
+            // symlinks would move it out of an allowlist that names it.
             let parent = module_dir(module.parent().unwrap_or(Path::new(".")));
-            let parent = self
-                .canonicalize_io(parent)
-                .unwrap_or_else(|_| parent.to_path_buf());
-            return Ok(parent.join(uri));
+            return Ok(self.host_absolute_path(parent.to_path_buf()).join(uri));
         };
-        let module = self
-            .canonicalize_io(module)
-            .unwrap_or_else(|_| module.to_path_buf());
+        let module = self.host_absolute_path(module.to_path_buf());
         #[cfg(feature = "package-zip")]
         let roots: Vec<PathBuf> = self.package_dirs.values().cloned().collect();
         #[cfg(feature = "package-zip")]
         let root = roots.into_iter().find_map(|root| {
-            let root = self.canonicalize_io(&root).unwrap_or(root);
+            let root = self.host_absolute_path(root);
             module.starts_with(&root).then_some(root)
         });
         #[cfg(not(feature = "package-zip"))]
