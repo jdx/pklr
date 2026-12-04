@@ -9000,14 +9000,8 @@ fn a_captured_this_alias_does_not_read_a_failed_local() {
         let src = format!(
             "local d = new Dynamic {{ local t = this; local a = throw(\"boom\"); x = 1; f = () -> {read}; r = f.apply() }}\ny = d.r\n"
         );
-        let error = Evaluator::new()
-            .eval_source(&src, std::path::Path::new("test.pkl"))
-            .err()
-            .map(|e| e.to_string());
-        assert!(
-            !error.as_deref().unwrap_or_default().contains("boom"),
-            "{src}: {error:?}"
-        );
+        let error = eval_fails(&src);
+        assert!(error.contains("Cannot find property `a`"), "{src}: {error}");
     }
 }
 
