@@ -9501,3 +9501,15 @@ fn a_header_that_reads_super_keeps_the_scope_around_the_body() {
         assert_eq!(eval(src)["y"], expected, "{src}");
     }
 }
+
+#[test]
+fn a_marked_alternative_is_not_read_as_a_quoted_name() {
+    assert_eq!(
+        eval(
+            "typealias `List<String>` = Duration\nclass Z { x: *List<String>|Int }\ny = new Z {}.x\n"
+        )["y"],
+        serde_json::json!([])
+    );
+    let error = eval_fails("typealias A = B\ntypealias B = A\nclass Z { x: A }\ny = new Z {}.x\n");
+    assert!(!error.is_empty());
+}
