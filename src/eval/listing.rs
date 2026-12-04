@@ -222,14 +222,20 @@ impl Evaluator {
         // The elements this body replaces, by the entry that does: until it
         // has, `this` does not have them.
         let mut replaced: Vec<(usize, usize)> = Vec::new();
+        // Their indexes, kept so each runs once.
+        let mut indexes = std::collections::HashMap::new();
         if reads_this {
             for (at, entry) in entries.iter().enumerate() {
                 if let Entry::DynProperty(index, _) = entry
-                    && let Ok(Value::Int(index)) =
+                    && let Ok(index) =
                         self.eval_expr(index, &listing_scope.header_for(index), depth + 1)
-                    && let Ok(index) = usize::try_from(index)
                 {
-                    replaced.push((at, index));
+                    if let Value::Int(index) = index
+                        && let Ok(index) = usize::try_from(index)
+                    {
+                        replaced.push((at, index));
+                    }
+                    indexes.insert(at, index);
                 }
             }
         }
@@ -290,8 +296,12 @@ impl Evaluator {
                     }
                 }
                 Entry::DynProperty(index, value) => {
-                    let index =
-                        self.eval_expr(index, &listing_scope.header_for(index), depth + 1)?;
+                    let index = match indexes.remove(&at) {
+                        Some(index) => index,
+                        None => {
+                            self.eval_expr(index, &listing_scope.header_for(index), depth + 1)?
+                        }
+                    };
                     let Value::Int(index) = index else {
                         return Err(Error::Eval(format!(
                             "Expected key of type `Int`, but got type `{}`.",
