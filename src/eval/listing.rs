@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::value::{ListLayer, ListLayers};
+use std::sync::atomic::{AtomicI64, Ordering};
 
 impl Evaluator {
     /// Read one member of the amended receiver without forcing unrelated
@@ -478,9 +479,14 @@ impl Evaluator {
     ) -> Result<()> {
         // Each keeps where the others are, so that a call reaches them as
         // made here (see `LISTING_FUNCTIONS`).
-        let positions = functions
-            .iter()
-            .map(|(position, ..)| Value::Int(*position as i64))
+        if functions.is_empty() {
+            return Ok(());
+        }
+        static LISTINGS: AtomicI64 = AtomicI64::new(0);
+        let listing = LISTINGS.fetch_add(1, Ordering::Relaxed);
+        let positions = std::iter::once(listing)
+            .chain(functions.iter().map(|(position, ..)| *position as i64))
+            .map(Value::Int)
             .collect::<Vec<_>>();
         let positions = Value::List(ListValue::new(ListKind::List, positions));
         // Twice: the first makes ones that carry the positions, which the
