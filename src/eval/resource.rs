@@ -225,10 +225,19 @@ impl Evaluator {
         let module = self.host_absolute_path(module.to_path_buf());
         #[cfg(feature = "package-zip")]
         let roots: Vec<PathBuf> = self.package_dirs.values().cloned().collect();
+        // A triple-dot import resolves symlinks, so the module and the package
+        // root may be spelled differently: compare what they name, and bound
+        // the search in the module's spelling.
         #[cfg(feature = "package-zip")]
         let root = roots.into_iter().find_map(|root| {
-            let root = self.host_absolute_path(root);
-            module.starts_with(&root).then_some(root)
+            let root = self.canonicalize_io(&root).unwrap_or(root);
+            module
+                .ancestors()
+                .find(|dir| {
+                    self.canonicalize_io(dir)
+                        .map_or(*dir == root, |dir| dir == root)
+                })
+                .map(Path::to_path_buf)
         });
         #[cfg(not(feature = "package-zip"))]
         let root: Option<PathBuf> = None;

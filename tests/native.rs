@@ -1657,3 +1657,97 @@ fn a_module_that_amends_a_remote_base_exports_the_types_of_that_base() {
     assert!(evaluator.eval_file(&path).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Native capabilities that hand out temporary directories through a symlink.
+#[cfg(all(unix, feature = "package-zip"))]
+struct LinkedTempDir {
+    native: pklr::NativeCapabilities,
+    dir: PathBuf,
+}
+
+#[cfg(all(unix, feature = "package-zip"))]
+impl EvalCapabilities for LinkedTempDir {
+    fn read_to_string(&mut self, path: &Path) -> pklr::Result<String> {
+        self.native.read_to_string(path)
+    }
+
+    fn read_bytes(&mut self, path: &Path) -> pklr::Result<Vec<u8>> {
+        self.native.read_bytes(path)
+    }
+
+    fn path_exists(&mut self, path: &Path) -> pklr::Result<bool> {
+        self.native.path_exists(path)
+    }
+
+    fn canonicalize(&mut self, path: &Path) -> pklr::Result<PathBuf> {
+        self.native.canonicalize(path)
+    }
+
+    fn extract_zip(&mut self, bytes: Vec<u8>, destination: &Path) -> pklr::Result<()> {
+        self.native.extract_zip(bytes, destination)
+    }
+
+    fn read_env(&mut self, name: &str) -> pklr::Result<Option<String>> {
+        self.native.read_env(name)
+    }
+
+    fn fetch_text(&mut self, url: &str) -> pklr::Result<String> {
+        self.native.fetch_text(url)
+    }
+
+    fn fetch_bytes(&mut self, url: &str) -> pklr::Result<Vec<u8>> {
+        self.native.fetch_bytes(url)
+    }
+
+    fn temp_dir(&mut self, _prefix: &str) -> pklr::Result<PathBuf> {
+        Ok(self.dir.clone())
+    }
+
+    fn glob(&mut self, base: &Path, pattern: &str) -> pklr::Result<Vec<PathBuf>> {
+        self.native.glob(base, pattern)
+    }
+}
+
+#[cfg(all(unix, feature = "package-zip"))]
+#[test]
+fn triple_dot_reads_stay_inside_a_package_extracted_through_a_symlink() {
+    let dir = std::env::temp_dir().join(format!(
+        "pklr_test_native_linked_package_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("real/pkg")).unwrap();
+    std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+    std::fs::write(dir.join("real/outside.txt"), "outside").unwrap();
+    // The triple-dot import loads `helper.pkl` by its resolved path.
+    let zip = package_zip_entries(&[
+        (
+            "helper.pkl",
+            "found = read?(\".../outside.txt\")?.text ?? \"bounded\"\n",
+        ),
+        (
+            "nested/Main.pkl",
+            "import \".../helper.pkl\"\nfound = helper.found\n",
+        ),
+    ]);
+    let server = common::DelayedServer::start_bytes(
+        move |path| (path == "/pkg@1.0.0.zip").then(|| zip.clone()),
+        std::time::Duration::ZERO,
+    );
+    let mut evaluator = Evaluator::with_capabilities(LinkedTempDir {
+        native: Default::default(),
+        dir: dir.join("link/pkg"),
+    });
+    evaluator.set_http_rewrites(&[format!("https://example.com/={}/", server.base)]);
+
+    let json = evaluator
+        .eval_source(
+            "import \"package://example.com/pkg@1.0.0#/nested/Main.pkl\"\nfound = Main.found\n",
+            Path::new("entry.pkl"),
+        )
+        .unwrap()
+        .to_json();
+
+    assert_eq!(json["found"], "bounded");
+    let _ = std::fs::remove_dir_all(&dir);
+}
