@@ -275,7 +275,23 @@ impl Evaluator {
     /// The error comparing `a` with `b` raises. A value equals itself, and
     /// the elements of two lists are compared in pairs.
     pub(super) fn raise_compared_failures(&self, a: &Value, b: &Value) -> Result<()> {
-        if !self.failed_seen || same_storage(a, b) || fail_alike(a, b) {
+        if !self.failed_seen
+            || (self.raise_deep_failed(a).is_ok() && self.raise_deep_failed(b).is_ok())
+        {
+            return Ok(());
+        }
+        self.raise_paired_failures(a, b, &mut HashSet::default())
+    }
+
+    /// `raise_compared_failures` for values holding a failure. A pair of lists
+    /// met again through another path is not walked twice.
+    fn raise_paired_failures(
+        &self,
+        a: &Value,
+        b: &Value,
+        seen: &mut HashSet<(usize, usize)>,
+    ) -> Result<()> {
+        if same_storage(a, b) || fail_alike(a, b) {
             return Ok(());
         }
         if let (Value::List(a_items), Value::List(b_items)) = (a, b)
@@ -283,10 +299,13 @@ impl Evaluator {
             && a_items.kind() != ListKind::Set
             && a_items.len() == b_items.len()
         {
+            if !seen.insert((a_items.storage_addr(), b_items.storage_addr())) {
+                return Ok(());
+            }
             return a_items
                 .iter()
                 .zip(b_items.iter())
-                .try_for_each(|(a, b)| self.raise_compared_failures(a, b));
+                .try_for_each(|(a, b)| self.raise_paired_failures(a, b, seen));
         }
         self.raise_deep_failed(a)?;
         self.raise_deep_failed(b)

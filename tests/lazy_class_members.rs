@@ -312,3 +312,37 @@ fn comparing_reads_an_imported_modules_required_property() {
         "{error}"
     );
 }
+
+#[test]
+fn hidden_members_reading_a_failed_one_through_this_do_not_fail_unread() {
+    const CLASS: &str = "class S { hidden a = throw(\"boom\"); hidden b = this.a; hidden c = \"\\(this.b)\"; z = 1 }\n";
+    for (read, expected) in [
+        ("y = new S {}", json!({"y": {"z": 1}})),
+        (
+            "local x = new S { a = \"ok\" }\ny = x.c",
+            json!({"y": "ok"}),
+        ),
+    ] {
+        assert_eq!(
+            eval(&format!("{CLASS}{read}\n")).unwrap(),
+            expected,
+            "{read}"
+        );
+    }
+    assert_fails(&format!("{CLASS}local x = new S {{}}\ny = x.c\n"), "boom");
+}
+
+#[test]
+fn comparing_shared_lists_stops_at_a_difference() {
+    // Each list holds the previous one twice: 2^40 leaves, 40 lists.
+    let mut src = String::from(
+        "class S { n = 1; u = throw(\"u\") }\nunrelated = new S {}.n\nlocal a0 = 0\nlocal b0 = 1\n",
+    );
+    for i in 1..=40 {
+        for list in ["a", "b"] {
+            src += &format!("local {list}{i} = List({list}{}, {list}{})\n", i - 1, i - 1);
+        }
+    }
+    src += "y = a40 == b40\n";
+    assert_eq!(eval(&src).unwrap(), json!({"unrelated": 1, "y": false}));
+}

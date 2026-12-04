@@ -535,9 +535,8 @@ impl Evaluator {
                 }
                 let obj = self.eval_field_base(obj_expr, field, scope, depth)?;
                 self.raise_failed_members(&obj, field)?;
-                if self.failed_seen
-                    && let Some(message) = failed_this_member(obj_expr, &obj, field, scope)
-                {
+                // Not behind `failed_seen`: a hidden member sets no flag.
+                if let Some(message) = failed_this_member(obj_expr, &obj, field, scope) {
                     return Err(Error::Eval(message));
                 }
                 if let Value::Object(_, Some(source)) = &obj
