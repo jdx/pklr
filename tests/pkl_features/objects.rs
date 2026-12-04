@@ -5990,8 +5990,8 @@ fn marked_user_class_named_like_a_builtin_keeps_its_default() {
 fn marked_builtin_map_and_intseq_have_no_default() {
     let json = eval("class C { value: *Map<String, Int>|String }\nc = new C {}\n");
     assert_eq!(json["c"], serde_json::json!({}));
-    let json = eval("class C { value: *IntSeq|String }\nc = new C {}\n");
-    assert_eq!(json["c"], serde_json::json!({}));
+    let error = eval_fails("class C { value: *IntSeq|String }\nc = new C {}\n");
+    assert!(error.contains("Tried to read property `value`"), "{error}");
 }
 
 #[test]
@@ -9350,6 +9350,40 @@ fn a_function_that_skips_a_failed_local_succeeds() {
         assert!(
             eval_fails(&src.replace("(false)", "(true)")).contains("boom"),
             "{src}"
+        );
+    }
+}
+
+#[test]
+fn reading_an_unset_property_of_a_type_without_a_default_is_undefined() {
+    let aliases = "abstract class Abs {}\ntypealias P = Pair<Int, Int>\ntypealias Q<T> = Pair<T, T>\ntypealias R = Q<Int>\ntypealias S = IntSeq\n";
+    for ty in [
+        "Pair<Int, Int>",
+        "*Pair<Int, String>|String",
+        "Pair<Int, Int>(true)",
+        "Object",
+        "Typed",
+        "Bytes",
+        "IntSeq",
+        "(Int) -> Int",
+        "Function",
+        "Class",
+        "Module",
+        "unknown",
+        "nothing",
+        "Abs",
+        "*Abs|String",
+        "P",
+        "Q",
+        "R",
+        "S",
+        "*P|String",
+    ] {
+        let src = format!("{aliases}class Z {{ x: {ty} }}\ny = new Z {{}}.x\n");
+        let error = eval_fails(&src);
+        assert!(
+            error.contains("Tried to read property `x` but its value is undefined"),
+            "{ty}: {error}"
         );
     }
 }

@@ -686,9 +686,9 @@ fn type_default_value_seen(
             // A nullable default alternative leaves the property unset, as
             // `*Int?` does.
             .filter(|ty| !is_nullable_default(ty, scope))
-            // The built-in `Map` and `IntSeq` are values with no default of
-            // their own. A class of that name declared in scope shadows them
-            // and keeps its own default.
+            // The built-in `Map` and `IntSeq` are values a body cannot amend.
+            // A class of that name declared in scope shadows them and keeps
+            // its own default.
             .filter(|ty| match ty {
                 TypeExpr::Named(name) => {
                     !(matches!(
@@ -2950,8 +2950,8 @@ pub(super) fn undefined_property_message(name: &str) -> String {
 }
 
 /// Whether a property declared with this type and no value stays undefined:
-/// its type supplies no default. Only plain primitives (and unions of them or
-/// of string literals) are recognised, so a type this cannot resolve is never
+/// its type supplies no default. Only the standard library types without one
+/// and abstract classes are recognised, so a type this cannot resolve is never
 /// reported as lacking one.
 pub(super) fn type_lacks_default(ty: &crate::parser::TypeExpr, scope: &Scope) -> bool {
     lacks_default(ty, scope, 0)
@@ -2960,45 +2960,78 @@ pub(super) fn type_lacks_default(ty: &crate::parser::TypeExpr, scope: &Scope) ->
 /// [`type_lacks_default`], having followed `aliases` type aliases.
 fn lacks_default(ty: &crate::parser::TypeExpr, scope: &Scope, aliases: usize) -> bool {
     use crate::parser::TypeExpr;
-    // The bound stops an alias that names itself.
-    let primitive = |name: &str| match alias_of(scope, name) {
-        Some(alias) => aliases < 16 && lacks_default(alias, scope, aliases + 1),
-        None => {
-            matches!(
-                name,
-                "String"
-                    | "Boolean"
-                    | "Int"
-                    | "Int8"
-                    | "Int16"
-                    | "Int32"
-                    | "UInt"
-                    | "UInt8"
-                    | "UInt16"
-                    | "UInt32"
-                    | "Float"
-                    | "Number"
-                    | "Duration"
-                    | "DataSize"
-                    | "Pair"
-                    | "Regex"
-                    | "Any"
-            ) && !names_user_class(name, scope)
+    let named = |name: &str| {
+        let name = name.trim_start_matches('*');
+        // A nullable type defaults to null.
+        if name.ends_with('?') {
+            return false;
+        }
+        let base = name.split('<').next().unwrap_or(name);
+        match alias_of(scope, base) {
+            // The bound stops an alias that names itself.
+            Some(alias) => aliases < 64 && lacks_default(alias, scope, aliases + 1),
+            None => match resolve_dotted(scope, base) {
+                // A class declared in scope shadows the built-in of its name.
+                Some(Value::Object(_, Some(source))) if source.kind == ObjectKind::Class => {
+                    source.is_abstract
+                }
+                _ => is_builtin_without_default(base),
+            },
         }
     };
     match ty {
-        TypeExpr::Named(name) => primitive(name),
-        TypeExpr::Constrained(name, _, BaseForm::Text) => primitive(name),
+        TypeExpr::Named(name) | TypeExpr::Constrained(name, _, BaseForm::Text) => named(name),
+        TypeExpr::Generic(name, _) => named(name),
         // A union without a `*` alternative has no default, and neither has
-        // one that marks a plain primitive.
+        // one that marks a type without one.
         TypeExpr::Union(variants) => match variants.iter().find(|variant| is_default_type(variant))
         {
             Some(TypeExpr::Named(name) | TypeExpr::Constrained(name, _, BaseForm::Text)) => {
-                primitive(name.trim_start_matches('*'))
+                named(name)
             }
             Some(_) => false,
             None => true,
         },
         _ => false,
     }
+}
+
+/// The standard library types whose properties have no default value.
+fn is_builtin_without_default(name: &str) -> bool {
+    matches!(
+        name,
+        "String"
+            | "Boolean"
+            | "Int"
+            | "Int8"
+            | "Int16"
+            | "Int32"
+            | "UInt"
+            | "UInt8"
+            | "UInt16"
+            | "UInt32"
+            | "Float"
+            | "Number"
+            | "Duration"
+            | "DataSize"
+            | "Pair"
+            | "Regex"
+            | "Any"
+            | "Object"
+            | "Typed"
+            | "Bytes"
+            | "IntSeq"
+            | "Function"
+            | "Function0"
+            | "Function1"
+            | "Function2"
+            | "Function3"
+            | "Function4"
+            | "Function5"
+            | "Class"
+            | "Module"
+            | "Annotation"
+            | "unknown"
+            | "nothing"
+    )
 }

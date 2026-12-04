@@ -433,7 +433,10 @@ impl Evaluator {
             if let Some(message) = type_default_error(ty, scope) {
                 return Err(Error::Eval(message));
             }
-            let mut default = type_default_value(ty, scope);
+            // An abstract class, say, has no default for a property to hold,
+            // though a body may still amend what it declares.
+            let mut default =
+                type_default_value(ty, scope).filter(|_| !type_lacks_default(ty, scope));
             // A class used as a property's implicit default denotes a fresh
             // instance, not its unchecked class template. Rebuild it so
             // member failures and declared types are checked before the
