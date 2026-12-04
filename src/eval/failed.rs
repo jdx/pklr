@@ -206,10 +206,17 @@ fn fail_alike(a: &Value, b: &Value) -> bool {
         && values_eq(a, b)
 }
 
-/// Whether an object is a `Dynamic`, and not a class instance or a `Mapping`.
+fn is_module(source: Option<&ObjectSource>) -> bool {
+    source.is_some_and(|source| source.is_module)
+}
+
+/// Whether an object is a `Dynamic`, and not a class instance, a module or a
+/// `Mapping`.
 fn is_untyped_dynamic(source: Option<&ObjectSource>) -> bool {
     source.is_some_and(|source| {
-        source.type_name.is_none() && source.kind.dynamic_as_object() == ObjectKind::Object
+        source.type_name.is_none()
+            && !source.is_module
+            && source.kind.dynamic_as_object() == ObjectKind::Object
     })
 }
 
@@ -316,8 +323,10 @@ impl Evaluator {
             return Ok(true);
         }
         match (a, b) {
+            // `Dynamic`s of different lengths are still read.
             (Value::List(a_items), Value::List(b_items))
-                if a_items.kind() != b_items.kind() || a_items.len() != b_items.len() =>
+                if a_items.kind() != b_items.kind()
+                    || (a_items.len() != b_items.len() && a_items.kind() != ListKind::Dynamic) =>
             {
                 return Ok(false);
             }
@@ -338,7 +347,8 @@ impl Evaluator {
             }
             // Values of different types or classes differ without being read.
             (Value::Object(_, a_source), Value::Object(_, b_source))
-                if object_kinds_match(a_source.as_deref(), b_source.as_deref()) == Some(false) =>
+                if object_kinds_match(a_source.as_deref(), b_source.as_deref()) == Some(false)
+                    || is_module(a_source.as_deref()) != is_module(b_source.as_deref()) =>
             {
                 return Ok(false);
             }

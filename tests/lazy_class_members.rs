@@ -460,3 +460,30 @@ fn a_dynamic_differs_from_an_instance_or_mapping_without_reading_it() {
         assert_eq!(value, json!({"y": expected}), "{read}");
     }
 }
+
+#[test]
+fn a_dynamic_differs_from_a_module_without_reading_it() {
+    let dir = std::env::temp_dir().join(format!("pklr_dynamic_module_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("m.pkl"), "req: String\n").unwrap();
+    let path = dir.join("test.pkl");
+    std::fs::write(
+        &path,
+        "import \"m.pkl\"\na = new Dynamic { 1 } == m\nb = m == new Dynamic { 1 }\nc = new Dynamic { x = 1 } == m\nd = (m) {} == new Dynamic { 1 }\n",
+    )
+    .unwrap();
+    let result = pklr::eval_to_json(&path);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(
+        result.unwrap(),
+        json!({"a": false, "b": false, "c": false, "d": false})
+    );
+}
+
+#[test]
+fn comparing_dynamics_of_different_lengths_reads_them() {
+    assert_fails(
+        "class F { check = throw(\"boom\") }\ny = new Dynamic { 1; new F {} } == new Dynamic { 2 }\n",
+        "boom",
+    );
+}
