@@ -74,6 +74,14 @@ impl Evaluator {
                     }
                     _ => None,
                 });
+            // A later `when` that assigns the member has the final word, which
+            // only the evaluated object holds.
+            let entry = entry.filter(|(index, _)| {
+                !source.entries[index + 1..].iter().any(|entry| {
+                    matches!(entry, Entry::WhenGenerator(generator)
+                        if super::amend::when_mentions(generator, field))
+                })
+            });
             if let Some((index, prop)) = entry {
                 let definition = restore_scope(&capture_object_source_scope(source));
                 let owners =

@@ -8705,3 +8705,34 @@ readsSelf = new C { when (h == 1) { h = 5 } }
         eval_fails("class C { h: Int = 1 }\nc = new C { when (true) { h = 5; when (1) {} } }\n");
     assert!(err.contains("Boolean"), "{err}");
 }
+
+#[test]
+fn an_amendment_overrides_what_an_inherited_generator_assigns() {
+    for (src, expected) in [
+        // The generator assigns the base's member with a `local` in its body.
+        (
+            "local base = new Dynamic { a = 2; b = 0 }\nlocal m = (base) { when (true) { local q = 7; a = q; b = a } }\ny = (m) { a = 5 }\n",
+            serde_json::json!({"a": 5, "b": 5}),
+        ),
+        (
+            "class C { a: Int = 2; b: Int = a }\nlocal m = new C { when (true) { local q = 7; a = q } }\ny = (m) { a = 5 }\n",
+            serde_json::json!({"a": 5, "b": 5}),
+        ),
+        // `super` reads what the generator assigned.
+        (
+            "local base = new Dynamic { a = 2 }\nlocal m = (base) { when (true) { local q = 7; a = q } }\ny = (m) { a = super.a + 1 }\n",
+            serde_json::json!({"a": 8}),
+        ),
+        (
+            "local base = new Dynamic { [\"a\"] = 2 }\nlocal m = (base) { when (true) { local q = 7; [\"a\"] = q } }\ny = (m) { [\"a\"] = 5 }\n",
+            serde_json::json!({"a": 5}),
+        ),
+        // The overridden value is never evaluated.
+        (
+            "local base = new Dynamic { a = 2 }\nlocal m = (base) { when (true) { local q = 1; a = throw(\"boom\") } }\ny = (m) { a = 5 }\n",
+            serde_json::json!({"a": 5}),
+        ),
+    ] {
+        assert_eq!(eval(src)["y"], expected, "{src}");
+    }
+}

@@ -381,6 +381,16 @@ impl Evaluator {
                 _ => None,
             })
             .collect();
+        // The base members the overlay assigns a new value.
+        let replaced_properties: HashSet<&str> = overlay_by_name
+            .iter()
+            .filter(|(name, replacement)| {
+                matches!(replacement, Entry::Property(prop)
+                    if prop.value.is_some() && !has_modifier(&prop.modifiers, Modifier::Local))
+                    && last_base_property_index.contains_key(**name)
+            })
+            .map(|(name, _)| *name)
+            .collect();
         for (entry_index, entry) in base_entries.iter().enumerate() {
             let inherited_entry_scope = base_source
                 .entry_scopes
@@ -457,7 +467,11 @@ impl Evaluator {
             {
                 continue;
             }
-            merged.push(shadow_local_reads(entry, &shadowed));
+            merged.push(without_replaced_assignments(
+                shadow_local_reads(entry, &shadowed),
+                &replaced_properties,
+                &overlay_entry_values,
+            ));
             merged_entry_scopes.push(inherited_entry_scope);
         }
 
@@ -2654,6 +2668,45 @@ fn without_declared(shadowed: &[(Name, Value)], body: &[Entry]) -> Vec<(Name, Va
 /// The identity of an entry `[key] = value` whose key is a string or integer
 /// literal and whose value is not a body amendment, for matching an overlay
 /// entry to the base entry it replaces.
+/// An inherited generator without its assignments to members and entries the
+/// amendment replaces. The replacement takes the place of the base's member,
+/// ahead of the generator, which would otherwise assign over it.
+fn without_replaced_assignments(
+    entry: Entry,
+    properties: &HashSet<&str>,
+    keys: &FxIndexMap<String, &Entry>,
+) -> Entry {
+    if properties.is_empty() && keys.is_empty() {
+        return entry;
+    }
+    let prune = |body: &Body| -> Body {
+        Arc::new(
+            body.iter()
+                .filter(|entry| match entry {
+                    Entry::Property(prop) => {
+                        has_modifier(&prop.modifiers, Modifier::Local)
+                            || !properties.contains(&*prop.name)
+                    }
+                    _ => literal_entry_key(entry).is_none_or(|key| !keys.contains_key(&key)),
+                })
+                .map(|entry| without_replaced_assignments(entry.clone(), properties, keys))
+                .collect(),
+        )
+    };
+    match entry {
+        Entry::WhenGenerator(mut generator) => {
+            generator.body = prune(&generator.body);
+            generator.else_body = generator.else_body.as_ref().map(prune);
+            Entry::WhenGenerator(generator)
+        }
+        Entry::ForGenerator(mut generator) => {
+            generator.body = prune(&generator.body);
+            Entry::ForGenerator(generator)
+        }
+        entry => entry,
+    }
+}
+
 fn literal_entry_key(entry: &Entry) -> Option<String> {
     let Entry::DynProperty(key, value) = entry else {
         return None;
@@ -2941,7 +2994,7 @@ fn when_value(
     ))
 }
 
-fn when_mentions(generator: &crate::parser::WhenGenerator, name: &str) -> bool {
+pub(super) fn when_mentions(generator: &crate::parser::WhenGenerator, name: &str) -> bool {
     [Some(&generator.body), generator.else_body.as_ref()]
         .into_iter()
         .flatten()
