@@ -1684,7 +1684,10 @@ impl EvalCapabilities for LinkedTempDir {
     }
 
     fn extract_zip(&mut self, bytes: Vec<u8>, destination: &Path) -> pklr::Result<()> {
-        self.native.extract_zip(bytes, destination)
+        self.native.extract_zip(bytes, destination)?;
+        // A link in the package that leads out of it.
+        std::os::unix::fs::symlink("../../other/elsewhere", destination.join("away"))
+            .map_err(|error| pklr::Error::Io(destination.to_path_buf(), error))
     }
 
     fn read_env(&mut self, name: &str) -> pklr::Result<Option<String>> {
@@ -1720,6 +1723,12 @@ fn found_in_linked_package(tag: &str, entries: &[(&str, &str)]) -> serde_json::V
     std::fs::create_dir_all(dir.join("real/pkg")).unwrap();
     std::os::unix::fs::symlink("real", dir.join("link")).unwrap();
     std::fs::write(dir.join("real/outside.txt"), "outside").unwrap();
+    std::fs::create_dir_all(dir.join("other/elsewhere")).unwrap();
+    std::fs::write(
+        dir.join("other/elsewhere/helper.pkl"),
+        "found = read?(\".../outside.txt\")?.text ?? \"bounded\"\n",
+    )
+    .unwrap();
     let zip = package_zip_entries(entries);
     let server = common::DelayedServer::start_bytes(
         move |path| (path == "/pkg@1.0.0.zip").then(|| zip.clone()),
@@ -1782,4 +1791,17 @@ fn triple_dot_reads_in_a_package_find_the_nearest_file_past_dot_segments() {
         ],
     );
     assert_eq!(found, "near");
+}
+
+#[cfg(all(unix, feature = "package-zip"))]
+#[test]
+fn triple_dot_reads_through_a_link_out_of_a_package_do_not_walk_up_from_inside_it() {
+    let found = found_in_linked_package(
+        "away",
+        &[(
+            "nested/Main.pkl",
+            "import \"../away/helper.pkl\"\nfound = helper.found\n",
+        )],
+    );
+    assert_eq!(found, "bounded");
 }

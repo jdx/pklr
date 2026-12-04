@@ -233,15 +233,23 @@ impl Evaluator {
             let resolved = self
                 .canonicalize_io(&module)
                 .unwrap_or_else(|_| module.clone());
+            let spelled = absolute_clean(&module);
             let roots: Vec<PathBuf> = self.package_dirs.values().cloned().collect();
-            let root = roots.into_iter().find_map(|root| {
-                let root = self.canonicalize_io(&root).unwrap_or(root);
-                resolved.starts_with(&root).then_some(root)
-            });
-            if root.is_some() {
+            let mut bound = None;
+            // A link in a package may lead out of it: such a module is
+            // searched from where it resolves to, never upward from inside.
+            let mut in_package = false;
+            for dir in roots {
+                let root = self.canonicalize_io(&dir).unwrap_or_else(|_| dir.clone());
+                in_package |= spelled.starts_with(&dir) || spelled.starts_with(&root);
+                if bound.is_none() && resolved.starts_with(&root) {
+                    bound = Some(root);
+                }
+            }
+            if in_package || bound.is_some() {
                 module = resolved;
             }
-            root
+            bound
         };
         #[cfg(not(feature = "package-zip"))]
         let root: Option<PathBuf> = None;
