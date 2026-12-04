@@ -8890,3 +8890,9 @@ fn super_decides_a_later_condition_where_it_is_written() {
     let src = "local base = new Dynamic { b = 1; a = b }\nlocal f = (flag) -> (base) { when (flag) { a = 7 } }\nlocal m = f.apply(false)\ny = (m) { b = 5; a = super.a }\n";
     assert_eq!(eval(src)["y"]["a"], serde_json::json!(5));
 }
+
+#[test]
+fn a_nested_generator_does_not_read_a_value_a_failure_replaced() {
+    let src = "local base = new Dynamic { a = 1 }\ny = ((base) { when (true) { a = throw(\"boom\"); when (true) { b = this.a } } }).b\n";
+    assert!(eval_fails(src).contains("boom"));
+}
