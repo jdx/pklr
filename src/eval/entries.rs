@@ -1309,14 +1309,19 @@ impl Evaluator {
                 );
                 let val = self.eval_expr(expr, &active_scope, cx.depth)?;
                 check_iterable(&val)?;
-                // A spread copies every member, so it reads them all.
-                if let Value::Object(_, source) = &val
-                    && let Some((_, member)) =
-                        super::members::rendered_poisoned_members(source.as_deref()).next()
-                {
-                    return Err(Error::Eval(member.message.clone()));
+                // A spread copies every member, so it reads them all. The
+                // elements an amendment inherits are not read.
+                let inherited_elements =
+                    matches!(expr, Expr::Ident(name) if name == super::amend::ELEMENTS);
+                if !inherited_elements {
+                    if let Value::Object(_, source) = &val
+                        && let Some((_, member)) =
+                            super::members::rendered_poisoned_members(source.as_deref()).next()
+                    {
+                        return Err(Error::Eval(member.message.clone()));
+                    }
+                    self.raise_failed_spread(&val)?;
                 }
-                self.raise_failed_spread(&val)?;
                 match val {
                     Value::Object(m, source) => {
                         if let Some(inherited) = cx.inherited_source
