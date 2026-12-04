@@ -9692,3 +9692,13 @@ fn a_waiting_generated_element_waits_with_the_enclosing_body() {
         assert!(y.as_array().unwrap().iter().all(|v| v == 5), "{src}: {y}");
     }
 }
+
+#[test]
+fn a_skipped_branch_local_does_not_fail_on_a_missing_property() {
+    // Verified against pkl 0.33.1.
+    let src = "local base = new Dynamic { a = 0 }\n\
+               y = (base) {\n  when (true) {\n    local q = new Dynamic {}.missing\n    a = if (false) q else 3\n  }\n}\n";
+    assert_eq!(eval(src)["y"]["a"], 3);
+    let read = src.replace("if (false) q else 3", "q");
+    assert!(eval_fails(&read).contains("Cannot find property `missing`"));
+}
