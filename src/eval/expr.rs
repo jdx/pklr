@@ -114,14 +114,7 @@ impl Evaluator {
                 // object built in the body sees its enclosing bindings through
                 // `outer`, so a body that mentions `outer` keeps everything, as
                 // does a body that names a type (see `NAMES_A_TYPE`).
-                let captured_body = refs
-                    .iter()
-                    .filter(|name| scope.get(name).is_none())
-                    .find_map(|name| scope.poison_of(name))
-                    .map(|message| {
-                        Arc::new(Expr::Throw(Box::new(Expr::String(message.clone().into()))))
-                    })
-                    .unwrap_or(body);
+                let captured_body = throw_failed_reads(body, &refs, scope);
                 // `ModuleOutput.text` is the only consumer of this hidden
                 // binding, reached through `super.text`. In particular, a
                 // renderer converter that merely constructs a typed value
@@ -1618,6 +1611,46 @@ fn class_property_error(source: Option<&ObjectSource>, field: &str) -> Option<St
 }
 
 /// The branch local a `let` binds, where it was made from one.
+fn deferred_local_value(value: Expr) -> Expr {
+    Expr::Call(
+        Box::new(Expr::Ident(super::amend::DEFERRED_LOCAL.into())),
+        vec![value],
+    )
+}
+
+/// The body of a function that mentions bindings which failed: each read of
+/// one raises its error, and a call that skips them all succeeds. A name that
+/// does not resolve fails the whole call.
+fn throw_failed_reads(body: Arc<Expr>, refs: &HashSet<Name>, scope: &Scope) -> Arc<Expr> {
+    let mut failed = refs
+        .iter()
+        .filter(|name| scope.get(name).is_none())
+        .filter_map(|name| Some((name, scope.poison_of(name)?)))
+        .collect::<Vec<_>>();
+    if failed.is_empty() {
+        return body;
+    }
+    let throw = |message: &str| Expr::Throw(Box::new(Expr::String(message.into())));
+    if let Some((_, message)) = failed.iter().find(|(_, message)| {
+        !super::failed::is_deferrable_member_failure(message)
+            || super::failed::is_unresolved_name(message)
+    }) {
+        return Arc::new(throw(message));
+    }
+    failed.sort_by(|a, b| a.0.cmp(b.0));
+    Arc::new(
+        failed
+            .into_iter()
+            .fold(Arc::unwrap_or_clone(body), |body, (name, message)| {
+                Expr::Let(
+                    name.to_string(),
+                    Box::new(deferred_local_value(throw(message))),
+                    Box::new(body),
+                )
+            }),
+    )
+}
+
 fn deferred_local(value: &Expr) -> Option<&Expr> {
     match value {
         Expr::Call(callee, args) if matches!(&**callee, Expr::Ident(name) if name == super::amend::DEFERRED_LOCAL) => {

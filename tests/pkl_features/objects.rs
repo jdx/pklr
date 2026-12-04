@@ -9338,3 +9338,18 @@ fn a_forward_read_of_a_key_waits_however_the_key_is_written() {
     let src = "local d = new Dynamic { this[\"e\u{301}\"]; [\"e\u{301}\"] = 1 }\ny = d[0]\n";
     assert_eq!(eval(src)["y"], serde_json::json!(1));
 }
+
+#[test]
+fn a_function_that_skips_a_failed_local_succeeds() {
+    for src in [
+        "local x = throw(\"boom\")\nlocal f = (b) -> if (b) x else 2\ny = f.apply(false)\n",
+        "local d = new Listing { local x = throw(\"boom\"); (b) -> if (b) x else 2 }\ny = d[0].apply(false)\n",
+        "local d = new Dynamic { local x = throw(\"boom\"); f = (b) -> if (b) x else 2 }\ny = d.f.apply(false)\n",
+    ] {
+        assert_eq!(eval(src)["y"], serde_json::json!(2), "{src}");
+        assert!(
+            eval_fails(&src.replace("(false)", "(true)")).contains("boom"),
+            "{src}"
+        );
+    }
+}
