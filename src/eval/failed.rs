@@ -71,6 +71,17 @@ impl Evaluator {
         }
     }
 
+    /// The error spreading `value` raises: a spread reads every member, entry
+    /// and element.
+    pub(super) fn raise_failed_spread(&self, value: &Value) -> Result<()> {
+        if self.failed_seen
+            && let Some(message) = failed_member(value).or_else(|| failed_in_dynamic(value))
+        {
+            return Err(Error::Eval(message.to_string()));
+        }
+        Ok(())
+    }
+
     /// The error converting a `Dynamic` raises: `toList()` and `toMap()` read
     /// every member and element, which a property read of one does not.
     pub(super) fn raise_failed_conversion(&self, value: &Value, method: &str) -> Result<()> {
@@ -716,7 +727,7 @@ pub(super) fn display_forced(value: &Value) -> String {
 /// resolve once a sibling or an enclosing local is declared, so it
 /// propagates to the retries of its body until the last one, which makes it a
 /// failed member.
-fn is_unresolved_name(message: &str) -> bool {
+pub(super) fn is_unresolved_name(message: &str) -> bool {
     message
         .strip_prefix("Cannot find property `")
         .and_then(|rest| rest.strip_suffix("`."))

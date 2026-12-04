@@ -597,8 +597,10 @@ impl Evaluator {
             );
             Arc::new(receiver)
         });
-        if receiver_members.is_some() {
+        if let Some(members) = receiver_members {
             child_scope.set(RECEIVER_THIS, Value::Bool(true));
+            // The receiver lacks its failed members; reading one raises.
+            child_scope.set_this_failures(members.failures());
         }
         let this_aliases = Vec::<Name>::new();
         // With `pkl:ref` in use, `this` of an instance body keeps the class it
@@ -1284,6 +1286,7 @@ impl Evaluator {
                 {
                     return Err(Error::Eval(member.message.clone()));
                 }
+                self.raise_failed_spread(&val)?;
                 match val {
                     Value::Object(m, source) => {
                         if let Some(inherited) = cx.inherited_source
@@ -2762,6 +2765,22 @@ impl ReceiverMembers<'_> {
             Some(member) => Some(&member.message),
             None => self.outer.and_then(|outer| outer.failure(name)),
         }
+    }
+
+    /// The errors of the failed members, as `Scope::set_this_failures` takes
+    /// them.
+    fn failures(&self) -> ObjectMap {
+        let mut failures = self.outer.map_or_else(ObjectMap::default, Self::failures);
+        failures.retain(|name, _| !self.own.contains_key(name));
+        for (name, member) in self.failed {
+            if !self.own.contains_key(&**name) {
+                failures.insert(
+                    Arc::from(&**name),
+                    Value::String(member.message.as_str().into()),
+                );
+            }
+        }
+        failures
     }
 
     fn get(&self, name: &str) -> Option<&Value> {
