@@ -222,23 +222,27 @@ impl Evaluator {
             let parent = module_dir(module.parent().unwrap_or(Path::new(".")));
             return Ok(self.host_absolute_path(parent.to_path_buf()).join(uri));
         };
-        let module = self.host_absolute_path(module.to_path_buf());
+        #[cfg_attr(not(feature = "package-zip"), allow(unused_mut))]
+        let mut module = self.host_absolute_path(module.to_path_buf());
         #[cfg(feature = "package-zip")]
-        let roots: Vec<PathBuf> = self.package_dirs.values().cloned().collect();
-        // A triple-dot import resolves symlinks, so the module and the package
-        // root may be spelled differently: compare what they name, and bound
-        // the search in the module's spelling.
-        #[cfg(feature = "package-zip")]
-        let root = roots.into_iter().find_map(|root| {
-            let root = self.canonicalize_io(&root).unwrap_or(root);
-            module
-                .ancestors()
-                .find(|dir| {
-                    self.canonicalize_io(dir)
-                        .map_or(*dir == root, |dir| dir == root)
-                })
-                .map(Path::to_path_buf)
-        });
+        let root = {
+            // A package is a temporary directory no allowlist names by its
+            // spelling, so search it by resolved paths: a module in it may
+            // be spelled through symlinks or `..`, which cannot bound a
+            // search.
+            let resolved = self
+                .canonicalize_io(&module)
+                .unwrap_or_else(|_| module.clone());
+            let roots: Vec<PathBuf> = self.package_dirs.values().cloned().collect();
+            let root = roots.into_iter().find_map(|root| {
+                let root = self.canonicalize_io(&root).unwrap_or(root);
+                resolved.starts_with(&root).then_some(root)
+            });
+            if root.is_some() {
+                module = resolved;
+            }
+            root
+        };
         #[cfg(not(feature = "package-zip"))]
         let root: Option<PathBuf> = None;
         let found = resolve_triple_dot(&module, triple_dot, root.as_deref(), |candidate| {

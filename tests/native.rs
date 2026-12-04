@@ -1708,28 +1708,19 @@ impl EvalCapabilities for LinkedTempDir {
     }
 }
 
+/// The `found` property of `nested/Main.pkl` in a package of `entries`,
+/// extracted to `link/pkg` beside an `outside.txt`.
 #[cfg(all(unix, feature = "package-zip"))]
-#[test]
-fn triple_dot_reads_stay_inside_a_package_extracted_through_a_symlink() {
+fn found_in_linked_package(tag: &str, entries: &[(&str, &str)]) -> serde_json::Value {
     let dir = std::env::temp_dir().join(format!(
-        "pklr_test_native_linked_package_{}",
+        "pklr_test_native_linked_package_{tag}_{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("real/pkg")).unwrap();
     std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
     std::fs::write(dir.join("real/outside.txt"), "outside").unwrap();
-    // The triple-dot import loads `helper.pkl` by its resolved path.
-    let zip = package_zip_entries(&[
-        (
-            "helper.pkl",
-            "found = read?(\".../outside.txt\")?.text ?? \"bounded\"\n",
-        ),
-        (
-            "nested/Main.pkl",
-            "import \".../helper.pkl\"\nfound = helper.found\n",
-        ),
-    ]);
+    let zip = package_zip_entries(entries);
     let server = common::DelayedServer::start_bytes(
         move |path| (path == "/pkg@1.0.0.zip").then(|| zip.clone()),
         std::time::Duration::ZERO,
@@ -1748,6 +1739,47 @@ fn triple_dot_reads_stay_inside_a_package_extracted_through_a_symlink() {
         .unwrap()
         .to_json();
 
-    assert_eq!(json["found"], "bounded");
     let _ = std::fs::remove_dir_all(&dir);
+    json["found"].clone()
+}
+
+#[cfg(all(unix, feature = "package-zip"))]
+#[test]
+fn triple_dot_reads_stay_inside_a_package_extracted_through_a_symlink() {
+    // The triple-dot import loads `helper.pkl` by its resolved path.
+    let found = found_in_linked_package(
+        "bound",
+        &[
+            (
+                "helper.pkl",
+                "found = read?(\".../outside.txt\")?.text ?? \"bounded\"\n",
+            ),
+            (
+                "nested/Main.pkl",
+                "import \".../helper.pkl\"\nfound = helper.found\n",
+            ),
+        ],
+    );
+    assert_eq!(found, "bounded");
+}
+
+#[cfg(all(unix, feature = "package-zip"))]
+#[test]
+fn triple_dot_reads_in_a_package_find_the_nearest_file_past_dot_segments() {
+    let found = found_in_linked_package(
+        "nearest",
+        &[
+            ("value.txt", "far"),
+            ("sub/value.txt", "near"),
+            (
+                "sub/dir/helper.pkl",
+                "found = read(\".../value.txt\").text\n",
+            ),
+            (
+                "nested/Main.pkl",
+                "import \"../sub/dir/helper.pkl\"\nfound = helper.found\n",
+            ),
+        ],
+    );
+    assert_eq!(found, "near");
 }
