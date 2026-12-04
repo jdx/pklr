@@ -9183,3 +9183,21 @@ fn a_mistyped_assignment_in_a_when_leaves_siblings_readable() {
     let src = "class S { check: String = \"a\"; child: Dynamic = new Dynamic { x = 1 } }\nlocal s = new S { when (true) { check = 5 }; child = new { x = 2 } }\ny = s.child.x\n";
     assert_eq!(eval(src)["y"], serde_json::json!(2));
 }
+
+#[test]
+fn a_captured_this_alias_does_not_read_a_missing_property_as_null() {
+    for body in [
+        "f = () -> t?.missing; r = f.apply()",
+        "f = () -> () -> t?.missing; r = f.apply().apply()",
+    ] {
+        let src = format!("local d = new Dynamic {{ local t = this; x = 1; {body} }}\ny = d.r\n");
+        let error = eval_fails(&src);
+        assert!(
+            error.contains("Cannot find property `missing`"),
+            "{src}: {error}"
+        );
+    }
+    // The alias still reads what the object has.
+    let src = "local d = new Dynamic { local t = this; x = 1; f = () -> () -> () -> t?.x }\ny = d.f.apply().apply().apply()\n";
+    assert_eq!(eval(src)["y"], serde_json::json!(1));
+}
