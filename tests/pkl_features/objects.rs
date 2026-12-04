@@ -9692,3 +9692,11 @@ fn a_waiting_generated_element_waits_with_the_enclosing_body() {
         assert!(y.as_array().unwrap().iter().all(|v| v == 5), "{src}: {y}");
     }
 }
+
+#[test]
+fn a_failing_replaced_index_fails_the_listing_at_once() {
+    // Verified against pkl 0.33.1.
+    let src = "local base = new Listing { 0 }\n\
+               y = (base) { throw(\"element\"); [throw(\"key\")] = 5; this[0] }\n";
+    assert!(eval_fails(src).contains("key"));
+}

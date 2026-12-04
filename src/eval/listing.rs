@@ -225,14 +225,14 @@ impl Evaluator {
         // The elements this body replaces, by the entry that does: until it
         // has, `this` does not have them.
         let mut replaced: Vec<(usize, usize)> = Vec::new();
-        // Their indexes, kept so each runs once.
+        // Their indexes, kept so each runs once. As in Pkl, they run, and
+        // fail, before any element does.
         let mut indexes = std::collections::HashMap::new();
         if reads_this {
             for (at, entry) in entries.iter().enumerate() {
-                if let Entry::DynProperty(index, _) = entry
-                    && let Ok(index) =
-                        self.eval_expr(index, &listing_scope.header_for(index), depth + 1)
-                {
+                if let Entry::DynProperty(index, _) = entry {
+                    let index =
+                        self.eval_expr(index, &listing_scope.header_for(index), depth + 1)?;
                     if let Value::Int(index) = index
                         && let Ok(index) = usize::try_from(index)
                     {
