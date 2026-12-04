@@ -3,6 +3,34 @@
 use super::*;
 
 impl Evaluator {
+    /// Whether the branch `generator` takes in `scope` assigns the property
+    /// `field`. A condition that cannot be decided here counts as assigning.
+    fn when_assigns(
+        &mut self,
+        generator: &crate::parser::WhenGenerator,
+        field: &str,
+        scope: &Scope,
+        depth: usize,
+    ) -> bool {
+        if !super::amend::when_mentions(generator, field) {
+            return false;
+        }
+        let branch = match self.eval_expr(&generator.condition, scope, depth) {
+            Ok(Value::Bool(true)) => Some(&generator.body),
+            Ok(Value::Bool(false)) => generator.else_body.as_ref(),
+            _ => return true,
+        };
+        branch.is_some_and(|body| {
+            body.iter().any(|entry| match entry {
+                Entry::Property(prop) => {
+                    &*prop.name == field && !has_modifier(&prop.modifiers, Modifier::Local)
+                }
+                Entry::WhenGenerator(nested) => self.when_assigns(nested, field, scope, depth + 1),
+                _ => false,
+            })
+        })
+    }
+
     pub(super) fn eval_super_member(
         &mut self,
         field: &str,
@@ -74,14 +102,6 @@ impl Evaluator {
                     }
                     _ => None,
                 });
-            // A later `when` that assigns the member has the final word, which
-            // only the evaluated object holds.
-            let entry = entry.filter(|(index, _)| {
-                !source.entries[index + 1..].iter().any(|entry| {
-                    matches!(entry, Entry::WhenGenerator(generator)
-                        if super::amend::when_mentions(generator, field))
-                })
-            });
             if let Some((index, prop)) = entry {
                 let definition = restore_scope(&capture_object_source_scope(source));
                 let owners =
@@ -130,20 +150,28 @@ impl Evaluator {
                     &owners,
                     Some((&definition, &source.body_members)),
                 );
-                // Reconstruct a body amendment from its own parent, rather
-                // than reapplying it to the already-amended cached member.
-                if prop.body.is_some() {
-                    let has_parent_member = matches!(active.get("super"),
-                        Some(Value::Object(parent, _)) if parent.contains_key(field));
-                    let inherited = if has_parent_member {
-                        self.eval_super_member(field, &active, depth + 1, true)?
-                    } else {
-                        Value::Null
-                    };
-                    active.set(field, inherited);
-                }
-                if let Some(value) = self.eval_property(prop, &active, depth + 1)? {
-                    return Ok(value);
+                // A later `when` that assigns the member has the final word,
+                // which only the evaluated object holds.
+                let overridden = source.entries[index + 1..].iter().any(|entry| {
+                    matches!(entry, Entry::WhenGenerator(generator)
+                        if self.when_assigns(generator, field, &active, depth + 1))
+                });
+                if !overridden {
+                    // Reconstruct a body amendment from its own parent, rather
+                    // than reapplying it to the already-amended cached member.
+                    if prop.body.is_some() {
+                        let has_parent_member = matches!(active.get("super"),
+                            Some(Value::Object(parent, _)) if parent.contains_key(field));
+                        let inherited = if has_parent_member {
+                            self.eval_super_member(field, &active, depth + 1, true)?
+                        } else {
+                            Value::Null
+                        };
+                        active.set(field, inherited);
+                    }
+                    if let Some(value) = self.eval_property(prop, &active, depth + 1)? {
+                        return Ok(value);
+                    }
                 }
             }
         }

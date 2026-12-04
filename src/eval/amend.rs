@@ -2687,7 +2687,11 @@ fn without_replaced_assignments(
                         has_modifier(&prop.modifiers, Modifier::Local)
                             || !properties.contains(&*prop.name)
                     }
-                    _ => literal_entry_key(entry).is_none_or(|key| !keys.contains_key(&key)),
+                    // A body amending the replaced entry goes with it.
+                    Entry::DynProperty(key, _) => {
+                        literal_key(key).is_none_or(|key| !keys.contains_key(&key))
+                    }
+                    _ => true,
                 })
                 .map(|entry| without_replaced_assignments(entry.clone(), properties, keys))
                 .collect(),
@@ -2999,6 +3003,10 @@ fn body_locals(body: &Body) -> impl Iterator<Item = &Arc<Property>> {
     })
 }
 
+/// Marks the value of a `let` made from a branch local: a failure in it is
+/// raised where the local is read, as the local's own would be.
+pub(super) const DEFERRED_LOCAL: &str = "\0local";
+
 /// `value` inside a `let` for each local of `body` it reads, directly or
 /// through another of them.
 fn with_branch_locals(body: &Body, mut value: Expr) -> Expr {
@@ -3012,7 +3020,10 @@ fn with_branch_locals(body: &Body, mut value: Expr) -> Expr {
             collect_expr_refs(bound, &mut refs, &HashSet::default());
             value = Expr::Let(
                 local.name.to_string(),
-                Box::new(bound.clone()),
+                Box::new(Expr::Call(
+                    Box::new(Expr::Ident(DEFERRED_LOCAL.into())),
+                    vec![bound.clone()],
+                )),
                 Box::new(value),
             );
         }
@@ -3063,7 +3074,9 @@ pub(super) fn when_mentions(generator: &crate::parser::WhenGenerator, name: &str
         .flatten()
         .flat_map(|body| body.iter())
         .any(|entry| match entry {
-            Entry::Property(prop) => &*prop.name == name,
+            Entry::Property(prop) => {
+                &*prop.name == name && !has_modifier(&prop.modifiers, Modifier::Local)
+            }
             Entry::WhenGenerator(nested) => when_mentions(nested, name),
             _ => false,
         })

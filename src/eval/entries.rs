@@ -813,7 +813,10 @@ impl Evaluator {
         // Evaluate deferred local lambdas (function definitions) AFTER all
         // properties so they capture overridden values (late binding).
         self.bind_deferred_lambdas(&cx, &mut st)?;
-        self.rebind_member_lambdas(&cx, &mut st)?;
+        if self.rebind_member_lambdas(&cx, &mut st)? {
+            // The local ones may have captured a lambda from before.
+            self.bind_deferred_lambdas(&cx, &mut st)?;
+        }
         let hidden_aliases = unused_this_aliases
             .iter()
             // A binding of the same name made by this body shadows the alias.
@@ -1604,6 +1607,7 @@ impl Evaluator {
                     && super::failed::is_deferrable_member_failure(&message)
                 {
                     st.child_scope.record_this_failure(&prop.name, &message);
+                    forget_receiver_value(cx, st, &prop.name);
                 }
                 st.failed_properties.push((entry_index, message));
                 return Ok(());
@@ -2146,6 +2150,7 @@ impl Evaluator {
         // An operation that reads every member of a value looks for it.
         self.failed_seen |= rendered;
         st.child_scope.record_this_failure(&prop.name, &message);
+        forget_receiver_value(cx, st, &prop.name);
         st.map.shift_remove(&*prop.name);
         st.deferred_members
             .insert(prop.name.clone(), PoisonedMember { message, rendered });
@@ -2184,12 +2189,14 @@ impl Evaluator {
     }
 
     /// Bind again each lambda property that reads a member a later entry
-    /// bound: it captured the object as it was when it was written.
-    fn rebind_member_lambdas(&mut self, cx: &BodyContext, st: &mut BodyState) -> Result<()> {
+    /// bound, or another such lambda: it captured the object as it was when
+    /// it was written. Returns whether any was.
+    fn rebind_member_lambdas(&mut self, cx: &BodyContext, st: &mut BodyState) -> Result<bool> {
         let Some(last_bound) = st.member_entry_indices.values().copied().max() else {
-            return Ok(());
+            return Ok(false);
         };
-        for (entry_index, entry) in cx.entries.iter().enumerate().take(last_bound) {
+        let mut lambdas = Vec::new();
+        for (entry_index, entry) in cx.entries.iter().enumerate() {
             let Entry::Property(prop) = entry else {
                 continue;
             };
@@ -2205,17 +2212,39 @@ impl Evaluator {
             }
             let mut refs = HashSet::default();
             collect_expr_refs(expr, &mut refs, &HashSet::default());
-            let reads_later = refs.iter().any(|name| {
-                &**name == "this"
-                    || st.this_aliases.contains(name)
-                    || st
-                        .member_entry_indices
-                        .get(name)
-                        .is_some_and(|bound| *bound > entry_index)
-            });
-            if !reads_later {
-                continue;
+            let reads_later = entry_index < last_bound
+                && refs.iter().any(|name| {
+                    &**name == "this"
+                        || st.this_aliases.contains(name)
+                        || st
+                            .member_entry_indices
+                            .get(name)
+                            .is_some_and(|bound| *bound > entry_index)
+                });
+            lambdas.push((entry_index, prop, refs, reads_later));
+        }
+        let mut stale: Vec<bool> = lambdas.iter().map(|lambda| lambda.3).collect();
+        loop {
+            let mut grew = false;
+            for index in 0..lambdas.len() {
+                if !stale[index]
+                    && (0..lambdas.len()).any(|other| {
+                        stale[other] && lambdas[index].2.contains(&lambdas[other].1.name)
+                    })
+                {
+                    stale[index] = true;
+                    grew = true;
+                }
             }
+            if !grew {
+                break;
+            }
+        }
+        let stale: Vec<usize> = (0..lambdas.len()).filter(|index| stale[*index]).collect();
+        // Last to first reaches a lambda before those that read it from
+        // above; first to last, from below.
+        for &index in stale.iter().rev().chain(&stale) {
+            let (entry_index, prop) = (lambdas[index].0, lambdas[index].1);
             let active_scope = scope_for_object_entry(
                 entry_index,
                 &st.child_scope,
@@ -2248,7 +2277,7 @@ impl Evaluator {
                 st.this_source.as_ref(),
             );
         }
-        Ok(())
+        Ok(!stale.is_empty())
     }
 
     /// Bind the deferred local lambdas again, now that the properties are
@@ -2643,6 +2672,23 @@ pub(super) fn check_member_kinds(
         )));
     }
     Ok(())
+}
+
+/// In a generator body, `this` is the receiver, whose value of a member the
+/// body fails to assign must not be read in its place.
+fn forget_receiver_value(cx: &BodyContext, st: &mut BodyState, name: &str) {
+    if cx.receiver_members.is_none() || !st.all_props.contains_key(name) {
+        return;
+    }
+    cx.entry_owners.release_this(&st.this_aliases);
+    release_this_aliases(&mut st.child_scope, &st.this_aliases);
+    Arc::make_mut(&mut st.all_props).shift_remove(name);
+    refresh_this_aliases(
+        &mut st.child_scope,
+        &st.this_aliases,
+        &st.all_props,
+        st.this_source.as_ref(),
+    );
 }
 
 /// The members a generator body's receiver holds so far: those of the object
