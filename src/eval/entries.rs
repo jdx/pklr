@@ -696,6 +696,7 @@ impl Evaluator {
             resume_from: 0,
             generated: HashSet::default(),
             defined_by_layer: None,
+            retries_done: false,
         };
         self.record_unset_members(&cx, &mut st);
         // First pass: collect locals, class definitions, and type aliases in
@@ -1613,7 +1614,7 @@ impl Evaluator {
     fn defer_output_error(&mut self, st: &BodyState, result: Result<Value>) -> Result<Value> {
         match result {
             Err(Error::Eval(message))
-                if !st.failed_locals.is_empty()
+                if (!st.failed_locals.is_empty() && !st.retries_done)
                     || !super::failed::is_deferrable_member_failure(&message) =>
             {
                 Err(Error::Eval(message))
@@ -1682,12 +1683,10 @@ impl Evaluator {
         }
         // `["key"] { ... }` amends an entry inherited from the parent
         // (for example when amending an untyped `Mapping`) rather than
-        // replacing it.
-        if let Expr::ObjectBody(body) = val_expr
-            && let Some(existing @ (Value::Object(..) | Value::List(_))) = st
-                .map
-                .get(&storage_key)
-                .or_else(|| {
+        // replacing it. A generator body finds it in its receiver.
+        let inherited = matches!(val_expr, Expr::ObjectBody(_))
+            .then(|| {
+                st.map.get(&storage_key).or_else(|| {
                     cx.receiver_members.and_then(|members| {
                         if cx.mapping_entries {
                             equivalent_mapping_key(members.own, &key_str)
@@ -1703,8 +1702,13 @@ impl Evaluator {
                         }
                     })
                 })
-                .cloned()
+            })
+            .flatten()
+            .cloned();
+        if let Expr::ObjectBody(body) = val_expr
+            && let Some(existing @ (Value::Object(..) | Value::List(_))) = &inherited
         {
+            let existing = existing.clone();
             // A listing amendment only takes elements, so a property
             // would otherwise be dropped silently. Reject it as Pkl does.
             if matches!(existing, Value::List(_))
@@ -1739,13 +1743,7 @@ impl Evaluator {
             return Ok(());
         }
         // Amending an inherited entry that failed raises its error.
-        let failed = matches!(val_expr, Expr::ObjectBody(_))
-            .then(|| match st.map.get(&storage_key) {
-                Some(Value::Failed(message)) => Some(message.clone()),
-                _ => None,
-            })
-            .flatten();
-        let val = if let Some(message) = failed {
+        let val = if let Some(Value::Failed(message)) = &inherited {
             Err(Error::Eval(message.to_string()))
         } else if let Some(Value::Object(template_map, Some(src))) = &cx.default_template
             && let Expr::ObjectBody(body) = val_expr
@@ -2183,6 +2181,12 @@ impl Evaluator {
                 }
             }
             if !recovered_entry {
+                // What still waits for a `local` never gets it, so an element
+                // or entry keeps its failure.
+                if !st.retries_done {
+                    st.retries_done = true;
+                    continue;
+                }
                 return Err(Error::Eval(failed_entries[0].1.clone()));
             }
         }
@@ -2423,6 +2427,9 @@ struct BodyState<'a> {
     /// identity. Sharing the set with generators makes direct-before-generator
     /// and generator-before-direct checks symmetric.
     defined_by_layer: Option<HashSet<(usize, Arc<str>)>>,
+    /// Set once no retry can recover another entry: a failure while a `local`
+    /// still waits is then final.
+    retries_done: bool,
 }
 
 /// Whether a body needs its dynamic member names tracked for duplicates: it

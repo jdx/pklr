@@ -8817,3 +8817,34 @@ fn entries_and_elements_still_wait_for_later_members() {
     let src = "y = new Dynamic { local x = this.w.q; [\"a\"] = x; w { q = 3 } }\n";
     assert_eq!(eval(src)["y"], serde_json::json!({"a": 3, "w": {"q": 3}}));
 }
+
+#[test]
+fn a_generator_amending_a_failed_entry_raises_its_failure() {
+    let base = "local d = new Dynamic { [\"a\"] = throw(\"boom\"); [\"b\"] = 2 }\n";
+    for amendment in [
+        "when (true) { [\"a\"] { n = 1 } }",
+        "when (true) { when (true) { [\"a\"] { n = 1 } } }",
+        "for (k in List(\"a\")) { [k] { n = 1 } }",
+    ] {
+        let src = format!("{base}y = ((d) {{ {amendment} }})[\"a\"]\n");
+        let error = eval_fails(&src);
+        assert!(error.contains("boom"), "{src}{error}");
+    }
+}
+
+#[test]
+fn entries_and_elements_keep_a_failure_a_local_never_recovers_from() {
+    for (body, read, expected) in [
+        ("[\"a\"] = x; [\"b\"] = 2", "d[\"b\"]", 2),
+        ("x; c = 2", "d.c", 2),
+        ("[\"a\"] = 1; [\"c\"] = throw(\"zzz\")", "d[\"a\"]", 1),
+    ] {
+        let src =
+            format!("local d = new Dynamic {{ local x = throw(\"boom\"); {body} }}\ny = {read}\n");
+        assert_eq!(eval(&src)["y"], serde_json::json!(expected), "{src}");
+    }
+    let error = eval_fails(
+        "local d = new Dynamic { local x = throw(\"boom\"); [\"a\"] = x }\ny = d[\"a\"]\n",
+    );
+    assert!(error.contains("boom"), "{error}");
+}
