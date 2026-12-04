@@ -8847,3 +8847,25 @@ fn entries_and_elements_still_wait_for_later_members() {
     let src = "y = new Dynamic { local x = this.w.q; [\"a\"] = x; w { q = 3 } }\n";
     assert_eq!(eval(src)["y"], serde_json::json!({"a": 3, "w": {"q": 3}}));
 }
+
+#[test]
+fn a_member_reading_what_does_not_exist_fails_only_when_read() {
+    for body in [
+        "a = nope.x; b = 2",
+        "a = nope(); b = 2",
+        "a = this.nope; b = 2",
+        "a = nope; b = 2",
+        "a = c; c = a; b = 2",
+    ] {
+        let src = format!("local o = new Dynamic {{ {body} }}\ny = o.b\n");
+        assert_eq!(eval(&src)["y"], serde_json::json!(2), "{src}");
+        for expr in ["o.a", "o"] {
+            let src = format!("local o = new Dynamic {{ {body} }}\ny = {expr}\n");
+            let error = eval_fails(&src);
+            assert!(error.contains("Cannot find"), "{src}{error}");
+        }
+    }
+    // A name a body around the object declares is still waited for.
+    let src = "foo { b = 43; m = module.foo.b }\n";
+    assert_eq!(eval(src)["foo"], serde_json::json!({"b": 43, "m": 43}));
+}

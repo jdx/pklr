@@ -526,6 +526,33 @@ impl Evaluator {
         // `["k"] { ... }`) amends the receiver's existing member.
         receiver_members: Option<&ReceiverMembers<'_>>,
     ) -> Result<Value> {
+        self.open_bodies.push(entries.clone());
+        let result = self.eval_open_body(
+            entries,
+            scope,
+            depth,
+            entry_scopes,
+            inherited_source,
+            initial_non_const_members,
+            mapping_context,
+            receiver_members,
+        );
+        self.open_bodies.pop();
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_open_body(
+        &mut self,
+        entries: &Body,
+        scope: &Scope,
+        depth: usize,
+        entry_scopes: Option<&[Option<Arc<CapturedScope>>]>,
+        inherited_source: Option<&ObjectSource>,
+        initial_non_const_members: Option<&HashSet<Name>>,
+        mapping_context: bool,
+        receiver_members: Option<&ReceiverMembers<'_>>,
+    ) -> Result<Value> {
         // A Mapping may retain the first spelling of a native-unit key, while
         // Pkl identity is its normalized amount. Keep that rule in the shared
         // amendment evaluator rather than selecting a second evaluator from
@@ -1567,7 +1594,9 @@ impl Evaluator {
         };
         let value = match evaluated {
             Ok(value) => value,
-            Err(Error::Eval(message)) if retryable => {
+            // What can never be found waits with them, to be kept as the
+            // member's failure.
+            Err(Error::Eval(message)) if retryable || self.never_binds(cx, &message) => {
                 // This body declaration shadows an enclosing or
                 // inherited property even while its local
                 // dependency is unresolved. Keep later members
@@ -1622,6 +1651,24 @@ impl Evaluator {
         }
     }
 
+    /// Whether what `message` says was not found can never be bound: it names
+    /// a property or method that no body around the one being evaluated
+    /// declares. Such a body may bind it later and evaluate this one again.
+    fn never_binds(&self, cx: &BodyContext, message: &str) -> bool {
+        let Some(name) = message
+            .strip_prefix("Cannot find property `")
+            .or_else(|| message.strip_prefix("Cannot find method `"))
+            .and_then(|rest| rest.split('`').next())
+        else {
+            return false;
+        };
+        // A class may be supplied what it reads by an instance or a subclass.
+        let outer = self.open_bodies.len().saturating_sub(1);
+        !self.is_class_body(cx)
+            && !self.open_bodies[..outer]
+                .iter()
+                .any(|body| declares(body, name))
+    }
     /// Evaluate a dynamic member, `[key] = value` or `[key] { ... }`, which
     /// amends an existing entry of that key.
     fn eval_dynamic_entry(
@@ -2021,8 +2068,11 @@ impl Evaluator {
                     }
                 }
                 for (entry_index, message) in std::mem::take(&mut st.failed_properties) {
+                    // With the retries exhausted, what no body can bind never
+                    // will be, and the member keeps that failure too.
                     if let Entry::Property(prop) = &cx.entries[entry_index]
-                        && super::failed::is_deferrable_member_failure(&message)
+                        && (super::failed::is_deferrable_member_failure(&message)
+                            || self.never_binds(cx, &message))
                     {
                         self.defer_class_member(cx, st, prop, message);
                     } else {
@@ -2524,6 +2574,22 @@ pub(super) fn body_member_is_non_const(entries: &[Entry], name: &str) -> bool {
 /// Names a body can define as object properties, including names in generator
 /// branches that may later bind. They must shadow enclosing bindings while a
 /// const local waits to learn whether the branch actually produces them.
+/// Whether a body declares `name`, as a member or a `local`, in any branch.
+fn declares(entries: &[Entry], name: &str) -> bool {
+    entries.iter().any(|entry| match entry {
+        Entry::Property(prop) => &*prop.name == name,
+        Entry::ForGenerator(generator) => declares(&generator.body, name),
+        Entry::WhenGenerator(generator) => {
+            declares(&generator.body, name)
+                || generator
+                    .else_body
+                    .as_ref()
+                    .is_some_and(|body| declares(body, name))
+        }
+        _ => false,
+    })
+}
+
 pub(super) fn body_property_names(entries: &[Entry]) -> HashSet<Name> {
     let mut names = HashSet::default();
     for entry in entries {

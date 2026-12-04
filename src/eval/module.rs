@@ -670,6 +670,20 @@ impl Evaluator {
                 self.max_depth
             )));
         }
+        self.open_bodies.push(Arc::clone(&module.body));
+        let result = self.eval_open_module(module, path, depth, inherited_scope, requested_fields);
+        self.open_bodies.pop();
+        result
+    }
+
+    fn eval_open_module(
+        &mut self,
+        module: &Module,
+        path: &Path,
+        depth: usize,
+        inherited_scope: Option<Scope>,
+        requested_fields: Option<HashSet<Name>>,
+    ) -> Result<Value> {
         self.check_cancelled()?;
         self.check_module_path_allowed(path)?;
         self.prefetch_remote_imports(module, path);

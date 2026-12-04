@@ -122,6 +122,8 @@ pub struct Evaluator {
     leaked_this: Option<Value>,
     /// Bodies (by address) being evaluated as a class's property defaults.
     class_template_bodies: Vec<usize>,
+    /// The bodies being evaluated, outermost first.
+    open_bodies: Vec<Body>,
     /// Whether any [`Value::Failed`] member was made, so reads that look for
     /// failed members can be skipped until one exists.
     failed_seen: bool,

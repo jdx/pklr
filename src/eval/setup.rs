@@ -128,6 +128,7 @@ impl Evaluator {
             deferred_const: HashMap::default(),
             leaked_this: None,
             class_template_bodies: Vec::new(),
+            open_bodies: Vec::new(),
             failed_seen: false,
             defer_unresolved_names: false,
             unresolved_deferred: 0,
