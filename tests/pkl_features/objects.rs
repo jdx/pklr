@@ -9061,3 +9061,29 @@ fn a_property_named_like_a_conversion_reads_only_itself() {
     let src = "local d = new Dynamic { toList = 7; toMap = 8; throw(\"boom\") }\ny = d.toList + d.toMap\n";
     assert_eq!(eval(src)["y"], serde_json::json!(15));
 }
+
+#[test]
+fn a_mistyped_simple_amendment_fails_only_where_read() {
+    let src = "class S { check: String = \"a\"; other: Int = 1 }\nlocal s = new S { check = 5 }\ny = s.other\n";
+    assert_eq!(eval(src)["y"], serde_json::json!(1));
+}
+
+#[test]
+fn a_mistyped_assignment_is_evaluated_again_by_a_later_amendment() {
+    let src = "class S { flag = false; check: String = \"a\" }\nlocal s = new S { check = if (flag) \"ok\" else 5 }\ny = ((s) { flag = true }).check\n";
+    assert_eq!(eval(src)["y"], serde_json::json!("ok"));
+    assert!(eval_fails(&src.replace("((s) { flag = true }).check", "s.check")).contains("String"));
+}
+
+#[test]
+fn a_constraint_reading_a_mistyped_member_fails_with_it() {
+    let src = "class S { check: String = \"a\"; count: Int(check == \"a\") = 1; other: Int = 2 }\nlocal s = new S { check = 5 }\ny = s.other\n";
+    assert_eq!(eval(src)["y"], serde_json::json!(2));
+    assert!(eval_fails(&src.replace("s.other", "s.count")).contains("String"));
+}
+
+#[test]
+fn a_mistyped_assignment_beside_an_untyped_new_keeps_its_bindings() {
+    let src = "class S { check: String = \"a\"; child: Dynamic = new Dynamic { x = 1 } }\nlocal s = new S { check = 5; child = new { x = 2 } }\ny = s.child.x\n";
+    assert_eq!(eval(src)["y"], serde_json::json!(2));
+}
