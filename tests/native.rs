@@ -1718,7 +1718,7 @@ fn found_in_linked_package(tag: &str, entries: &[(&str, &str)]) -> serde_json::V
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("real/pkg")).unwrap();
-    std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+    std::os::unix::fs::symlink("real", dir.join("link")).unwrap();
     std::fs::write(dir.join("real/outside.txt"), "outside").unwrap();
     let zip = package_zip_entries(entries);
     let server = common::DelayedServer::start_bytes(

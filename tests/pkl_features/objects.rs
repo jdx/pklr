@@ -8715,7 +8715,7 @@ fn resource_allowlist_matches_a_symlinked_module_path_as_spelled() {
     let temp = TestTempDir::new("pklr_test_resources_symlinked_module");
     let dir = temp.path().canonicalize().unwrap();
     std::fs::create_dir_all(dir.join("real/sub")).unwrap();
-    std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+    std::os::unix::fs::symlink("real", dir.join("link")).unwrap();
     std::fs::write(dir.join("real/data.txt"), "allowed").unwrap();
     std::fs::write(
         dir.join("real/sub/main.pkl"),
@@ -8741,7 +8741,7 @@ fn imported_classes_naming_themselves_complete_through_a_symlinked_directory() {
     let temp = TestTempDir::new("pklr_test_symlinked_self_listing");
     let dir = temp.path();
     std::fs::create_dir_all(dir.join("real")).unwrap();
-    std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+    std::os::unix::fs::symlink("real", dir.join("link")).unwrap();
     std::fs::write(
         dir.join("real/lib.pkl"),
         "class Node { s: String = \"d\"; children: Listing<Listing<Node>>? }\n",
