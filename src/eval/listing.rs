@@ -219,7 +219,21 @@ impl Evaluator {
                 .count();
         // Elements that read through `this` one still to come.
         let mut waiting: Vec<(usize, Expr, Scope)> = Vec::new();
-        for entry in entries {
+        // The elements this body replaces, by the entry that does: until it
+        // has, `this` does not have them.
+        let mut replaced: Vec<(usize, usize)> = Vec::new();
+        if reads_this {
+            for (at, entry) in entries.iter().enumerate() {
+                if let Entry::DynProperty(index, _) = entry
+                    && let Ok(Value::Int(index)) =
+                        self.eval_expr(index, &listing_scope.header_for(index), depth + 1)
+                    && let Ok(index) = usize::try_from(index)
+                {
+                    replaced.push((at, index));
+                }
+            }
+        }
+        for (at, entry) in entries.iter().enumerate() {
             if reads_this && matches!(entry, Entry::Elem(_) | Entry::DynProperty(..)) {
                 let mut snapshot = items.clone();
                 // Elements still to come, so `this` has about its final length.
@@ -227,6 +241,11 @@ impl Evaluator {
                     total_len.max(items.len()),
                     Value::Failed(PENDING_ELEMENT.into()),
                 );
+                for &(entry, index) in &replaced {
+                    if entry >= at && index < items.len() {
+                        snapshot[index] = Value::Failed(PENDING_ELEMENT.into());
+                    }
+                }
                 listing_scope.set("this", Value::List(ListValue::new(this_kind, snapshot)));
                 // Reading a placeholder raises.
                 self.failed_seen = true;
@@ -306,7 +325,13 @@ impl Evaluator {
                         // declared class too.
                         let (value, elem_scope) =
                             typed_listing_elem(value, &listing_scope, elem_class);
-                        self.eval_expr(&value, &elem_scope, depth + 1)
+                        let element = self.eval_expr(&value, &elem_scope, depth + 1);
+                        if reads_this && is_pending_element(&element, entries_may_add(entries)) {
+                            waiting.push((index, value, elem_scope));
+                            items[index] = Value::Failed(PENDING_ELEMENT.into());
+                            continue;
+                        }
+                        element
                     };
                     items[index] = self.defer_member_error(element)?;
                 }

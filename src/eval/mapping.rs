@@ -1663,7 +1663,7 @@ impl Evaluator {
             // A generator or spread writes other keys too, so it cannot wait.
             let may_wait = bind_mapping_this
                 && matches!(entry, crate::parser::Entry::DynProperty(..))
-                && index + 1 < entries.len()
+                && (index + 1 < entries.len() || !waiting.is_empty())
                 && super::entries::entry_mentions_this(entry);
             if !may_wait {
                 eval_entry(self, entry, map, defined_keys)?;

@@ -9596,3 +9596,38 @@ fn retried_entries_keep_their_order_through_this() {
     assert_eq!(out["y"], order);
     assert_eq!(out["z"], order);
 }
+
+#[test]
+fn an_indexed_replacement_waits_for_a_later_element() {
+    let out = eval("local base = new Listing { 0 }\ny = (base) { [0] = this[1]; 5 }\n");
+    assert_eq!(out["y"], serde_json::json!([5, 5]));
+    let out = eval(
+        "local base = new Listing { 0; 1 }\ny = (base) { [0] = this[1] + 1; [1] = this[2]; 5 }\n",
+    );
+    assert_eq!(out["y"], serde_json::json!([6, 5, 5]));
+    assert!(
+        eval_fails("local base = new Listing { 0 }\ny = (base) { [0] = this[0]; 5 }\n")
+            .contains("read before it was evaluated")
+    );
+}
+
+#[test]
+fn the_last_mapping_entry_waits_for_a_waiting_key() {
+    for (body, expected) in [
+        (
+            "[\"a\"] = this[\"c\"]; [\"c\"] = 3; [\"z\"] = this[\"a\"]",
+            serde_json::json!({"a": 3, "c": 3, "z": 3}),
+        ),
+        (
+            "[\"x\"] = this[\"y\"]; [\"y\"] = this[\"z\"]; [\"z\"] = 1; [\"w\"] = this[\"x\"]",
+            serde_json::json!({"x": 1, "y": 1, "z": 1, "w": 1}),
+        ),
+    ] {
+        let out = eval(&format!("y = new Mapping {{ {body} }}\n"));
+        assert_eq!(out["y"], expected, "{body}");
+    }
+    assert!(
+        eval_fails("y = new Mapping { [\"a\"] = this[\"no\"]; [\"b\"] = this[\"a\"] }\n")
+            .contains("Cannot find key")
+    );
+}
