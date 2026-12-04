@@ -9387,3 +9387,36 @@ fn reading_an_unset_property_of_a_type_without_a_default_is_undefined() {
         );
     }
 }
+
+#[test]
+fn only_a_map_or_a_mapping_has_collection_properties() {
+    for src in [
+        "x = module?.keys\n",
+        "x = Pair(1, 2)?.length\n",
+        "class C {}\nx = C.isNotEmpty\n",
+        "x = new Dynamic { a = this.length }\n",
+    ] {
+        let error = eval_fails(src);
+        assert!(error.contains("Cannot find property"), "{src}: {error}");
+    }
+    let json = eval(
+        "x = new Dynamic { length = 9; b = new Mapping { [\"a\"] = 1; [\"n\"] = this.length } }.b[\"n\"]\ny = Map(\"a\", 1).isNotEmpty\n",
+    );
+    assert_eq!(json["x"], serde_json::json!(1));
+    assert_eq!(json["y"], serde_json::json!(true));
+}
+
+#[test]
+fn a_body_for_a_mapping_value_builds_a_mapping() {
+    for value in [
+        "[\"foo\"] { [\"bar\"] = 1 }",
+        "[\"foo\"] = new { [\"bar\"] = 1 }",
+    ] {
+        let src = format!(
+            "x: Mapping<String, Mapping<String, Int>> = new {{ {value} }}\ny = x[\"foo\"].length\n"
+        );
+        assert_eq!(eval(&src)["y"], serde_json::json!(1), "{src}");
+        let error = eval_fails(&src.replace("= 1", "= \"no\""));
+        assert!(error.contains("Expected value of type `Int`"), "{error}");
+    }
+}

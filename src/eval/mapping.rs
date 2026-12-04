@@ -1064,7 +1064,10 @@ impl Evaluator {
                             || mapping_entry_mentions_this(val_expr)))
                     .then(|| {
                         let mut scope = entry_scope.clone();
-                        scope.set("this", Value::Object(Arc::new(map.clone()), None));
+                        scope.set(
+                            "this",
+                            Value::Object(Arc::new(map.clone()), Some(Arc::new(mapping_source()))),
+                        );
                         scope
                     });
                     let entry_scope = mapping_scope.as_ref().unwrap_or(&entry_scope);
@@ -1237,6 +1240,28 @@ impl Evaluator {
                             }
                             other => other,
                         };
+                        let val = self.eval_value_amendment(base, body, entry_scope, depth)?;
+                        map.insert(storage_key, val.into_entry_value());
+                        continue;
+                    }
+                    // A body for a `Mapping` value builds a `Mapping`, with the
+                    // keys and values its type names.
+                    // A bare body amends an inherited entry; `new` starts afresh.
+                    let value_body = match val_expr {
+                        Expr::ObjectBody(body) if !map.contains_key(&storage_key) => Some(body),
+                        Expr::New(None, body, _) => Some(body),
+                        _ => None,
+                    };
+                    if let Some(body) = value_body
+                        && explicit_default.is_none()
+                        // A class value type was resolved where it was written.
+                        && type_defaults.is_empty()
+                        && let [name] = expanded_value_type_names.as_slice()
+                        && mapping_value_type_base(name).split('<').next() == Some("Mapping")
+                        && let Some(mut base) = empty_mapping_or_listing("Mapping")
+                    {
+                        let ty = crate::parser::parse_type_name(name.trim_start_matches('*'))?;
+                        apply_mapping_type_annotation(&mut base, Some(&ty), entry_scope);
                         let val = self.eval_value_amendment(base, body, entry_scope, depth)?;
                         map.insert(storage_key, val.into_entry_value());
                         continue;

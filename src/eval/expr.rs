@@ -617,14 +617,14 @@ impl Evaluator {
                 }
                 // Built-in properties
                 match (&obj, field.as_str()) {
-                    // A `Dynamic`, a class instance and a module have only
-                    // their own members.
+                    // Only a `Map` and a `Mapping` are collections. Every other
+                    // object, and one still being built, has its own members.
                     (
                         Value::Object(_, source),
                         "length" | "isEmpty" | "isNotEmpty" | "keys" | "values" | "entries",
-                    ) if (pending
-                        && (scope.poison_of(field).is_some() || self.is_open_member(field)))
-                        || source.as_deref().is_some_and(is_plain_object) => {}
+                    ) if !source
+                        .as_deref()
+                        .map_or(!pending, |source| source.kind == ObjectKind::Mapping) => {}
                     (Value::Object(..), "simpleName") if class_simple_name(&obj).is_some() => {
                         return Ok(class_simple_name(&obj).unwrap());
                     }
@@ -1500,18 +1500,6 @@ fn alias_over_class(name: &str, value: &Value, scope: &Scope) -> Option<Value> {
         .bound_by_alias(name)
         .then(|| type_alias_value(name, scope))
         .flatten()
-}
-
-/// Whether an object is certainly a `Dynamic`, a class instance or a module,
-/// which have no properties of a collection.
-fn is_plain_object(source: &ObjectSource) -> bool {
-    source.kind == ObjectKind::Dynamic
-        || source.is_module
-        || (source.kind == ObjectKind::Object
-            && source
-                .type_identity
-                .as_deref()
-                .is_some_and(|identity| !identity.starts_with("pkl:")))
 }
 
 /// The failure of reading `field` as a property of a `Mapping`, unless it is
