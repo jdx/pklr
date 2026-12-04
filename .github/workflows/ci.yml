@@ -25,14 +25,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Restores target/ and the registry from the last push to main, and saves
-      # only on pushes to main. Each job has its own cache-generation because
-      # the generated key does not name the job.
+      # Restores target/, the registry and rustc's incremental state for pklr
+      # from the last push to main, and saves only on pushes to main. The builds
+      # below run through mbx, which is what records that state; plain cargo
+      # would compile pklr from scratch after a source change. Each job has its
+      # own cache-generation because the generated key does not name the job.
       - uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
         with:
           cache-generation: test-v1
-          # Temporary, to measure a restore on this pull request.
-          save-on-pull-request: true
       - run: mbx test
       - run: mbx test --all-features
       - run: mbx test --no-default-features --features native-io
@@ -62,11 +62,12 @@ jobs:
       - uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
         with:
           cache-generation: windows-v1
-          # Temporary, to measure a restore on this pull request.
-          save-on-pull-request: true
-      - run: mbx test --all-features --lib file_uri_path_preserves_unc_authority
-      - run: mbx test --all-features --test pkl_features encoded_file_uris_resolve_amends_imports_and_extends
-      - run: mbx test --all-features --test integration analyze_imports_decodes_file_uri_paths
+      # These stay on plain cargo. Through mbx, in one measured run, rebuilding
+      # pklr after a source change took 59 s on this runner, against 19 s from
+      # scratch with cargo.
+      - run: cargo test --all-features --lib file_uri_path_preserves_unc_authority
+      - run: cargo test --all-features --test pkl_features encoded_file_uris_resolve_amends_imports_and_extends
+      - run: cargo test --all-features --test integration analyze_imports_decodes_file_uri_paths
   msrv:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -84,8 +85,6 @@ jobs:
         with:
           toolchain: "1.89.0"
           cache-generation: msrv-v1
-          # Temporary, to measure a restore on this pull request.
-          save-on-pull-request: true
       - run: cargo msrv verify
       - name: Test the reqwest-only HTTP backend on the MSRV
         run: mbx +1.89.0 test --no-default-features --features reqwest --test reqwest
