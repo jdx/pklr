@@ -101,6 +101,16 @@ impl Evaluator {
         if !self.failed_seen {
             return Ok(());
         }
+        // These ask a `Dynamic` about its properties, which its elements are
+        // not, so they read none.
+        if matches!(value, Value::List(items) if items.kind() == ListKind::Dynamic)
+            && matches!(
+                member,
+                "hasProperty" | "getPropertyOrNull" | "getProperty" | "getClass"
+            )
+        {
+            return Ok(());
+        }
         if matches!(
             member,
             "length"
