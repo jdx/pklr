@@ -9104,3 +9104,18 @@ fn a_captured_this_alias_does_not_read_a_missing_property_as_null() {
     let src = "local d = new Dynamic { local t = this; x = 1; f = () -> () -> () -> t?.x }\ny = d.f.apply().apply().apply()\n";
     assert_eq!(eval(src)["y"], serde_json::json!(1));
 }
+
+#[test]
+fn adding_members_to_an_element_only_dynamic_does_not_read_its_elements() {
+    let base = "local d = new Dynamic { throw(\"boom\"); 2 }\n";
+    for (read, expected) in [
+        ("((d) { n = 1 }).n", 1),
+        ("((d) { n = 1 })[1]", 2),
+        ("(((d) { n = 1 }) { m = 2 })[1]", 2),
+    ] {
+        let src = format!("{base}y = {read}\n");
+        assert_eq!(eval(&src)["y"], serde_json::json!(expected), "{src}");
+    }
+    let error = eval_fails(&format!("{base}y = ((d) {{ n = 1 }})[0]\n"));
+    assert!(error.contains("boom"), "{error}");
+}
