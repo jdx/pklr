@@ -9031,3 +9031,52 @@ fn a_property_named_like_a_conversion_reads_only_itself() {
     let src = "local d = new Dynamic { toList = 7; toMap = 8; throw(\"boom\") }\ny = d.toList + d.toMap\n";
     assert_eq!(eval(src)["y"], serde_json::json!(15));
 }
+
+#[test]
+fn a_branch_local_waits_for_a_member_defined_later() {
+    let src = "local base = new Dynamic { a = null }\nlocal y = (base) { when (true) { local q = later; a = () -> q }; later = 1 }\nz = y.a.apply()\n";
+    assert_eq!(eval(src)["z"], serde_json::json!(1));
+}
+
+#[test]
+fn a_lambda_reads_the_failure_of_a_module_member_through_this() {
+    for read in ["this.a", "this?.a"] {
+        let src =
+            format!("hidden a = throw(\"boom\")\nhidden f = () -> {read}\ny = f.apply() ?? 2\n");
+        assert!(eval_fails(&src).contains("boom"), "{src}");
+    }
+}
+
+#[test]
+fn a_generator_body_reads_the_failure_of_a_receiver_member() {
+    let src = "local d = new Dynamic { a = throw(\"boom\"); when (true) { b = this.a }; c = 1 }\ny = d.c\n";
+    assert_eq!(eval(src)["y"], serde_json::json!(1));
+    assert!(eval_fails(&src.replace("d.c", "d.b")).contains("boom"));
+}
+
+#[test]
+fn super_decides_a_later_condition_where_it_is_written() {
+    let src = "local base = new Dynamic { b = 1; a = b }\nlocal f = (flag) -> (base) { when (flag) { a = 7 } }\nlocal m = f.apply(false)\ny = (m) { b = 5; a = super.a }\n";
+    assert_eq!(eval(src)["y"]["a"], serde_json::json!(5));
+}
+
+#[test]
+fn a_spread_reads_every_entry_and_element() {
+    for (kind, body, read) in [
+        (
+            "Dynamic",
+            "[\"a\"] = throw(\"boom\"); [\"b\"] = 2",
+            "[\"b\"]",
+        ),
+        ("Dynamic", "throw(\"boom\"); 2", "[1]"),
+        ("Listing", "throw(\"boom\"); 2", "[1]"),
+        (
+            "Mapping",
+            "[\"a\"] = throw(\"boom\"); [\"b\"] = 2",
+            "[\"b\"]",
+        ),
+    ] {
+        let src = format!("local d = new {kind} {{ {body} }}\ny = (new {kind} {{ ...d }}){read}\n");
+        assert!(eval_fails(&src).contains("boom"), "{src}");
+    }
+}
