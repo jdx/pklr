@@ -9203,3 +9203,21 @@ fn a_failing_local_of_an_elements_body_raises_only_where_read() {
         assert!(eval_fails(&src.replace("d[1]", "d[0]")).contains("boom"));
     }
 }
+
+#[test]
+fn a_captured_this_alias_does_not_read_a_missing_property_as_null() {
+    for body in [
+        "f = () -> t?.missing; r = f.apply()",
+        "f = () -> () -> t?.missing; r = f.apply().apply()",
+    ] {
+        let src = format!("local d = new Dynamic {{ local t = this; x = 1; {body} }}\ny = d.r\n");
+        let error = eval_fails(&src);
+        assert!(
+            error.contains("Cannot find property `missing`"),
+            "{src}: {error}"
+        );
+    }
+    // The alias still reads what the object has.
+    let src = "local d = new Dynamic { local t = this; x = 1; f = () -> () -> () -> t?.x }\ny = d.f.apply().apply().apply()\n";
+    assert_eq!(eval(src)["y"], serde_json::json!(1));
+}

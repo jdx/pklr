@@ -173,15 +173,17 @@ impl Evaluator {
                     if shadows.contains(name) {
                         continue;
                     }
-                    let mut failures = match scope.this_alias(name) {
-                        Some(ThisAlias::Local(level)) => level.this_failures(),
-                        Some(ThisAlias::Captured(failures)) => failures.clone(),
+                    let (mut failures, captured_before) = match scope.this_alias(name) {
+                        Some(ThisAlias::Local(level)) => (level.this_failures(), false),
+                        Some(ThisAlias::Captured(failures)) => (failures.clone(), true),
                         None => continue,
                     };
                     if scope.alias_is_this(name) {
                         failures.extend(scope.this_failures());
                     }
-                    if !failures.is_empty() {
+                    // An alias of the captured `this` stays one in the
+                    // lambda, even with no failed member.
+                    if captured_before || !failures.is_empty() || scope.alias_is_this(name) {
                         captured.insert(
                             nm(format!("{ALIAS_FAILURES}{name}")),
                             Value::Object(Arc::new(failures), None),
