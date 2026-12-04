@@ -1457,8 +1457,9 @@ impl Evaluator {
                     ),
                     &st.shadow,
                 );
-                st.elements
-                    .push(self.eval_expr(expr, &active_scope, cx.depth + 1)?);
+                // Like an entry, an element is evaluated only when read.
+                let value = self.eval_expr(expr, &active_scope, cx.depth + 1);
+                st.elements.push(self.defer_member_error(value)?);
             }
             Entry::ClassDef(..) | Entry::TypeAlias(..) => {} // handled in scope setup
             Entry::Predicate(..) => return Err(member_predicates_unsupported()),
@@ -1722,13 +1723,23 @@ impl Evaluator {
             self.retry_failed_locals(cx, st)?;
             return Ok(());
         }
-        let val = if let Some(Value::Object(template_map, Some(src))) = &cx.default_template
+        // Amending an inherited entry that failed raises its error.
+        let failed = matches!(val_expr, Expr::ObjectBody(_))
+            .then(|| match st.map.get(&storage_key) {
+                Some(Value::Failed(message)) => Some(message.clone()),
+                _ => None,
+            })
+            .flatten();
+        let val = if let Some(message) = failed {
+            Err(Error::Eval(message.to_string()))
+        } else if let Some(Value::Object(template_map, Some(src))) = &cx.default_template
             && let Expr::ObjectBody(body) = val_expr
         {
             // Default template has ObjectSource — use eval_amended_object
             // so nested property amendments work properly.
-            let mut result =
-                self.eval_amended_object(template_map, src, body, &active_scope, cx.depth)?;
+            let amended =
+                self.eval_amended_object(template_map, src, body, &active_scope, cx.depth);
+            let mut result = self.defer_member_error(amended)?;
             // Propagate the template's type_name so converters can match.
             if let Some(ref tn) = src.type_name
                 && let Value::Object(_, ref mut result_src) = result
@@ -1765,14 +1776,16 @@ impl Evaluator {
                 };
                 *result_src = Some(std::sync::Arc::new(new_src));
             }
-            result
+            Ok(result)
         } else {
-            let mut val = self.eval_expr(val_expr, &active_scope, cx.depth)?;
-            if let Some(ref tpl) = cx.default_template {
-                val = merge_values(tpl.clone(), val);
-            }
-            val
+            self.eval_expr(val_expr, &active_scope, cx.depth)
+                .map(|val| match cx.default_template {
+                    Some(ref tpl) => merge_values(tpl.clone(), val),
+                    None => val,
+                })
         };
+        // An entry is evaluated only when read.
+        let val = self.defer_member_error(val)?;
         drop(active_scope);
         cx.entry_owners.release_this(&st.this_aliases);
         props_insert_mapping(

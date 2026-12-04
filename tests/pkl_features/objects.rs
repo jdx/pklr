@@ -8775,3 +8775,39 @@ fn reads_of_this_see_members_defined_later_in_the_body() {
     );
     assert!(error.contains("boom"), "{error}");
 }
+
+#[test]
+fn dynamic_elements_and_entries_fail_only_when_read() {
+    let entries = "local d = new Dynamic { [\"a\"] = throw(\"boom\"); [\"b\"] = 2 }\n";
+    let mixed = "local d = new Dynamic { n = 1; throw(\"boom\") }\n";
+    for (base, expr, expected) in [
+        (entries, "d[\"b\"]", serde_json::json!(2)),
+        (entries, "d.hasProperty(\"x\")", serde_json::json!(false)),
+        (entries, "((d) { z = 1 }).z", serde_json::json!(1)),
+        (
+            entries,
+            "(d) { [\"a\"] = 3 }",
+            serde_json::json!({"a": 3, "b": 2}),
+        ),
+        (mixed, "d.n", serde_json::json!(1)),
+    ] {
+        let src = format!("{base}y = {expr}\n");
+        assert_eq!(eval(&src)["y"], expected, "{src}");
+    }
+    for (base, expr) in [
+        (entries, "d[\"a\"]"),
+        (entries, "d"),
+        (entries, "d.toMap().keys"),
+        (entries, "(d) { z = 1 }"),
+        (entries, "(d) { [\"a\"] { x = 1 } }"),
+        (mixed, "d[0]"),
+        (mixed, "d"),
+        (mixed, "d.toList().length"),
+        (mixed, "d.toString()"),
+        (mixed, "d == new Dynamic { n = 1; 2 }"),
+    ] {
+        let src = format!("{base}y = {expr}\n");
+        let error = eval_fails(&src);
+        assert!(error.contains("boom"), "{src}{error}");
+    }
+}

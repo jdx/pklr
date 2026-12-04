@@ -75,21 +75,29 @@ impl Evaluator {
     /// reads every member. `length`, `isEmpty` and the keys of a mapping read
     /// none.
     pub(super) fn raise_failed_members(&self, value: &Value, member: &str) -> Result<()> {
-        if !self.failed_seen
-            || matches!(
-                member,
-                "length"
-                    | "isEmpty"
-                    | "keys"
-                    | "containsKey"
-                    | "getOrNull"
-                    | "first"
-                    | "firstOrNull"
-                    | "last"
-                    | "lastOrNull"
-                    | "getOrDefault"
-            )
+        if !self.failed_seen {
+            return Ok(());
+        }
+        // A property read of a `Dynamic` reads only that member; converting it
+        // reads every member and element.
+        if matches!(member, "toList" | "toMap")
+            && let Some(message) = failed_in_dynamic(value)
         {
+            return Err(Error::Eval(message.to_string()));
+        }
+        if matches!(
+            member,
+            "length"
+                | "isEmpty"
+                | "keys"
+                | "containsKey"
+                | "getOrNull"
+                | "first"
+                | "firstOrNull"
+                | "last"
+                | "lastOrNull"
+                | "getOrDefault"
+        ) {
             return Ok(());
         }
         match failed_member(value) {
@@ -97,6 +105,24 @@ impl Evaluator {
             None => Ok(()),
         }
     }
+}
+
+/// The first failed member or element of a `Dynamic`, or of an object whose
+/// body is not yet known to make one. A class instance keeps its failed
+/// properties beside the map.
+fn failed_in_dynamic(value: &Value) -> Option<&Arc<str>> {
+    let Value::Object(map, Some(source)) = value else {
+        return None;
+    };
+    if !matches!(source.kind, ObjectKind::Object | ObjectKind::Dynamic) {
+        return None;
+    }
+    map.values()
+        .chain(&source.elements)
+        .find_map(|member| match member {
+            Value::Failed(message) => Some(message),
+            _ => None,
+        })
 }
 
 pub(super) fn type_holds_lazy(ty: &crate::parser::TypeExpr) -> bool {

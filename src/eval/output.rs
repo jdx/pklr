@@ -1120,7 +1120,13 @@ fn unconverted_member_failure_in<'a>(
             {
                 return Some(member.message.as_str());
             }
+            // A `Dynamic` renders its elements beside its members.
+            let elements = source
+                .iter()
+                .filter(|source| source.kind == crate::value::ObjectKind::Dynamic)
+                .flat_map(|source| source.elements.iter());
             map.values()
+                .chain(elements)
                 .find_map(|value| unconverted_member_failure_in(value, None, converters, seen))
         }
         Value::List(items) => {
