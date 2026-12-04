@@ -1292,10 +1292,7 @@ impl Evaluator {
                             m.iter().map(|(k, v)| (k.clone(), v.clone())),
                             cx.mapping_entries,
                         );
-                        // A spread value replaces one that failed.
-                        for name in m.keys() {
-                            st.deferred_members.shift_remove(name);
-                        }
+                        replace_failed_members(cx, st, &m);
                         extend_object_entries(&mut st.map, &m, cx.mapping_entries);
                         st.member_entry_indices
                             .extend(m.keys().cloned().map(|key| (key, entry_index)));
@@ -1576,10 +1573,10 @@ impl Evaluator {
             // Pkl evaluates a class member only when it is read, so a class
             // or an instance that fails to evaluate one keeps the error: an
             // amendment may change what the member reads, or replace it.
-            Err(Error::Eval(message)) if self.is_class_body(cx) => {
-                let Some(message) = deferrable_failure(st, &message) else {
-                    return Err(Error::Eval(message));
-                };
+            Err(Error::Eval(message))
+                if self.is_class_body(cx)
+                    && super::failed::is_deferrable_member_failure(&message) =>
+            {
                 drop(active_scope);
                 self.defer_class_member(cx, st, prop, message);
                 return Ok(());
@@ -1826,9 +1823,8 @@ impl Evaluator {
             m.iter().map(|(k, v)| (k.clone(), v.clone())),
             cx.mapping_entries,
         );
+        replace_failed_members(cx, st, m);
         for name in m.keys() {
-            // The generated value replaces one that failed.
-            st.deferred_members.shift_remove(name);
             if body_member_is_non_const(body, name) {
                 st.non_const_members.insert(nm(name));
             }
@@ -1997,7 +1993,7 @@ impl Evaluator {
                 if self.is_class_body(cx) {
                     for (entry_index, message) in std::mem::take(&mut st.failed_properties) {
                         if let Entry::Property(prop) = &cx.entries[entry_index]
-                            && let Some(message) = deferrable_failure(st, &message)
+                            && super::failed::is_deferrable_member_failure(&message)
                         {
                             self.defer_class_member(cx, st, prop, message);
                         } else {
@@ -2121,17 +2117,22 @@ impl Evaluator {
     }
 }
 
-/// The failure a class member keeps for `message`, or `None` to raise it now.
-/// `this` lacks a member that failed, so reading it there is that failure.
-fn deferrable_failure(st: &BodyState, message: &str) -> Option<String> {
-    if let Some((name, _)) = message
-        .strip_prefix("Cannot find property `")
-        .and_then(|rest| rest.split_once("` in object of type"))
-        && let Some(failed) = st.deferred_members.get(name)
-    {
-        return Some(failed.message.clone());
+/// Values a spread or generator assigns replace members that failed, including
+/// ones still waiting to be retried.
+fn replace_failed_members(cx: &BodyContext, st: &mut BodyState, assigned: &ObjectMap) {
+    if st.deferred_members.is_empty() && st.failed_properties.is_empty() {
+        return;
     }
-    super::failed::is_deferrable_member_failure(message).then(|| message.to_string())
+    for (name, value) in assigned {
+        let deferred = st.deferred_members.shift_remove(&**name).is_some();
+        let waiting = st.failed_properties.len();
+        st.failed_properties.retain(|(index, _)| {
+            !matches!(&cx.entries[*index], Entry::Property(prop) if *prop.name == **name)
+        });
+        if deferred || waiting != st.failed_properties.len() {
+            st.child_scope.set(name, value.clone());
+        }
+    }
 }
 
 /// A local lambda of a body, bound again once the body's properties are:

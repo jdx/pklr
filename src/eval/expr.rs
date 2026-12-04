@@ -535,6 +535,11 @@ impl Evaluator {
                 }
                 let obj = self.eval_field_base(obj_expr, field, scope, depth)?;
                 self.raise_failed_members(&obj, field)?;
+                if self.failed_seen
+                    && let Some(message) = failed_this_member(obj_expr, &obj, field, scope)
+                {
+                    return Err(Error::Eval(message));
+                }
                 if let Value::Object(_, Some(source)) = &obj
                     && source.kind == ObjectKind::Reference
                 {
@@ -1073,12 +1078,8 @@ impl Evaluator {
         let r = self.eval_expr(right, scope, depth + 1)?;
         // Comparing two objects reads all their members.
         // A value equals itself without reading any.
-        if matches!(op, BinOp::Eq | BinOp::Ne)
-            && !super::failed::same_storage(&l, &r)
-            && !super::failed::fail_alike(&l, &r)
-        {
-            self.raise_deep_failed(&l)?;
-            self.raise_deep_failed(&r)?;
+        if matches!(op, BinOp::Eq | BinOp::Ne) {
+            self.raise_compared_failures(&l, &r)?;
         }
         match op {
             BinOp::Pipe => {
@@ -1562,6 +1563,21 @@ fn class_property_error(source: Option<&ObjectSource>, field: &str) -> Option<St
     Some(format!(
         "Cannot find property `{field}` in object of type `Class`."
     ))
+}
+
+/// The failure of `this.field` inside the body that declares `field`: a member
+/// that failed is not yet in `this`, but is poisoned in the scope.
+#[inline(never)]
+fn failed_this_member(base: &Expr, this: &Value, field: &str, scope: &Scope) -> Option<String> {
+    if !matches!(base, Expr::Ident(name) if name == "this")
+        || !matches!(this, Value::Object(members, _) if !members.contains_key(field))
+    {
+        return None;
+    }
+    scope
+        .poison_of(field)
+        .filter(|message| !message.starts_with("undefined variable"))
+        .cloned()
 }
 
 /// The error a read of `field` on an object with this source raises before the

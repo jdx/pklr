@@ -191,15 +191,21 @@ pub(super) fn same_storage(a: &Value, b: &Value) -> bool {
 
 /// Whether two objects are the same, down to the members that failed. Pkl
 /// finds them equal.
-pub(super) fn fail_alike(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Object(_, Some(a_source)), Value::Object(_, Some(b_source))) => {
-            a_source.poisoned_members.is_some()
-                && a_source.poisoned_members == b_source.poisoned_members
-                && values_eq(a, b)
-        }
-        _ => false,
-    }
+fn fail_alike(a: &Value, b: &Value) -> bool {
+    let (Value::Object(a_map, Some(a_source)), Value::Object(b_map, Some(b_source))) = (a, b)
+    else {
+        return false;
+    };
+    // A failure further down is not compared, so it is read.
+    let nested = |map: &ObjectMap| {
+        map.values()
+            .any(|value| deep_failed(value, 0, &mut HashSet::default()).is_some())
+    };
+    a_source.poisoned_members.is_some()
+        && a_source.poisoned_members == b_source.poisoned_members
+        && !nested(a_map)
+        && !nested(b_map)
+        && values_eq(a, b)
 }
 
 /// The first failed member anywhere inside `value`. A collection met again
@@ -264,6 +270,26 @@ impl Evaluator {
     /// Whether a member of `value` failed.
     pub(super) fn holds_failed(&self, value: &Value) -> bool {
         self.failed_seen && deep_failed(value, 0, &mut HashSet::default()).is_some()
+    }
+
+    /// The error comparing `a` with `b` raises. A value equals itself, and
+    /// the elements of two lists are compared in pairs.
+    pub(super) fn raise_compared_failures(&self, a: &Value, b: &Value) -> Result<()> {
+        if !self.failed_seen || same_storage(a, b) || fail_alike(a, b) {
+            return Ok(());
+        }
+        if let (Value::List(a_items), Value::List(b_items)) = (a, b)
+            && a_items.kind() == b_items.kind()
+            && a_items.kind() != ListKind::Set
+            && a_items.len() == b_items.len()
+        {
+            return a_items
+                .iter()
+                .zip(b_items.iter())
+                .try_for_each(|(a, b)| self.raise_compared_failures(a, b));
+        }
+        self.raise_deep_failed(a)?;
+        self.raise_deep_failed(b)
     }
 
     /// The error of a failed member inside `value`, for an operation that

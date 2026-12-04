@@ -236,3 +236,41 @@ fn spread_and_generated_values_replace_a_failed_member() {
         assert_eq!(value, json!({"y": "ok"}), "{body}");
     }
 }
+
+#[test]
+fn lists_of_the_same_failed_instances_are_equal() {
+    for src in [
+        "local a = List(x)\nlocal b = List(x)\ny = a == b",
+        "y = List(new S {}) == List(new S {})",
+    ] {
+        let value = eval(&format!("{THROWS}local x = new S {{}}\n{src}\n")).unwrap();
+        assert_eq!(value, json!({"y": true}), "{src}");
+    }
+    for read in [
+        "Set(x) == Set(x)",
+        "new T { s = x } == new T { s = x }",
+        "List(x) == List(new S { scheme = \"ok\" })",
+    ] {
+        assert_fails(
+            &format!("{THROWS}class T {{ s: S }}\nlocal x = new S {{}}\ny = {read}\n"),
+            "set scheme",
+        );
+    }
+}
+
+#[test]
+fn another_objects_missing_property_is_not_a_failed_member() {
+    assert_fails(
+        "class S { check = throw(\"boom\"); other = new Dynamic {}.check }\ny = new S {}.other\n",
+        "Cannot find property `check`",
+    );
+}
+
+#[test]
+fn spread_replaces_a_failed_member_that_has_later_siblings() {
+    let value = eval(
+        "class S { check = throw(\"boom\"); z = \"\" }\ny = new S { ...new Dynamic { check = \"ok\" } }\n",
+    )
+    .unwrap();
+    assert_eq!(value, json!({"y": {"check": "ok", "z": ""}}));
+}
