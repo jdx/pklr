@@ -8847,3 +8847,125 @@ fn entries_and_elements_still_wait_for_later_members() {
     let src = "y = new Dynamic { local x = this.w.q; [\"a\"] = x; w { q = 3 } }\n";
     assert_eq!(eval(src)["y"], serde_json::json!({"a": 3, "w": {"q": 3}}));
 }
+
+#[test]
+fn a_generator_amending_a_failed_entry_raises_its_failure() {
+    let base = "local d = new Dynamic { [\"a\"] = throw(\"boom\"); [\"b\"] = 2 }\n";
+    for amendment in [
+        "when (true) { [\"a\"] { n = 1 } }",
+        "when (true) { when (true) { [\"a\"] { n = 1 } } }",
+        "for (k in List(\"a\")) { [k] { n = 1 } }",
+    ] {
+        let src = format!("{base}y = ((d) {{ {amendment} }})[\"a\"]\n");
+        let error = eval_fails(&src);
+        assert!(error.contains("boom"), "{src}{error}");
+    }
+}
+
+#[test]
+fn entries_and_elements_keep_a_failure_a_local_never_recovers_from() {
+    for (body, read, expected) in [
+        ("[\"a\"] = x; [\"b\"] = 2", "d[\"b\"]", 2),
+        ("x; c = 2", "d.c", 2),
+        ("[\"a\"] = 1; [\"c\"] = throw(\"zzz\")", "d[\"a\"]", 1),
+    ] {
+        let src =
+            format!("local d = new Dynamic {{ local x = throw(\"boom\"); {body} }}\ny = {read}\n");
+        assert_eq!(eval(&src)["y"], serde_json::json!(expected), "{src}");
+    }
+    let error = eval_fails(
+        "local d = new Dynamic { local x = throw(\"boom\"); [\"a\"] = x }\ny = d[\"a\"]\n",
+    );
+    assert!(error.contains("boom"), "{error}");
+}
+
+#[test]
+fn a_this_alias_reads_the_failures_of_the_object_it_names() {
+    let outer = "local t = this; a = throw(\"boom\")";
+    for body in [
+        format!("{outer}; child {{ b = t?.a }}; r = child.b"),
+        format!("{outer}; f = () -> t?.a; r = f.apply()"),
+        format!("{outer}; f = () -> () -> t?.a; r = f.apply().apply()"),
+        format!("{outer}; child {{ f = () -> t?.a }}; r = child.f.apply()"),
+        "local t = this; when (true) { a = throw(\"boom\"); r = t?.a }".to_string(),
+    ] {
+        let src = format!("local d = new Dynamic {{ {body} }}\ny = d.r\n");
+        let error = eval_fails(&src);
+        assert!(error.contains("boom"), "{src}{error}");
+    }
+    // A member that failed in a nested body is not the outer object's.
+    for read in ["t?.a", "f.apply()"] {
+        let src = format!(
+            "local d = new Dynamic {{ local t = this; x = 1; child {{ a = throw(\"boom\"); f = () -> t?.a; b = {read} }} }}\ny = d.child.b ?? 2\n"
+        );
+        assert_eq!(eval(&src)["y"], serde_json::json!(2), "{src}");
+    }
+}
+
+#[test]
+fn amending_a_member_a_generator_failed_to_give_raises_its_failure() {
+    let base = "local base = new Dynamic { a { x = 1 } }\nlocal mid = (base) { when (true) { a = throw(\"boom\") } }\n";
+    for amendment in ["a { z = 2 }", "when (true) { a { z = 2 } }"] {
+        let src = format!("{base}y = ((mid) {{ {amendment} }}).a\n");
+        let error = eval_fails(&src);
+        assert!(error.contains("boom"), "{src}{error}");
+    }
+}
+
+#[test]
+fn printing_an_untyped_object_reads_its_nested_elements() {
+    let error = eval_fails(
+        "local o = new { p = 1; new Dynamic { z = throw(\"boom\") } }\ny = o.toString()\n",
+    );
+    assert!(error.contains("boom"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn resource_allowlist_matches_a_symlinked_module_path_as_spelled() {
+    // Verified against pkl 0.33.1: relative resources keep the module's
+    // spelling, so the allowlist names them through the symlink, not by the
+    // directory it points to.
+    let temp = TestTempDir::new("pklr_test_resources_symlinked_module");
+    let dir = temp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(dir.join("real/sub")).unwrap();
+    std::os::unix::fs::symlink("real", dir.join("link")).unwrap();
+    std::fs::write(dir.join("real/data.txt"), "allowed").unwrap();
+    std::fs::write(
+        dir.join("real/sub/main.pkl"),
+        "x = read(\".../data.txt\").text\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("real/main.pkl"), "x = read(\"data.txt\").text\n").unwrap();
+    let eval_allowing = |root: &str, module: &str| {
+        pklr::EvaluatorBuilder::new()
+            .allowed_resources(vec![format!("file:{}/", dir.join(root).display())])
+            .eval_to_json(&dir.join(module))
+    };
+    for module in ["link/main.pkl", "link/sub/main.pkl"] {
+        assert_eq!(eval_allowing("link", module).unwrap()["x"], "allowed");
+        let error = eval_allowing("real", module).unwrap_err().to_string();
+        assert!(error.contains("Refusing to read resource"), "{error}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn imported_classes_naming_themselves_complete_through_a_symlinked_directory() {
+    let temp = TestTempDir::new("pklr_test_symlinked_self_listing");
+    let dir = temp.path();
+    std::fs::create_dir_all(dir.join("real")).unwrap();
+    std::os::unix::fs::symlink("real", dir.join("link")).unwrap();
+    std::fs::write(
+        dir.join("real/lib.pkl"),
+        "class Node { s: String = \"d\"; children: Listing<Listing<Node>>? }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("real/main.pkl"),
+        "import \"lib.pkl\" as L\nn = new L.Node { children { new { new {} } } }\n",
+    )
+    .unwrap();
+    let json = pklr::eval_to_json(&dir.join("link/main.pkl")).unwrap();
+    assert_eq!(json["n"]["children"][0][0]["s"], "d");
+}

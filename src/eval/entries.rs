@@ -597,6 +597,9 @@ impl Evaluator {
             );
             Arc::new(receiver)
         });
+        if receiver_members.is_some() {
+            child_scope.set(RECEIVER_THIS, Value::Bool(true));
+        }
         let this_aliases = Vec::<Name>::new();
         // With `pkl:ref` in use, `this` of an instance body keeps the class it
         // is an instance of, so a Reference to it is a Reference to that type.
@@ -696,6 +699,7 @@ impl Evaluator {
             resume_from: 0,
             generated: HashSet::default(),
             defined_by_layer: None,
+            retries_done: false,
         };
         self.record_unset_members(&cx, &mut st);
         // First pass: collect locals, class definitions, and type aliases in
@@ -1350,6 +1354,7 @@ impl Evaluator {
                         cx.mapping_entries,
                         Some(&ReceiverMembers {
                             own: &st.all_props,
+                            failed: &st.deferred_members,
                             outer: cx.receiver_members,
                         }),
                     )?;
@@ -1394,6 +1399,7 @@ impl Evaluator {
                         cx.mapping_entries,
                         Some(&ReceiverMembers {
                             own: &st.all_props,
+                            failed: &st.deferred_members,
                             outer: cx.receiver_members,
                         }),
                     )?;
@@ -1422,6 +1428,7 @@ impl Evaluator {
                         cx.mapping_entries,
                         Some(&ReceiverMembers {
                             own: &st.all_props,
+                            failed: &st.deferred_members,
                             outer: cx.receiver_members,
                         }),
                     )?;
@@ -1521,6 +1528,22 @@ impl Evaluator {
             st.failed_properties.push((entry_index, message));
             return Ok(());
         }
+        // Amending a member that failed raises its failure when it is read,
+        // whether the member is this body's or its receiver's.
+        if prop.value.is_none() && prop.body.is_some() {
+            if st.deferred_members.contains_key(&*prop.name) {
+                return Ok(());
+            }
+            if !st.all_props.contains_key(&*prop.name)
+                && let Some(message) = cx
+                    .receiver_members
+                    .and_then(|members| members.failure(&prop.name))
+            {
+                let message = message.to_string();
+                self.defer_class_member(cx, st, prop, message);
+                return Ok(());
+            }
+        }
         // eval_property amends the value bound for the name in the
         // receiver's own scope. A generator body can amend both a
         // member previously generated in this body and one held by
@@ -1613,7 +1636,7 @@ impl Evaluator {
     fn defer_output_error(&mut self, st: &BodyState, result: Result<Value>) -> Result<Value> {
         match result {
             Err(Error::Eval(message))
-                if !st.failed_locals.is_empty()
+                if (!st.failed_locals.is_empty() && !st.retries_done)
                     || !super::failed::is_deferrable_member_failure(&message) =>
             {
                 Err(Error::Eval(message))
@@ -1682,12 +1705,10 @@ impl Evaluator {
         }
         // `["key"] { ... }` amends an entry inherited from the parent
         // (for example when amending an untyped `Mapping`) rather than
-        // replacing it.
-        if let Expr::ObjectBody(body) = val_expr
-            && let Some(existing @ (Value::Object(..) | Value::List(_))) = st
-                .map
-                .get(&storage_key)
-                .or_else(|| {
+        // replacing it. A generator body finds it in its receiver.
+        let inherited = matches!(val_expr, Expr::ObjectBody(_))
+            .then(|| {
+                st.map.get(&storage_key).or_else(|| {
                     cx.receiver_members.and_then(|members| {
                         if cx.mapping_entries {
                             equivalent_mapping_key(members.own, &key_str)
@@ -1703,8 +1724,13 @@ impl Evaluator {
                         }
                     })
                 })
-                .cloned()
+            })
+            .flatten()
+            .cloned();
+        if let Expr::ObjectBody(body) = val_expr
+            && let Some(existing @ (Value::Object(..) | Value::List(_))) = &inherited
         {
+            let existing = existing.clone();
             // A listing amendment only takes elements, so a property
             // would otherwise be dropped silently. Reject it as Pkl does.
             if matches!(existing, Value::List(_))
@@ -1739,13 +1765,7 @@ impl Evaluator {
             return Ok(());
         }
         // Amending an inherited entry that failed raises its error.
-        let failed = matches!(val_expr, Expr::ObjectBody(_))
-            .then(|| match st.map.get(&storage_key) {
-                Some(Value::Failed(message)) => Some(message.clone()),
-                _ => None,
-            })
-            .flatten();
-        let val = if let Some(message) = failed {
+        let val = if let Some(Value::Failed(message)) = &inherited {
             Err(Error::Eval(message.to_string()))
         } else if let Some(Value::Object(template_map, Some(src))) = &cx.default_template
             && let Expr::ObjectBody(body) = val_expr
@@ -2183,6 +2203,12 @@ impl Evaluator {
                 }
             }
             if !recovered_entry {
+                // What still waits for a `local` never gets it, so an element
+                // or entry keeps its failure.
+                if !st.retries_done {
+                    st.retries_done = true;
+                    continue;
+                }
                 return Err(Error::Eval(failed_entries[0].1.clone()));
             }
         }
@@ -2423,6 +2449,9 @@ struct BodyState<'a> {
     /// identity. Sharing the set with generators makes direct-before-generator
     /// and generator-before-direct checks symmetric.
     defined_by_layer: Option<HashSet<(usize, Arc<str>)>>,
+    /// Set once no retry can recover another entry: a failure while a `local`
+    /// still waits is then final.
+    retries_done: bool,
 }
 
 /// Whether a body needs its dynamic member names tracked for duplicates: it
@@ -2656,10 +2685,23 @@ pub(super) fn check_member_kinds(
 /// maps are borrowed rather than merged so nested generators copy nothing.
 pub(super) struct ReceiverMembers<'a> {
     own: &'a ObjectMap,
+    failed: &'a IndexMap<Name, PoisonedMember>,
     outer: Option<&'a ReceiverMembers<'a>>,
 }
 
 impl ReceiverMembers<'_> {
+    /// The failure of `name`, when it is a member that failed rather than one
+    /// holding a value.
+    fn failure(&self, name: &str) -> Option<&str> {
+        if self.own.contains_key(name) {
+            return None;
+        }
+        match self.failed.get(name) {
+            Some(member) => Some(&member.message),
+            None => self.outer.and_then(|outer| outer.failure(name)),
+        }
+    }
+
     fn get(&self, name: &str) -> Option<&Value> {
         self.own
             .get(name)
