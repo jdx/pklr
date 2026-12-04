@@ -1710,6 +1710,13 @@ impl Evaluator {
         }
     }
 
+    /// Whether a body being evaluated declares a member `name`.
+    pub(super) fn is_open_member(&self, name: &str) -> bool {
+        self.open_bodies
+            .iter()
+            .any(|body| super::mapping::declares_property(body, name))
+    }
+
     /// Whether what `message` says was not found can never be bound: it names
     /// a property or method that no body around the one being evaluated
     /// declares. Such a body may bind it later and evaluate this one again.

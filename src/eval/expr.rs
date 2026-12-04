@@ -566,7 +566,7 @@ impl Evaluator {
                 body_scope.set("super", Value::Object(Arc::default(), None));
                 self.eval_entries(entries, &body_scope, depth + 1)
             }
-            Expr::Field(obj_expr, field) => {
+            Expr::Field(obj_expr, field) | Expr::NullSafeField(obj_expr, field) => {
                 if matches!(obj_expr.as_ref(), Expr::Ident(name) if name == "super") {
                     let value = self.eval_super_member(field, scope, depth + 1, true)?;
                     if let Some(Value::Object(_, source)) = scope.get("super") {
@@ -575,9 +575,13 @@ impl Evaluator {
                     return Ok(value);
                 }
                 let obj = self.eval_field_base(obj_expr, field, scope, depth)?;
+                // `?.` differs from `.` only in skipping a null receiver.
+                if matches!(expr, Expr::NullSafeField(..)) && is_null_value(&obj) {
+                    return Ok(Value::Null);
+                }
                 self.raise_failed_members(&obj, field)?;
                 // Not behind `failed_seen`: a hidden member sets no flag.
-                if let Some(message) = failed_this_member(obj_expr, &obj, field, scope, false) {
+                if let Some(message) = failed_this_member(obj_expr, &obj, field, scope) {
                     return Err(Error::Eval(message));
                 }
                 if let Value::Object(_, Some(source)) = &obj
@@ -605,8 +609,29 @@ impl Evaluator {
                 {
                     return result;
                 }
+                // An object that is still being built has no source yet; it is
+                // not a `Map`, and its members may still be coming.
+                let pending = matches!(obj, Value::Object(_, None))
+                    && (is_this_expr(obj_expr, scope)
+                        || matches!(obj_expr.as_ref(), Expr::Ident(name)
+                            if name == "module" || name == "outer"));
+                // The keys of a `Mapping` are not properties.
+                if let Value::Object(_, Some(source)) = &obj
+                    && source.kind == ObjectKind::Mapping
+                    && let Some(message) = mapping_property_error(field)
+                {
+                    return Err(Error::Eval(message));
+                }
                 // Built-in properties
                 match (&obj, field.as_str()) {
+                    // A `Dynamic`, a class instance and a module have only
+                    // their own members.
+                    (
+                        Value::Object(_, source),
+                        "length" | "isEmpty" | "isNotEmpty" | "keys" | "values" | "entries",
+                    ) if (pending
+                        && (scope.poison_of(field).is_some() || self.is_open_member(field)))
+                        || source.as_deref().is_some_and(is_plain_object) => {}
                     (Value::Object(..), "simpleName") if class_simple_name(&obj).is_some() => {
                         return Ok(class_simple_name(&obj).unwrap());
                     }
@@ -625,7 +650,7 @@ impl Evaluator {
                     }
                     (Value::Object(map, _), "length") => return Ok(Value::Int(map.len() as i64)),
                     (Value::Object(map, _), "isEmpty") => return Ok(Value::Bool(map.is_empty())),
-                    (Value::Object(map, None), "isNotEmpty") => {
+                    (Value::Object(map, _), "isNotEmpty") => {
                         return Ok(Value::Bool(!map.is_empty()));
                     }
                     (Value::Object(map, _), "keys") => {
@@ -705,67 +730,6 @@ impl Evaluator {
                                 )
                             })?;
                         self.warn_if_deprecated_access(source, field);
-                        Ok(val)
-                    }
-                    _ => Err(Error::Eval(format!(
-                        "cannot access field '{field}' on {}",
-                        value_type_name(&obj)
-                    ))),
-                }
-            }
-            Expr::NullSafeField(obj_expr, field) => {
-                let obj = self.eval_field_base(obj_expr, field, scope, depth)?;
-                self.raise_failed_members(&obj, field)?;
-                // `?.` skips a null receiver, not a member that failed.
-                if let Some(message) = failed_this_member(obj_expr, &obj, field, scope, true) {
-                    return Err(Error::Eval(message));
-                }
-                // A member of `this` that is not bound yet is read as `.`
-                // reads it, so that the read waits for the member.
-                if is_unbound_this_member(obj_expr, &obj, field, scope) {
-                    let read = Expr::Field(obj_expr.clone(), field.clone());
-                    return self.eval_expr(&read, scope, depth + 1);
-                }
-                match &obj {
-                    Value::Null => Ok(Value::Null),
-                    Value::Object(_, Some(source)) if source.kind == ObjectKind::Reference => {
-                        self.reference_member(&obj, field, scope)
-                    }
-                    Value::Object(..)
-                        if field == "simpleName" && class_simple_name(&obj).is_some() =>
-                    {
-                        Ok(class_simple_name(&obj).unwrap())
-                    }
-                    _ if self.stdlib_property(&obj, field).is_some() => {
-                        self.stdlib_property(&obj, field).unwrap()
-                    }
-                    Value::Object(map, Some(source))
-                        if source.type_identity.as_deref() == Some("pkl:base#Resource")
-                            && matches!(
-                                field.as_str(),
-                                "bytes" | "md5" | "sha1" | "sha256" | "sha256Int"
-                            ) =>
-                    {
-                        match stdlib::resource_property(map, field) {
-                            Some(result) => result,
-                            None => Ok(Value::Null),
-                        }
-                    }
-                    Value::List(items) => null_safe_list_member(&obj, items, field),
-                    Value::Object(map, source) => {
-                        if let Some(message) = member_read_error(source.as_deref(), field) {
-                            return Err(Error::Eval(message));
-                        }
-                        if !map.contains_key(field.as_str())
-                            && let Some(message) =
-                                missing_member_error(source, obj_expr, field, scope)
-                        {
-                            return Err(Error::Eval(message));
-                        }
-                        let val = map.get(field.as_str()).cloned().unwrap_or(Value::Null);
-                        if !is_null_value(&val) {
-                            self.warn_if_deprecated_access(source, field);
-                        }
                         Ok(val)
                     }
                     _ => Err(Error::Eval(format!(
@@ -1545,20 +1509,26 @@ fn alias_over_class(name: &str, value: &Value, scope: &Scope) -> Option<Value> {
         .flatten()
 }
 
-/// `list?.name` on a non-null list, set or listing.
-#[inline(never)]
-fn null_safe_list_member(list: &Value, items: &ListValue, name: &str) -> Result<Value> {
-    if items.kind() == ListKind::Dynamic {
-        return Err(Error::Eval(format!(
-            "Cannot find property `{name}` in object of type `Dynamic`."
-        )));
-    }
-    list_property(list, items, name).unwrap_or_else(|| {
-        Err(Error::Eval(format!(
-            "cannot access field '{name}' on {}",
-            value_type_name(list)
-        )))
-    })
+/// Whether an object is certainly a `Dynamic`, a class instance or a module,
+/// which have no properties of a collection.
+fn is_plain_object(source: &ObjectSource) -> bool {
+    source.kind == ObjectKind::Dynamic
+        || source.is_module
+        || (source.kind == ObjectKind::Object
+            && source
+                .type_identity
+                .as_deref()
+                .is_some_and(|identity| !identity.starts_with("pkl:")))
+}
+
+/// The failure of reading `field` as a property of a `Mapping`, unless it is
+/// one a `Mapping` has.
+fn mapping_property_error(field: &str) -> Option<String> {
+    let known = matches!(
+        field,
+        "length" | "isEmpty" | "isNotEmpty" | "keys" | "default"
+    );
+    (!known).then(|| format!("Cannot find property `{field}` in object of type `Mapping`."))
 }
 
 /// A built-in property of a list, set or listing, or `None` when `name` is not
@@ -1647,18 +1617,6 @@ fn class_property_error(source: Option<&ObjectSource>, field: &str) -> Option<St
     ))
 }
 
-/// Whether `base` is `this`, or a local alias of it, and `this` holds no
-/// `field`. A failed `local` of that name is not such a member.
-#[inline(never)]
-fn is_unbound_this_member(base: &Expr, this: &Value, field: &str, scope: &Scope) -> bool {
-    matches!(this, Value::Object(members, _) if !members.contains_key(field))
-        && is_this_expr(base, scope)
-        // A member that is waiting is poisoned as an undefined name.
-        && scope
-            .poison_of(field)
-            .is_none_or(|message| message.starts_with("undefined variable"))
-}
-
 /// The branch local a `let` binds, where it was made from one.
 fn deferred_local(value: &Expr) -> Option<&Expr> {
     match value {
@@ -1678,16 +1636,10 @@ fn is_this_expr(expr: &Expr, scope: &Scope) -> bool {
 
 /// The failure of `this.field`, or of `field` read through a local alias of
 /// `this`, inside the body that declares `field`: a member that failed is not
-/// in the object, but its failure is kept in the scope. With `members_only`,
-/// only a failure recorded as a member's counts, not that of a `local`.
+/// in the object, but its failure is kept in the scope. A failed `local` of
+/// that name is not a member.
 #[inline(never)]
-fn failed_this_member(
-    base: &Expr,
-    object: &Value,
-    field: &str,
-    scope: &Scope,
-    members_only: bool,
-) -> Option<String> {
+fn failed_this_member(base: &Expr, object: &Value, field: &str, scope: &Scope) -> Option<String> {
     let Expr::Ident(name) = base else {
         return None;
     };
@@ -1697,14 +1649,7 @@ fn failed_this_member(
     if members.contains_key(field) {
         return None;
     }
-    let of = |level: &Scope| {
-        let failure = if members_only {
-            level.this_failure(field)
-        } else {
-            level.this_member_poison(field)
-        };
-        failure.map(str::to_string)
-    };
+    let of = |level: &Scope| level.this_failure(field).map(str::to_string);
     let message = if &**name == "this" {
         of(scope)
     } else {

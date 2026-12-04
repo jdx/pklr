@@ -11,7 +11,7 @@ pub(super) type FxIndexMap<K, V> = IndexMap<K, V, FxBuildHasher>;
 pub(super) type Name = Arc<str>;
 
 /// Hidden binding beside a `this`: an object of the messages that reading its
-/// members raises (see `Scope::this_member_poison`).
+/// members raises (see `Scope::this_failure`).
 pub(super) const THIS_FAILURES: &str = "\0pklr:this-failures";
 /// Prefix of the binding a lambda keeps with a captured alias of `this`: the
 /// failed members of the object the alias names.
@@ -459,20 +459,6 @@ impl Scope {
         })
     }
 
-    /// The error of member `name` of the object `this` names here: a failure
-    /// recorded no further out than the body that binds `this`.
-    pub(super) fn this_member_poison(&self, name: &str) -> Option<&str> {
-        self.poisoned.get(name).map(String::as_str).or_else(|| {
-            if self.recorded_this_failure(name).is_some() {
-                self.recorded_this_failure(name)
-            } else if self.vars.contains_key("this") {
-                None
-            } else {
-                self.parent.as_ref()?.this_member_poison(name)
-            }
-        })
-    }
-
     /// The failure this level records for `this.name`: of a member no body
     /// supplies, or of one that had failed when a lambda captured `this`.
     fn recorded_this_failure(&self, name: &str) -> Option<&str> {
@@ -493,8 +479,9 @@ impl Scope {
         }
     }
 
-    /// Like `this_member_poison`, but only of failures recorded as those of a
-    /// member of `this`: a failed `local` is poisoned too, and is no member.
+    /// The error of member `name` of the object `this` names here: a failure
+    /// recorded no further out than the body that binds `this`. A failed `local`
+    /// is poisoned too, but is no member.
     pub(super) fn this_failure(&self, name: &str) -> Option<&str> {
         self.recorded_this_failure(name).or_else(|| {
             if self.vars.contains_key("this") {

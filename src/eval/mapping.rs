@@ -1666,7 +1666,7 @@ fn reads_mapping_default(expr: &Expr) -> bool {
 
 /// Whether a body declares a non-local property `name`, directly or in a
 /// `when` or `for` generator.
-fn declares_property(entries: &[Entry], name: &str) -> bool {
+pub(super) fn declares_property(entries: &[Entry], name: &str) -> bool {
     entries.iter().any(|entry| match entry {
         Entry::Property(prop) => {
             prop.name.as_ref() == name && !has_modifier(&prop.modifiers, Modifier::Local)

@@ -2954,17 +2954,51 @@ pub(super) fn undefined_property_message(name: &str) -> String {
 /// of string literals) are recognised, so a type this cannot resolve is never
 /// reported as lacking one.
 pub(super) fn type_lacks_default(ty: &crate::parser::TypeExpr, scope: &Scope) -> bool {
+    lacks_default(ty, scope, 0)
+}
+
+/// [`type_lacks_default`], having followed `aliases` type aliases.
+fn lacks_default(ty: &crate::parser::TypeExpr, scope: &Scope, aliases: usize) -> bool {
     use crate::parser::TypeExpr;
-    fn primitive(name: &str, scope: &Scope) -> bool {
-        matches!(name, "String" | "Int" | "Float" | "Number" | "Boolean")
-            && alias_of(scope, name).is_none()
-            && !names_user_class(name, scope)
-    }
+    // The bound stops an alias that names itself.
+    let primitive = |name: &str| match alias_of(scope, name) {
+        Some(alias) => aliases < 16 && lacks_default(alias, scope, aliases + 1),
+        None => {
+            matches!(
+                name,
+                "String"
+                    | "Boolean"
+                    | "Int"
+                    | "Int8"
+                    | "Int16"
+                    | "Int32"
+                    | "UInt"
+                    | "UInt8"
+                    | "UInt16"
+                    | "UInt32"
+                    | "Float"
+                    | "Number"
+                    | "Duration"
+                    | "DataSize"
+                    | "Pair"
+                    | "Regex"
+                    | "Any"
+            ) && !names_user_class(name, scope)
+        }
+    };
     match ty {
-        TypeExpr::Named(name) => primitive(name, scope),
-        TypeExpr::Constrained(name, _, BaseForm::Text) => primitive(name, scope),
-        // A union without a `*` alternative has no default.
-        TypeExpr::Union(variants) => !variants.iter().any(is_default_type),
+        TypeExpr::Named(name) => primitive(name),
+        TypeExpr::Constrained(name, _, BaseForm::Text) => primitive(name),
+        // A union without a `*` alternative has no default, and neither has
+        // one that marks a plain primitive.
+        TypeExpr::Union(variants) => match variants.iter().find(|variant| is_default_type(variant))
+        {
+            Some(TypeExpr::Named(name) | TypeExpr::Constrained(name, _, BaseForm::Text)) => {
+                primitive(name.trim_start_matches('*'))
+            }
+            Some(_) => false,
+            None => true,
+        },
         _ => false,
     }
 }

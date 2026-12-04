@@ -1514,14 +1514,48 @@ fn union_without_selected_default_fails() {
 
 #[test]
 fn selected_union_member_without_implicit_value_stays_undefined() {
-    let json = eval(
-        r#"
-optional: *String | Int
-provided: *String | Int = "value"
-"#,
+    let error = eval_fails("optional: *String | Int\n");
+    assert!(
+        error.contains("Tried to read property `optional` but its value is undefined."),
+        "{error}"
     );
-    assert!(json.get("optional").is_none());
+    let json = eval("provided: *String | Int = \"value\"\n");
     assert_eq!(json["provided"], "value");
+}
+
+#[test]
+fn reads_that_pkl_rejects_fail() {
+    for (src, message) in [
+        (
+            "d = new Dynamic { a = 1 }\ny = d?.missing\n",
+            "`missing` in object of type `Dynamic`",
+        ),
+        (
+            "d = new Dynamic { a = 1 }\ny = d.keys\n",
+            "`keys` in object of type `Dynamic`",
+        ),
+        (
+            "class C { a = 1 }\ny = new C {}.isEmpty\n",
+            "Cannot find property `isEmpty`",
+        ),
+        (
+            "m = new Mapping { [\"a\"] = 1 }\ny = m.a\n",
+            "`a` in object of type `Mapping`",
+        ),
+        (
+            "m = new Mapping { [\"a\"] = 1 }\ny = m?.values\n",
+            "`values` in object of type `Mapping`",
+        ),
+    ] {
+        let error = eval_fails(src);
+        assert!(error.contains(message), "{src}{error}");
+    }
+}
+
+#[test]
+fn declared_members_named_like_collection_properties_are_read() {
+    let src = "local d = new Dynamic { b = this?.length; length = 7; keys = 6 }\ny = List(d.b, d.length, d.keys)\n";
+    assert_eq!(eval(src)["y"], serde_json::json!([7, 7, 6]));
 }
 
 #[test]
@@ -4194,9 +4228,10 @@ fn failed_module_local_is_not_a_member_of_module() {
     // even in a module whose classes are refreshed.
     let src =
         "class C { v = module.expected }\nlocal x = throw(\"boom\")\nconst expected = \"b\"\n";
-    let val = eval(&format!("{src}result = module?.x\nself = this?.x\n"));
-    assert_eq!(val["result"], serde_json::Value::Null);
-    assert_eq!(val["self"], serde_json::Value::Null);
+    for read in ["module?.x", "this?.x"] {
+        let err = eval_fails(&format!("{src}result = {read}\n"));
+        assert!(err.contains("Cannot find property `x`"), "{read}: {err}");
+    }
     for read in ["module[\"x\"]", "this[\"x\"]"] {
         let err = eval_fails(&format!("{src}result = {read}\n"));
         assert!(err.contains("Cannot find key `\"x\"`"), "{read}: {err}");
@@ -8915,12 +8950,14 @@ fn a_this_alias_reads_the_failures_of_the_object_it_names() {
         let error = eval_fails(&src);
         assert!(error.contains("boom"), "{src}{error}");
     }
-    // A member that failed in a nested body is not the outer object's.
+    // A member that failed in a nested body is not the outer object's, which
+    // has no such property.
     for read in ["t?.a", "f.apply()"] {
         let src = format!(
             "local d = new Dynamic {{ local t = this; x = 1; child {{ a = throw(\"boom\"); f = () -> t?.a; b = {read} }} }}\ny = d.child.b ?? 2\n"
         );
-        assert_eq!(eval(&src)["y"], serde_json::json!(2), "{src}");
+        let error = eval_fails(&src);
+        assert!(error.contains("Cannot find property `a`"), "{src}{error}");
     }
 }
 
