@@ -9493,3 +9493,15 @@ fn an_unread_mapping_value_body_does_not_fail_the_mapping() {
         assert!(eval_fails(&read).contains("boom"), "{read}");
     }
 }
+
+#[test]
+fn emptiness_checks_read_no_values() {
+    // Verified against pkl 0.33.1.
+    let src = "local m = new Mapping { [\"bad\"] = throw(\"boom\") }\n\
+               local l = new Listing { throw(\"boom\") }\n\
+               a = m.isNotEmpty\nb = m.isEmpty\nc = l.isNotEmpty\n";
+    assert_eq!(
+        eval(src),
+        serde_json::json!({"a": true, "b": false, "c": true})
+    );
+}
