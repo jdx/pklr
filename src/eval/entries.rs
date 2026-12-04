@@ -1292,6 +1292,10 @@ impl Evaluator {
                             m.iter().map(|(k, v)| (k.clone(), v.clone())),
                             cx.mapping_entries,
                         );
+                        // A spread value replaces one that failed.
+                        for name in m.keys() {
+                            st.deferred_members.shift_remove(name);
+                        }
                         extend_object_entries(&mut st.map, &m, cx.mapping_entries);
                         st.member_entry_indices
                             .extend(m.keys().cloned().map(|key| (key, entry_index)));
@@ -1572,10 +1576,10 @@ impl Evaluator {
             // Pkl evaluates a class member only when it is read, so a class
             // or an instance that fails to evaluate one keeps the error: an
             // amendment may change what the member reads, or replace it.
-            Err(Error::Eval(message))
-                if self.is_class_body(cx)
-                    && super::failed::is_deferrable_member_failure(&message) =>
-            {
+            Err(Error::Eval(message)) if self.is_class_body(cx) => {
+                let Some(message) = deferrable_failure(st, &message) else {
+                    return Err(Error::Eval(message));
+                };
                 drop(active_scope);
                 self.defer_class_member(cx, st, prop, message);
                 return Ok(());
@@ -1823,6 +1827,8 @@ impl Evaluator {
             cx.mapping_entries,
         );
         for name in m.keys() {
+            // The generated value replaces one that failed.
+            st.deferred_members.shift_remove(name);
             if body_member_is_non_const(body, name) {
                 st.non_const_members.insert(nm(name));
             }
@@ -1970,6 +1976,7 @@ impl Evaluator {
                         };
                         // A hidden sibling is not reported as undefined later,
                         // so an instance's member that read it keeps the error.
+                        self.failed_seen |= hidden && !template;
                         if hidden
                             && !template
                             && let Entry::Property(prop) = &cx.entries[entry_index]
@@ -1990,7 +1997,7 @@ impl Evaluator {
                 if self.is_class_body(cx) {
                     for (entry_index, message) in std::mem::take(&mut st.failed_properties) {
                         if let Entry::Property(prop) = &cx.entries[entry_index]
-                            && super::failed::is_deferrable_member_failure(&message)
+                            && let Some(message) = deferrable_failure(st, &message)
                         {
                             self.defer_class_member(cx, st, prop, message);
                         } else {
@@ -2112,6 +2119,19 @@ impl Evaluator {
         }
         Ok(())
     }
+}
+
+/// The failure a class member keeps for `message`, or `None` to raise it now.
+/// `this` lacks a member that failed, so reading it there is that failure.
+fn deferrable_failure(st: &BodyState, message: &str) -> Option<String> {
+    if let Some((name, _)) = message
+        .strip_prefix("Cannot find property `")
+        .and_then(|rest| rest.split_once("` in object of type"))
+        && let Some(failed) = st.deferred_members.get(name)
+    {
+        return Some(failed.message.clone());
+    }
+    super::failed::is_deferrable_member_failure(message).then(|| message.to_string())
 }
 
 /// A local lambda of a body, bound again once the body's properties are:

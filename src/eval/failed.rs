@@ -189,6 +189,19 @@ pub(super) fn same_storage(a: &Value, b: &Value) -> bool {
     }
 }
 
+/// Whether two objects are the same, down to the members that failed. Pkl
+/// finds them equal.
+pub(super) fn fail_alike(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Object(_, Some(a_source)), Value::Object(_, Some(b_source))) => {
+            a_source.poisoned_members.is_some()
+                && a_source.poisoned_members == b_source.poisoned_members
+                && values_eq(a, b)
+        }
+        _ => false,
+    }
+}
+
 /// The first failed member anywhere inside `value`. A collection met again
 /// through another path is not walked twice.
 fn deep_failed<'v>(value: &'v Value, depth: usize, seen: &mut HashSet<usize>) -> Option<&'v str> {

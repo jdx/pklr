@@ -774,7 +774,13 @@ impl Evaluator {
                 .iter()
                 .filter(|(name, _)| {
                     !map.contains_key(&***name)
-                        && !overlay_assigned_properties.contains(name.as_ref())
+                        // A `local` of the same name overrides nothing.
+                        && !overlay_entries.iter().any(|entry| {
+                            matches!(entry, Entry::Property(prop)
+                                if prop.name == **name
+                                    && (prop.value.is_some() || prop.body.is_some())
+                                    && !has_modifier(&prop.modifiers, Modifier::Local))
+                        })
                 })
                 .collect();
             if !kept.is_empty() {

@@ -1,6 +1,8 @@
 //! A class member that fails to evaluate is an error only when it is read, as
 //! in pkl: an amendment may change what it reads first.
 
+#![cfg(feature = "native-io")]
+
 use serde_json::json;
 
 fn eval(src: &str) -> pklr::Result<serde_json::Value> {
@@ -140,6 +142,7 @@ open class A { n = 1; check = "a" }
 class B extends A {
   check = if (n == 1) throw("b") else "b\(n)"
   quoted = "<\(check)>"
+  through = this.check
 }
 y = new B { n = 2 }
 "#,
@@ -147,7 +150,7 @@ y = new B { n = 2 }
     .unwrap();
     assert_eq!(
         value,
-        json!({"y": {"n": 2, "check": "b2", "quoted": "<b2>"}})
+        json!({"y": {"n": 2, "check": "b2", "quoted": "<b2>", "through": "b2"}})
     );
 }
 
@@ -163,4 +166,73 @@ c = s.toUpperCase() ?? throw("no")
     )
     .unwrap();
     assert_eq!(value, json!({"a": "ok", "b": "ok", "c": "OK"}));
+}
+
+#[test]
+fn comparing_collections_reads_their_members() {
+    for read in [
+        "a == b",
+        "a != b",
+        "Set(new S {}).length",
+        "new S {} == new S { scheme = \"ok\" }",
+    ] {
+        assert_fails(
+            &format!(
+                "{THROWS}local a = List(new S {{}})\nlocal b = List(new S {{ scheme = \"ok\" }})\ny = {read}\n"
+            ),
+            "set scheme",
+        );
+    }
+    let value = eval(&format!("{THROWS}local a = List(new S {{}})\ny = a == a\n")).unwrap();
+    assert_eq!(value, json!({"y": true}));
+}
+
+#[test]
+fn instances_that_fail_alike_are_equal() {
+    for src in [
+        format!("{THROWS}y = new S {{}} == new S {{}}\n"),
+        "class S { hidden m: String; check = m }\ny = new S {} == new S {}\n".to_string(),
+    ] {
+        assert_eq!(eval(&src).unwrap(), json!({"y": true}), "{src}");
+    }
+}
+
+#[test]
+fn comparing_reads_an_undefined_hidden_property() {
+    for read in ["new S {} == new S { m = \"a\" }", "Set(new S {}).length"] {
+        assert_fails(
+            &format!("class S {{ hidden m: String; check = m }}\ny = {read}\n"),
+            "Tried to read property `m` but its value is undefined.",
+        );
+    }
+}
+
+#[test]
+fn printing_a_class_reads_no_member() {
+    let value =
+        eval("class S { check = throw(\"boom\") }\ny = S.toString().endsWith(\"S\")\n").unwrap();
+    assert_eq!(value, json!({"y": true}));
+}
+
+#[test]
+fn a_local_does_not_replace_a_failed_member() {
+    assert_fails(
+        "class S { check = throw(\"boom\") }\nlocal x = new S {}\ny = (x.toDynamic()) { local check = \"ok\" }\n",
+        "boom",
+    );
+}
+
+#[test]
+fn spread_and_generated_values_replace_a_failed_member() {
+    for body in [
+        "...new Dynamic { check = \"ok\" }",
+        "when (true) { check = \"ok\" }",
+        "when (true) { local q = \"ok\"; check = q }",
+    ] {
+        let value = eval(&format!(
+            "class S {{ check = throw(\"boom\") }}\nlocal x = new S {{ {body} }}\ny = x.check\n"
+        ))
+        .unwrap();
+        assert_eq!(value, json!({"y": "ok"}), "{body}");
+    }
 }

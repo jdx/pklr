@@ -1,6 +1,5 @@
 //! Evaluating expressions.
 
-use super::members::has_rendered_poisoned_members;
 use super::*;
 
 impl Evaluator {
@@ -8,7 +7,10 @@ impl Evaluator {
     /// expressions evaluated, are answered here without allocating the boxed
     /// future that a recursive evaluation needs.
     pub(super) fn eval_expr(&mut self, expr: &Expr, scope: &Scope, depth: usize) -> Result<Value> {
+        // Comparing values that hold a failed member can raise it, which
+        // only the evaluator does.
         if depth <= self.max_depth
+            && !(self.failed_seen && matches!(expr, Expr::Binop(..)))
             && let Some(result) = eval_simple_expr(expr, scope, depth, self.max_depth)
         {
             return result;
@@ -1070,7 +1072,11 @@ impl Evaluator {
         }
         let r = self.eval_expr(right, scope, depth + 1)?;
         // Comparing two objects reads all their members.
-        if matches!(op, BinOp::Eq | BinOp::Ne) {
+        // A value equals itself without reading any.
+        if matches!(op, BinOp::Eq | BinOp::Ne)
+            && !super::failed::same_storage(&l, &r)
+            && !super::failed::fail_alike(&l, &r)
+        {
             self.raise_deep_failed(&l)?;
             self.raise_deep_failed(&r)?;
         }
@@ -1179,12 +1185,6 @@ pub(super) fn eval_simple_expr(
                 Ok(r) => r,
                 Err(error) => return Some(Err(error)),
             };
-            // The evaluator raises the error of a failed member being compared.
-            if matches!(op, BinOp::Eq | BinOp::Ne)
-                && (has_rendered_poisoned_members(&l) || has_rendered_poisoned_members(&r))
-            {
-                return None;
-            }
             apply_binop(*op, l, r)
         }
         _ => return None,

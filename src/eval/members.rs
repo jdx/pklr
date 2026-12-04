@@ -388,12 +388,6 @@ pub(super) fn rendered_poisoned_members(
         .filter(|(_, member)| member.rendered)
 }
 
-/// Whether `value` is an object with a member that failed and that it outputs.
-pub(super) fn has_rendered_poisoned_members(value: &Value) -> bool {
-    matches!(value, Value::Object(_, source)
-        if rendered_poisoned_members(source.as_deref()).next().is_some())
-}
-
 /// Return a deferred member error when that exact member is read.
 pub(super) fn poisoned_member_error(source: Option<&ObjectSource>, field: &str) -> Option<String> {
     source
