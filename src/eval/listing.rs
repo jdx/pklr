@@ -170,9 +170,9 @@ impl Evaluator {
         if super::entries_mention(entries, "outer") {
             let mut with_outer = scope.child();
             super::entries::bind_outer(&mut with_outer, scope, entries, &[]);
-            return self.eval_listing_inner(entries, &with_outer, depth, items, elem_class);
+            return self.eval_listing_inner(entries, &with_outer, depth, items, elem_class, None);
         }
-        self.eval_listing_inner(entries, scope, depth, items, elem_class)
+        self.eval_listing_inner(entries, scope, depth, items, elem_class, None)
     }
 
     fn eval_listing_inner(
@@ -182,6 +182,7 @@ impl Evaluator {
         depth: usize,
         items: &mut Vec<Value>,
         elem_class: Option<&Arc<Value>>,
+        enclosing: Option<&mut Vec<(usize, Expr, Scope)>>,
     ) -> Result<()> {
         let mut listing_scope = scope.open_body();
         // The listing's `default`, which an untyped `new { ... }` element
@@ -219,7 +220,29 @@ impl Evaluator {
                 .count();
         // Elements that read through `this` one still to come.
         let mut waiting: Vec<(usize, Expr, Scope)> = Vec::new();
-        for entry in entries {
+        // A generator body's enclosing one may still add what an element reads.
+        let may_add = enclosing.is_some() || entries_may_add(entries);
+        // The elements this body replaces, by the entry that does: until it
+        // has, `this` does not have them.
+        let mut replaced: Vec<(usize, usize)> = Vec::new();
+        // Their indexes, kept so each runs once.
+        let mut indexes = std::collections::HashMap::new();
+        if reads_this {
+            for (at, entry) in entries.iter().enumerate() {
+                if let Entry::DynProperty(index, _) = entry
+                    && let Ok(index) =
+                        self.eval_expr(index, &listing_scope.header_for(index), depth + 1)
+                {
+                    if let Value::Int(index) = index
+                        && let Ok(index) = usize::try_from(index)
+                    {
+                        replaced.push((at, index));
+                    }
+                    indexes.insert(at, index);
+                }
+            }
+        }
+        for (at, entry) in entries.iter().enumerate() {
             if reads_this && matches!(entry, Entry::Elem(_) | Entry::DynProperty(..)) {
                 let mut snapshot = items.clone();
                 // Elements still to come, so `this` has about its final length.
@@ -227,6 +250,11 @@ impl Evaluator {
                     total_len.max(items.len()),
                     Value::Failed(PENDING_ELEMENT.into()),
                 );
+                for &(entry, index) in &replaced {
+                    if entry >= at && index < items.len() {
+                        snapshot[index] = Value::Failed(PENDING_ELEMENT.into());
+                    }
+                }
                 listing_scope.set("this", Value::List(ListValue::new(this_kind, snapshot)));
                 // Reading a placeholder raises.
                 self.failed_seen = true;
@@ -253,7 +281,7 @@ impl Evaluator {
                     });
                     let rewritten = element;
                     let element = self.eval_expr(&rewritten, &listing_scope, depth + 1);
-                    if reads_this && is_pending_element(&element, entries_may_add(entries)) {
+                    if reads_this && is_pending_element(&element, may_add) {
                         waiting.push((items.len(), rewritten, listing_scope.clone()));
                         items.push(Value::Failed(PENDING_ELEMENT.into()));
                     } else {
@@ -263,7 +291,7 @@ impl Evaluator {
                 Entry::Elem(expr) => {
                     let (expr, elem_scope) = typed_listing_elem(expr, &listing_scope, elem_class);
                     let element = self.eval_expr(&expr, &elem_scope, depth + 1);
-                    if reads_this && is_pending_element(&element, entries_may_add(entries)) {
+                    if reads_this && is_pending_element(&element, may_add) {
                         waiting.push((items.len(), expr, elem_scope));
                         items.push(Value::Failed(PENDING_ELEMENT.into()));
                     } else {
@@ -271,8 +299,12 @@ impl Evaluator {
                     }
                 }
                 Entry::DynProperty(index, value) => {
-                    let index =
-                        self.eval_expr(index, &listing_scope.header_for(index), depth + 1)?;
+                    let index = match indexes.remove(&at) {
+                        Some(index) => index,
+                        None => {
+                            self.eval_expr(index, &listing_scope.header_for(index), depth + 1)?
+                        }
+                    };
                     let Value::Int(index) = index else {
                         return Err(Error::Eval(format!(
                             "Expected key of type `Int`, but got type `{}`.",
@@ -306,7 +338,13 @@ impl Evaluator {
                         // declared class too.
                         let (value, elem_scope) =
                             typed_listing_elem(value, &listing_scope, elem_class);
-                        self.eval_expr(&value, &elem_scope, depth + 1)
+                        let element = self.eval_expr(&value, &elem_scope, depth + 1);
+                        if reads_this && is_pending_element(&element, may_add) {
+                            waiting.push((index, value, elem_scope));
+                            items[index] = Value::Failed(PENDING_ELEMENT.into());
+                            continue;
+                        }
+                        element
                     };
                     items[index] = self.defer_member_error(element)?;
                 }
@@ -337,6 +375,7 @@ impl Evaluator {
                             depth + 1,
                             items,
                             elem_class,
+                            Some(&mut waiting),
                         )?;
                     }
                 }
@@ -359,11 +398,17 @@ impl Evaluator {
                             depth + 1,
                             items,
                             elem_class,
+                            Some(&mut waiting),
                         )?;
                     }
                 }
                 _ => {}
             }
+        }
+        // Those of a generator body wait with the body around it.
+        if let Some(enclosing) = enclosing {
+            enclosing.append(&mut waiting);
+            return Ok(());
         }
         // Evaluate them now, until none recovers: what is left reads itself.
         let mut recovered = true;

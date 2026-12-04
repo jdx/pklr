@@ -9616,3 +9616,109 @@ fn retried_entries_keep_their_order_through_this() {
     assert_eq!(out["y"], order);
     assert_eq!(out["z"], order);
 }
+
+#[test]
+fn an_indexed_replacement_waits_for_a_later_element() {
+    let out = eval("local base = new Listing { 0 }\ny = (base) { [0] = this[1]; 5 }\n");
+    assert_eq!(out["y"], serde_json::json!([5, 5]));
+    let out = eval(
+        "local base = new Listing { 0; 1 }\ny = (base) { [0] = this[1] + 1; [1] = this[2]; 5 }\n",
+    );
+    assert_eq!(out["y"], serde_json::json!([6, 5, 5]));
+    assert!(
+        eval_fails("local base = new Listing { 0 }\ny = (base) { [0] = this[0]; 5 }\n")
+            .contains("read before it was evaluated")
+    );
+}
+
+#[test]
+fn the_last_mapping_entry_waits_for_a_waiting_key() {
+    for (body, expected) in [
+        (
+            "[\"a\"] = this[\"c\"]; [\"c\"] = 3; [\"z\"] = this[\"a\"]",
+            serde_json::json!({"a": 3, "c": 3, "z": 3}),
+        ),
+        (
+            "[\"x\"] = this[\"y\"]; [\"y\"] = this[\"z\"]; [\"z\"] = 1; [\"w\"] = this[\"x\"]",
+            serde_json::json!({"x": 1, "y": 1, "z": 1, "w": 1}),
+        ),
+    ] {
+        let out = eval(&format!("y = new Mapping {{ {body} }}\n"));
+        assert_eq!(out["y"], expected, "{body}");
+    }
+    assert!(
+        eval_fails("y = new Mapping { [\"a\"] = this[\"no\"]; [\"b\"] = this[\"a\"] }\n")
+            .contains("Cannot find key")
+    );
+}
+
+#[test]
+fn readers_of_a_waiting_replacement_wait_with_it() {
+    // Verified against pkl 0.33.1.
+    let src = "local m = new Mapping<String, Int> { [\"a\"] = 0 }\n\
+               y = (m) { [\"a\"] = this[\"c\"]; [\"b\"] = this[\"a\"]; [\"c\"] = 2 }\n";
+    assert_eq!(eval(src)["y"], serde_json::json!({"a": 2, "b": 2, "c": 2}));
+    let src = "local m = new Mapping { [\"a\"] = 0; [\"z\"] = 1 }\n\
+               y = (m) { [\"a\"] = this[\"c\"]; [\"b\"] = this[\"a\"] + 1; [\"z\"] = this[\"b\"]; [\"c\"] = 2 }\n";
+    assert_eq!(
+        eval(src)["y"],
+        serde_json::json!({"a": 2, "b": 3, "z": 3, "c": 2})
+    );
+}
+
+#[test]
+fn an_unread_mapping_value_body_does_not_fail_the_mapping() {
+    for (ty, bad, ok) in [
+        (
+            "Mapping<String, Int>",
+            "new { [throw(\"boom\")] = 1 }",
+            "new { [\"b\"] = 2 }",
+        ),
+        ("Listing<Int>", "{ when (throw(\"boom\")) { 1 } }", "{ 2 }"),
+    ] {
+        let src = format!(
+            "local x: Mapping<String, {ty}> = new {{\n  [\"bad\"] {sep}{bad}\n  [\"ok\"] {sep_ok}{ok}\n}}\ny = x.length\n",
+            sep = if bad.starts_with("new") { "= " } else { "" },
+            sep_ok = if ok.starts_with("new") { "= " } else { "" },
+        );
+        assert_eq!(eval(&src)["y"], 2, "{src}");
+        let read = format!("{src}z = x[\"bad\"]\n");
+        assert!(eval_fails(&read).contains("boom"), "{read}");
+    }
+}
+
+#[test]
+fn emptiness_checks_read_no_values() {
+    // Verified against pkl 0.33.1.
+    let src = "local m = new Mapping { [\"bad\"] = throw(\"boom\") }\n\
+               local l = new Listing { throw(\"boom\") }\n\
+               a = m.isNotEmpty\nb = m.isEmpty\nc = l.isNotEmpty\n";
+    assert_eq!(
+        eval(src),
+        serde_json::json!({"a": true, "b": false, "c": true})
+    );
+}
+
+#[test]
+fn a_waiting_generated_element_waits_with_the_enclosing_body() {
+    // Verified against pkl 0.33.1.
+    for body in [
+        "this[2]; when (true) { this[0] }; 5",
+        "this[2]; for (i in List(0)) { this[i] }; 5",
+        "when (true) { this[1] }; 5",
+    ] {
+        let src = format!("y = new Listing {{ {body} }}\n");
+        let y = eval(&src)["y"].clone();
+        assert!(y.as_array().unwrap().iter().all(|v| v == 5), "{src}: {y}");
+    }
+}
+
+#[test]
+fn a_skipped_branch_local_does_not_fail_on_a_missing_property() {
+    // Verified against pkl 0.33.1.
+    let src = "local base = new Dynamic { a = 0 }\n\
+               y = (base) {\n  when (true) {\n    local q = new Dynamic {}.missing\n    a = if (false) q else 3\n  }\n}\n";
+    assert_eq!(eval(src)["y"]["a"], 3);
+    let read = src.replace("if (false) q else 3", "q");
+    assert!(eval_fails(&read).contains("Cannot find property `missing`"));
+}

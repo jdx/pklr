@@ -1202,7 +1202,8 @@ impl Evaluator {
                         });
                         let mut amend_scope = entry_scope.child();
                         amend_scope.set("#parent:value", base);
-                        let val = ev.eval_expr(&amended, &amend_scope, depth + 1)?;
+                        let val = ev.eval_expr(&amended, &amend_scope, depth + 1);
+                        let val = ev.defer_member_error(val)?;
                         map.insert(storage_key, val.into_entry_value());
                         return Ok(());
                     }
@@ -1246,7 +1247,8 @@ impl Evaluator {
                             }
                             other => other,
                         };
-                        let val = ev.eval_value_amendment(base, body, entry_scope, depth)?;
+                        let val = ev.eval_value_amendment(base, body, entry_scope, depth);
+                        let val = ev.defer_member_error(val)?;
                         map.insert(storage_key, val.into_entry_value());
                         return Ok(());
                     }
@@ -1268,7 +1270,8 @@ impl Evaluator {
                     {
                         let ty = crate::parser::parse_type_name(name.trim_start_matches('*'))?;
                         apply_mapping_type_annotation(&mut base, Some(&ty), entry_scope);
-                        let val = ev.eval_value_amendment(base, body, entry_scope, depth)?;
+                        let val = ev.eval_value_amendment(base, body, entry_scope, depth);
+                        let val = ev.defer_member_error(val)?;
                         map.insert(storage_key, val.into_entry_value());
                         return Ok(());
                     }
@@ -1625,14 +1628,16 @@ impl Evaluator {
         // A direct entry may read through `this` a key a later entry writes, so
         // one that does not find it waits for the entries after it, keeping
         // its place.
-        let mut waiting: Vec<(&crate::parser::Entry, usize)> = Vec::new();
-        // Evaluate an entry, undoing it and returning true if it did not find
-        // a key.
+        // Each keeps the inherited value it is replacing, if any: until it
+        // succeeds that key is unread too, so its readers wait with it.
+        type Replaced = Option<(Arc<str>, Value)>;
+        let mut waiting: Vec<(&crate::parser::Entry, usize, Replaced)> = Vec::new();
+        // Evaluate an entry, undoing it if it did not find a key.
         let attempt = |ev: &mut Self,
                        entry: &crate::parser::Entry,
                        map: &mut ObjectMap,
                        defined_keys: &mut HashSet<Arc<str>>|
-         -> Result<Option<String>> {
+         -> Result<Option<Replaced>> {
             let before = (map.clone(), defined_keys.clone());
             let missed = match eval_entry(ev, entry, map, defined_keys) {
                 Err(Error::Eval(message)) if super::entries::missing_key(&message).is_some() => {
@@ -1654,21 +1659,29 @@ impl Evaluator {
                     })
                 }
             };
-            if missed.is_some() {
-                (*map, *defined_keys) = before;
-            }
-            Ok(missed)
+            let Some(message) = missed else {
+                return Ok(None);
+            };
+            let written = defined_keys.difference(&before.1).next().cloned();
+            (*map, *defined_keys) = before;
+            let replaced = written.and_then(|key| {
+                let key = equivalent_mapping_key(map, &key)?;
+                let inherited = map.insert(key.clone(), Value::Failed(message.into()))?;
+                ev.failed_seen = true;
+                Some((key, inherited))
+            });
+            Ok(Some(replaced))
         };
         for (index, entry) in entries.iter().enumerate() {
             // A generator or spread writes other keys too, so it cannot wait.
             let may_wait = bind_mapping_this
                 && matches!(entry, crate::parser::Entry::DynProperty(..))
-                && index + 1 < entries.len()
+                && (index + 1 < entries.len() || !waiting.is_empty())
                 && super::entries::entry_mentions_this(entry);
             if !may_wait {
                 eval_entry(self, entry, map, defined_keys)?;
-            } else if attempt(self, entry, map, defined_keys)?.is_some() {
-                waiting.push((entry, map.len()));
+            } else if let Some(replaced) = attempt(self, entry, map, defined_keys)? {
+                waiting.push((entry, map.len(), replaced));
             }
         }
         // Once none recovers, those left keep their failures.
@@ -1677,11 +1690,16 @@ impl Evaluator {
             let mut recovered = false;
             let mut at = 0;
             while at < waiting.len() {
-                let (entry, position) = waiting[at];
+                let (entry, position, replaced) = &waiting[at];
+                let (entry, position) = (*entry, *position);
+                if let Some((key, inherited)) = replaced {
+                    map.insert(key.clone(), inherited.clone());
+                }
                 let before = map.len();
                 if !retrying {
                     eval_entry(self, entry, map, defined_keys)?;
-                } else if attempt(self, entry, map, defined_keys)?.is_some() {
+                } else if let Some(replaced) = attempt(self, entry, map, defined_keys)? {
+                    waiting[at].2 = replaced;
                     at += 1;
                     continue;
                 }
@@ -1691,7 +1709,7 @@ impl Evaluator {
                     map.move_index(from, (position + offset).min(from));
                 }
                 waiting.remove(at);
-                for (_, later) in &mut waiting[at..] {
+                for (_, later, _) in &mut waiting[at..] {
                     *later += added;
                 }
                 recovered = true;

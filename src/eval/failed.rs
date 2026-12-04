@@ -13,7 +13,7 @@ use super::*;
 /// only when the member is read. The others belong to evaluation as a whole:
 /// a name that a retry may bind later, the recursion limit that moves
 /// evaluation to a larger stack, and cancellation.
-fn is_member_failure(error: &Error) -> bool {
+pub(super) fn is_member_failure(error: &Error) -> bool {
     match error {
         Error::Eval(message) => {
             !message.starts_with("undefined variable")
@@ -95,8 +95,8 @@ impl Evaluator {
     }
 
     /// The error a failed member of `value` raises, for an operation that
-    /// reads every member. `length`, `isEmpty` and the keys of a mapping read
-    /// none.
+    /// reads every member. `length`, `isEmpty`, `isNotEmpty` and the keys of a
+    /// mapping read none.
     pub(super) fn raise_failed_members(&self, value: &Value, member: &str) -> Result<()> {
         if !self.failed_seen {
             return Ok(());
@@ -115,6 +115,7 @@ impl Evaluator {
             member,
             "length"
                 | "isEmpty"
+                | "isNotEmpty"
                 | "keys"
                 | "containsKey"
                 | "getOrNull"

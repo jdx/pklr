@@ -162,7 +162,8 @@ impl Evaluator {
                     }
                 }
                 // So does an object captured through a `local` naming `this`.
-                for name in &refs {
+                let mut by_alias = ObjectMap::default();
+                for name in refs.iter().filter(|_| scope.has_this_aliases()) {
                     if shadows.contains(name) {
                         continue;
                     }
@@ -177,11 +178,11 @@ impl Evaluator {
                     // An alias of the captured `this` stays one in the
                     // lambda, even with no failed member.
                     if captured_before || !failures.is_empty() || scope.alias_is_this(name) {
-                        captured.insert(
-                            nm(format!("{ALIAS_FAILURES}{name}")),
-                            Value::Object(Arc::new(failures), None),
-                        );
+                        by_alias.insert(name.clone(), Value::Object(Arc::new(failures), None));
                     }
+                }
+                if !by_alias.is_empty() {
+                    captured.insert(nm(ALIAS_FAILURES), Value::Object(Arc::new(by_alias), None));
                 }
                 let captured = Arc::new(captured);
                 self.register_lambda_guard(&captured);
@@ -855,10 +856,10 @@ impl Evaluator {
                                 child.mark_this_alias(name.as_str());
                             }
                         }
-                        // A name that does not resolve may yet be bound, so the
-                        // whole read waits for it rather than keeping the error.
+                        // A read of the local raises the error, so a member
+                        // reading one that may yet be bound still waits for it.
                         Err(Error::Eval(message))
-                            if super::failed::is_deferrable_member_failure(&message)
+                            if super::failed::is_member_failure(&Error::Eval(message.clone()))
                                 && !super::failed::is_unresolved_name(&message) =>
                         {
                             child.poison(name.as_str(), message);
