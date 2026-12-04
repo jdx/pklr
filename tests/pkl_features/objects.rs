@@ -9158,3 +9158,10 @@ fn a_spread_reads_every_entry_and_element() {
         assert!(eval_fails(&src).contains("boom"), "{src}");
     }
 }
+
+#[test]
+fn a_null_safe_read_raises_a_member_that_cannot_be_found() {
+    let src = "local o = new Dynamic { a = nope.x; b = this?.a; c = 1 }\ny = o.b\n";
+    assert!(eval_fails(src).contains("nope"));
+    assert_eq!(eval(&src.replace("o.b", "o.c"))["y"], serde_json::json!(1));
+}

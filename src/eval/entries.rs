@@ -1649,7 +1649,8 @@ impl Evaluator {
                     st.child_scope.poison(prop.name.clone(), message.clone());
                 }
                 if !has_modifier(&prop.modifiers, Modifier::Local)
-                    && super::failed::is_deferrable_member_failure(&message)
+                    && (super::failed::is_deferrable_member_failure(&message)
+                        || self.never_binds(cx, &message))
                 {
                     st.child_scope.record_this_failure(&prop.name, &message);
                     forget_receiver_value(cx, st, &prop.name);
@@ -2663,6 +2664,8 @@ fn declares(entries: &[Entry], name: &str) -> bool {
                     .as_ref()
                     .is_some_and(|body| declares(body, name))
         }
+        // What a spread supplies is known only once it is evaluated.
+        Entry::Spread(_) => true,
         _ => false,
     })
 }
