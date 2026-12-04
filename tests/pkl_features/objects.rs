@@ -9739,3 +9739,12 @@ fn a_function_element_sees_the_elements_after_it() {
         assert_eq!(eval(&src)["y"], 5, "{src}");
     }
 }
+
+#[test]
+fn a_reader_of_an_inherited_member_failing_its_check_fails_too() {
+    // Verified against pkl 0.33.1.
+    let src = "class S {\n  check: String = \"a\"\n  count: Int(check == \"a\") = 1\n  dep = count + 1\n}\n\
+               local s = new S { check = 5 }\n";
+    let error = eval_fails(&format!("{src}y = s.dep\n"));
+    assert!(error.contains("Expected value of type"), "{error}");
+}
