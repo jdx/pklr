@@ -597,6 +597,9 @@ impl Evaluator {
             );
             Arc::new(receiver)
         });
+        if receiver_members.is_some() {
+            child_scope.set(RECEIVER_THIS, Value::Bool(true));
+        }
         let this_aliases = Vec::<Name>::new();
         // With `pkl:ref` in use, `this` of an instance body keeps the class it
         // is an instance of, so a Reference to it is a Reference to that type.
@@ -1350,6 +1353,7 @@ impl Evaluator {
                         cx.mapping_entries,
                         Some(&ReceiverMembers {
                             own: &st.all_props,
+                            failed: &st.deferred_members,
                             outer: cx.receiver_members,
                         }),
                     )?;
@@ -1394,6 +1398,7 @@ impl Evaluator {
                         cx.mapping_entries,
                         Some(&ReceiverMembers {
                             own: &st.all_props,
+                            failed: &st.deferred_members,
                             outer: cx.receiver_members,
                         }),
                     )?;
@@ -1422,6 +1427,7 @@ impl Evaluator {
                         cx.mapping_entries,
                         Some(&ReceiverMembers {
                             own: &st.all_props,
+                            failed: &st.deferred_members,
                             outer: cx.receiver_members,
                         }),
                     )?;
@@ -1519,6 +1525,22 @@ impl Evaluator {
         {
             st.failed_properties.push((entry_index, message));
             return Ok(());
+        }
+        // Amending a member that failed raises its failure when it is read,
+        // whether the member is this body's or its receiver's.
+        if prop.value.is_none() && prop.body.is_some() {
+            if st.deferred_members.contains_key(&*prop.name) {
+                return Ok(());
+            }
+            if !st.all_props.contains_key(&*prop.name)
+                && let Some(message) = cx
+                    .receiver_members
+                    .and_then(|members| members.failure(&prop.name))
+            {
+                let message = message.to_string();
+                self.defer_class_member(cx, st, prop, message);
+                return Ok(());
+            }
         }
         // eval_property amends the value bound for the name in the
         // receiver's own scope. A generator body can amend both a
@@ -2628,10 +2650,23 @@ pub(super) fn check_member_kinds(
 /// maps are borrowed rather than merged so nested generators copy nothing.
 pub(super) struct ReceiverMembers<'a> {
     own: &'a ObjectMap,
+    failed: &'a IndexMap<Name, PoisonedMember>,
     outer: Option<&'a ReceiverMembers<'a>>,
 }
 
 impl ReceiverMembers<'_> {
+    /// The failure of `name`, when it is a member that failed rather than one
+    /// holding a value.
+    fn failure(&self, name: &str) -> Option<&str> {
+        if self.own.contains_key(name) {
+            return None;
+        }
+        match self.failed.get(name) {
+            Some(member) => Some(&member.message),
+            None => self.outer.and_then(|outer| outer.failure(name)),
+        }
+    }
+
     fn get(&self, name: &str) -> Option<&Value> {
         self.own
             .get(name)

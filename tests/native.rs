@@ -1657,3 +1657,151 @@ fn a_module_that_amends_a_remote_base_exports_the_types_of_that_base() {
     assert!(evaluator.eval_file(&path).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Native capabilities that hand out temporary directories through a symlink.
+#[cfg(all(unix, feature = "package-zip"))]
+struct LinkedTempDir {
+    native: pklr::NativeCapabilities,
+    dir: PathBuf,
+}
+
+#[cfg(all(unix, feature = "package-zip"))]
+impl EvalCapabilities for LinkedTempDir {
+    fn read_to_string(&mut self, path: &Path) -> pklr::Result<String> {
+        self.native.read_to_string(path)
+    }
+
+    fn read_bytes(&mut self, path: &Path) -> pklr::Result<Vec<u8>> {
+        self.native.read_bytes(path)
+    }
+
+    fn path_exists(&mut self, path: &Path) -> pklr::Result<bool> {
+        self.native.path_exists(path)
+    }
+
+    fn canonicalize(&mut self, path: &Path) -> pklr::Result<PathBuf> {
+        self.native.canonicalize(path)
+    }
+
+    fn extract_zip(&mut self, bytes: Vec<u8>, destination: &Path) -> pklr::Result<()> {
+        self.native.extract_zip(bytes, destination)?;
+        // A link in the package that leads out of it.
+        std::os::unix::fs::symlink("../../other/elsewhere", destination.join("away"))
+            .map_err(|error| pklr::Error::Io(destination.to_path_buf(), error))
+    }
+
+    fn read_env(&mut self, name: &str) -> pklr::Result<Option<String>> {
+        self.native.read_env(name)
+    }
+
+    fn fetch_text(&mut self, url: &str) -> pklr::Result<String> {
+        self.native.fetch_text(url)
+    }
+
+    fn fetch_bytes(&mut self, url: &str) -> pklr::Result<Vec<u8>> {
+        self.native.fetch_bytes(url)
+    }
+
+    fn temp_dir(&mut self, _prefix: &str) -> pklr::Result<PathBuf> {
+        Ok(self.dir.clone())
+    }
+
+    fn glob(&mut self, base: &Path, pattern: &str) -> pklr::Result<Vec<PathBuf>> {
+        self.native.glob(base, pattern)
+    }
+}
+
+/// The `found` property of `nested/Main.pkl` in a package of `entries`,
+/// extracted to `link/pkg` beside an `outside.txt`.
+#[cfg(all(unix, feature = "package-zip"))]
+fn found_in_linked_package(tag: &str, entries: &[(&str, &str)]) -> serde_json::Value {
+    let dir = std::env::temp_dir().join(format!(
+        "pklr_test_native_linked_package_{tag}_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("real/pkg")).unwrap();
+    std::os::unix::fs::symlink("real", dir.join("link")).unwrap();
+    std::fs::write(dir.join("real/outside.txt"), "outside").unwrap();
+    std::fs::create_dir_all(dir.join("other/elsewhere")).unwrap();
+    std::fs::write(
+        dir.join("other/elsewhere/helper.pkl"),
+        "found = read?(\".../outside.txt\")?.text ?? \"bounded\"\n",
+    )
+    .unwrap();
+    let zip = package_zip_entries(entries);
+    let server = common::DelayedServer::start_bytes(
+        move |path| (path == "/pkg@1.0.0.zip").then(|| zip.clone()),
+        std::time::Duration::ZERO,
+    );
+    let mut evaluator = Evaluator::with_capabilities(LinkedTempDir {
+        native: Default::default(),
+        dir: dir.join("link/pkg"),
+    });
+    evaluator.set_http_rewrites(&[format!("https://example.com/={}/", server.base)]);
+
+    let json = evaluator
+        .eval_source(
+            "import \"package://example.com/pkg@1.0.0#/nested/Main.pkl\"\nfound = Main.found\n",
+            Path::new("entry.pkl"),
+        )
+        .unwrap()
+        .to_json();
+
+    let _ = std::fs::remove_dir_all(&dir);
+    json["found"].clone()
+}
+
+#[cfg(all(unix, feature = "package-zip"))]
+#[test]
+fn triple_dot_reads_stay_inside_a_package_extracted_through_a_symlink() {
+    // The triple-dot import loads `helper.pkl` by its resolved path.
+    let found = found_in_linked_package(
+        "bound",
+        &[
+            (
+                "helper.pkl",
+                "found = read?(\".../outside.txt\")?.text ?? \"bounded\"\n",
+            ),
+            (
+                "nested/Main.pkl",
+                "import \".../helper.pkl\"\nfound = helper.found\n",
+            ),
+        ],
+    );
+    assert_eq!(found, "bounded");
+}
+
+#[cfg(all(unix, feature = "package-zip"))]
+#[test]
+fn triple_dot_reads_in_a_package_find_the_nearest_file_past_dot_segments() {
+    let found = found_in_linked_package(
+        "nearest",
+        &[
+            ("value.txt", "far"),
+            ("sub/value.txt", "near"),
+            (
+                "sub/dir/helper.pkl",
+                "found = read(\".../value.txt\").text\n",
+            ),
+            (
+                "nested/Main.pkl",
+                "import \"../sub/dir/helper.pkl\"\nfound = helper.found\n",
+            ),
+        ],
+    );
+    assert_eq!(found, "near");
+}
+
+#[cfg(all(unix, feature = "package-zip"))]
+#[test]
+fn triple_dot_reads_through_a_link_out_of_a_package_do_not_walk_up_from_inside_it() {
+    let found = found_in_linked_package(
+        "away",
+        &[(
+            "nested/Main.pkl",
+            "import \"../away/helper.pkl\"\nfound = helper.found\n",
+        )],
+    );
+    assert_eq!(found, "bounded");
+}
