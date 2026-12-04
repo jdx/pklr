@@ -489,6 +489,51 @@ fn comparing_dynamics_of_different_lengths_reads_them() {
 }
 
 #[test]
+fn comparing_a_module_with_one_amending_it_reads_the_unset_property() {
+    let dir = std::env::temp_dir().join(format!("pklr_amending_module_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("m.pkl"), "req: String\n").unwrap();
+    std::fs::write(dir.join("set.pkl"), "amends \"m.pkl\"\nreq = \"a\"\n").unwrap();
+    std::fs::write(dir.join("unset.pkl"), "amends \"m.pkl\"\n").unwrap();
+    let results: Vec<_> = ["set", "unset"]
+        .into_iter()
+        .map(|other| {
+            let path = dir.join(format!("test_{other}.pkl"));
+            std::fs::write(
+                &path,
+                format!("import \"m.pkl\"\nimport \"{other}.pkl\"\ny = m == {other}\n"),
+            )
+            .unwrap();
+            pklr::eval_to_json(&path)
+        })
+        .collect();
+    std::fs::remove_dir_all(&dir).unwrap();
+    for result in results {
+        let error = result.expect_err("`req` is unset").to_string();
+        assert!(
+            error.contains("Tried to read property `req` but its value is undefined."),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn a_module_differs_from_a_map_or_object_with_other_members_without_reading_it() {
+    let dir = std::env::temp_dir().join(format!("pklr_module_unlike_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("m.pkl"), "req: String\n").unwrap();
+    let path = dir.join("test.pkl");
+    std::fs::write(
+        &path,
+        "import \"m.pkl\"\nlocal o: Dynamic = new { x = 1 }\na = m != Map(\"a\", 1)\nb = Map(\"x\", 1) == m\nc = m == o\n",
+    )
+    .unwrap();
+    let result = pklr::eval_to_json(&path);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(result.unwrap(), json!({"a": true, "b": false, "c": false}));
+}
+
+#[test]
 fn members_written_in_a_body_fail_only_when_read() {
     const CLASS: &str = "class S { check = \"base\"; n = 1 }\n";
     for src in [
