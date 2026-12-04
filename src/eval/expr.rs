@@ -156,6 +156,10 @@ impl Evaluator {
                 // The captured `this` lacks its failed members, whose errors
                 // the scope holds.
                 if names.contains("this") {
+                    // A `this` that is a value under a constraint stays complete.
+                    if let Some(value) = scope.get(CONSTRAINED_VALUE) {
+                        captured.insert(nm(CONSTRAINED_VALUE), value.clone());
+                    }
                     let failures = scope.this_failures();
                     if !failures.is_empty() {
                         captured.insert(nm(THIS_FAILURES), Value::Object(Arc::new(failures), None));

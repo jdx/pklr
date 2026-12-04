@@ -9583,3 +9583,16 @@ fn a_reader_of_an_inherited_member_failing_its_check_fails_too() {
     let error = eval_fails(&format!("{src}y = s.dep\n"));
     assert!(error.contains("Expected value of type"), "{error}");
 }
+
+#[test]
+fn a_function_in_a_constraint_reads_the_complete_map() {
+    // Verified against pkl 0.33.1.
+    for constraint in [
+        "Map<String, Int>((unused) -> this.length == 1)",
+        "Map(let (f = () -> this.length) f.apply() == 1)",
+        "Map(keys.toList().every((k) -> this.length == 1))",
+    ] {
+        let src = format!("y = Map(\"a\", 1) is {constraint}\n");
+        assert_eq!(eval(&src)["y"], true, "{src}");
+    }
+}
