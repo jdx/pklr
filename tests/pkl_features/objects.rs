@@ -6194,7 +6194,7 @@ fn nullable_constrained_default_alternative_keeps_constraint() {
     let class = "class C { n: *Int(this > 1)?|String }\n";
     let v = eval(&format!("{class}a = new C {{}}\nb = new C {{ n = 5 }}"));
     assert_eq!(v["b"]["n"], 5);
-    assert!(v["a"]["n"].is_null());
+    assert_eq!(v["a"].get("n"), Some(&serde_json::Value::Null));
     eval_fails(&format!("{class}a = new C {{ n = 1 }}"));
 }
 
@@ -6745,7 +6745,12 @@ fn amending_a_property_whose_alias_has_a_nullable_default_starts_from_it() {
     }
     // Nothing is amended, so every nullable default is null.
     for key in ["a", "b", "d", "e", "f", "g"] {
-        assert!(json["y"][key].is_null(), "{key}: {}", json["y"]);
+        assert_eq!(
+            json["y"].get(key),
+            Some(&serde_json::Value::Null),
+            "{key}: {}",
+            json["y"]
+        );
     }
     let listing = eval(
         "typealias L = *Listing<String>(true)?|Int\nclass U { l: L }\nx = new U { l { \"1\" } }\n",
@@ -6827,7 +6832,12 @@ fn amending_through_a_qualified_imported_alias_starts_from_its_default() {
     assert_eq!(json["x"]["b"], serde_json::json!({"n": 3, "m": 5}));
     assert_eq!(json["x"]["c"], serde_json::json!([]));
     assert_eq!(json["x"]["d"], serde_json::json!(["1"]));
-    assert!(json["y"]["a"].is_null(), "{}", json["y"]);
+    assert_eq!(
+        json["y"].get("a"),
+        Some(&serde_json::Value::Null),
+        "{}",
+        json["y"]
+    );
 }
 
 #[test]
@@ -9571,4 +9581,16 @@ fn a_marked_nullable_default_reads_null() {
         ),
         serde_json::json!({"a": null, "b": null})
     );
+}
+
+#[test]
+fn a_marked_alternative_is_not_read_as_a_quoted_name() {
+    assert_eq!(
+        eval(
+            "typealias `List<String>` = Duration\nclass Z { x: *List<String>|Int }\ny = new Z {}.x\n"
+        )["y"],
+        serde_json::json!([])
+    );
+    let error = eval_fails("typealias A = B\ntypealias B = A\nclass Z { x: A }\ny = new Z {}.x\n");
+    assert!(!error.is_empty());
 }
