@@ -8841,3 +8841,9 @@ fn a_mistyped_amendment_fails_only_when_read() {
         );
     }
 }
+
+#[test]
+fn entries_and_elements_still_wait_for_later_members() {
+    let src = "y = new Dynamic { local x = this.w.q; [\"a\"] = x; w { q = 3 } }\n";
+    assert_eq!(eval(src)["y"], serde_json::json!({"a": 3, "w": {"q": 3}}));
+}

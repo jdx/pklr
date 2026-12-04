@@ -1459,7 +1459,7 @@ impl Evaluator {
                 );
                 // Like an entry, an element is evaluated only when read.
                 let value = self.eval_expr(expr, &active_scope, cx.depth + 1);
-                st.elements.push(self.defer_member_error(value)?);
+                st.elements.push(self.defer_output_error(st, value)?);
             }
             Entry::ClassDef(..) | Entry::TypeAlias(..) => {} // handled in scope setup
             Entry::Predicate(..) => return Err(member_predicates_unsupported()),
@@ -1607,6 +1607,21 @@ impl Evaluator {
         Ok(())
     }
 
+    /// The value of an element or entry, keeping its failure until it is read.
+    /// A name or property not found, or a failure while a `local` still waits,
+    /// propagates so that the body can retry.
+    fn defer_output_error(&mut self, st: &BodyState, result: Result<Value>) -> Result<Value> {
+        match result {
+            Err(Error::Eval(message))
+                if !st.failed_locals.is_empty()
+                    || !super::failed::is_deferrable_member_failure(&message) =>
+            {
+                Err(Error::Eval(message))
+            }
+            other => self.defer_member_error(other),
+        }
+    }
+
     /// Evaluate a dynamic member, `[key] = value` or `[key] { ... }`, which
     /// amends an existing entry of that key.
     fn eval_dynamic_entry(
@@ -1739,7 +1754,7 @@ impl Evaluator {
             // so nested property amendments work properly.
             let amended =
                 self.eval_amended_object(template_map, src, body, &active_scope, cx.depth);
-            let mut result = self.defer_member_error(amended)?;
+            let mut result = self.defer_output_error(st, amended)?;
             // Propagate the template's type_name so converters can match.
             if let Some(ref tn) = src.type_name
                 && let Value::Object(_, ref mut result_src) = result
@@ -1785,7 +1800,7 @@ impl Evaluator {
                 })
         };
         // An entry is evaluated only when read.
-        let val = self.defer_member_error(val)?;
+        let val = self.defer_output_error(st, val)?;
         drop(active_scope);
         cx.entry_owners.release_this(&st.this_aliases);
         props_insert_mapping(

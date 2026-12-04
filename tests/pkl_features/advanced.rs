@@ -76,6 +76,7 @@ class Factory {
 }
 
 factory = new Factory { enabled = "yes" }
+y = factory.enabled
 "#,
     );
     assert!(message.contains("enabled"), "{message}");
