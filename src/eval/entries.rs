@@ -2289,6 +2289,7 @@ impl Evaluator {
                         recovered_entry = true;
                         failed_entries[at].done = true;
                         restore_places(cx.entries, st, &before, &mut failed_entries, at);
+                        restore_this_order(cx, st, &before);
                     }
                     Err(Error::Eval(message)) => {
                         *st = before;
@@ -3189,13 +3190,13 @@ fn restore_places(
 ) {
     let (index, element, mut member) = (failed[at].index, failed[at].element, failed[at].member);
     // Pkl lists properties before entries, and one that recovered since the
-    // entry failed may stand past its place.
+    // entry failed may stand past its place. So may a member written before
+    // the entry that recovered since.
     for (position, key) in before.map.keys().enumerate() {
-        if st
-            .member_entry_indices
-            .get(&**key)
-            .is_some_and(|written| matches!(entries.get(*written), Some(Entry::Property(_))))
-        {
+        if st.member_entry_indices.get(&**key).is_some_and(|written| {
+            matches!(entries.get(*written), Some(Entry::Property(_)))
+                || (position == member && *written < index)
+        }) {
             member = member.max(position + 1);
         }
     }
@@ -3214,6 +3215,47 @@ fn restore_places(
     for later in failed.iter_mut().filter(|later| later.index > index) {
         later.element += elements;
         later.member += members;
+    }
+}
+
+/// Move the members `this` gained since `before` to where they now stand in
+/// the object, and show the aliases that order.
+fn restore_this_order(cx: &BodyContext, st: &mut BodyState, before: &BodyState) {
+    let added: Vec<Name> = st
+        .map
+        .keys()
+        .filter(|key| !before.map.contains_key(&***key))
+        .cloned()
+        .collect();
+    let mut moved = false;
+    // The last first, so that each finds its successor in place.
+    for name in added.iter().rev() {
+        let Some(from) = st.all_props.get_index_of(&**name) else {
+            continue;
+        };
+        let to = st.map.get_index_of(&**name).and_then(|at| {
+            st.map
+                .keys()
+                .skip(at + 1)
+                .find_map(|next| st.all_props.get_index_of(&**next))
+        });
+        let Some(to) = to.filter(|to| *to < from) else {
+            continue;
+        };
+        if !moved {
+            cx.entry_owners.release_this(&st.this_aliases);
+            release_this_aliases(&mut st.child_scope, &st.this_aliases);
+            moved = true;
+        }
+        Arc::make_mut(&mut st.all_props).move_index(from, to);
+    }
+    if moved {
+        refresh_this_aliases(
+            &mut st.child_scope,
+            &st.this_aliases,
+            &st.all_props,
+            st.this_source.as_ref(),
+        );
     }
 }
 
