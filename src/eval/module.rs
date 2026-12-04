@@ -291,8 +291,13 @@ impl Evaluator {
         }
     }
 
+    /// `path` is the key a module is saved under, or its namespace.
     pub(super) fn layer_evaluated_module_scope(&self, path: &Path, scope: &mut Scope) {
-        self.layer_module_scope(path, scope, false);
+        let key = match path.to_str().and_then(|name| self.scope_keys.get(name)) {
+            Some(key) if !self.module_scopes.contains_key(path) => key,
+            _ => path,
+        };
+        self.layer_module_scope(key, scope, false);
     }
 
     /// Bind the `local` members the module saved for `path` declares into
@@ -1462,6 +1467,14 @@ impl Evaluator {
         let exported_types = self.exported_types(module, path);
         let local_names = module_local_names(module);
         self.layered_scopes.remove(path);
+        // A module's namespace is its canonical path, which need not be the
+        // path it was loaded with: record which key it is saved under.
+        if let Some(namespace) = &scope.type_namespace
+            && Path::new(namespace) != path
+        {
+            self.scope_keys
+                .insert(namespace.clone(), path.to_path_buf());
+        }
         self.module_scopes.insert(
             path.to_path_buf(),
             ModuleScopeSnapshot {
