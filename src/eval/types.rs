@@ -680,30 +680,30 @@ fn type_default_value_seen(
             "Map" => Some(Value::Object(Arc::default(), None)),
             _ => resolve_dotted(scope, name).map(as_instance),
         },
-        TypeExpr::Union(variants) => variants
-            .iter()
-            .find(|ty| is_default_type(ty))
-            // A nullable default alternative leaves the property unset, as
-            // `*Int?` does.
-            .filter(|ty| !is_nullable_default(ty, scope))
-            // The built-in `Map` and `IntSeq` are values a body cannot amend.
-            // A class of that name declared in scope shadows them and keeps
-            // its own default.
-            .filter(|ty| match ty {
-                TypeExpr::Named(name) => {
-                    !(matches!(
-                        name.trim_start_matches('*').split('<').next(),
-                        Some("Map" | "IntSeq")
-                    ) && !names_user_class(name, scope))
-                }
-                // pkl gives `*Map<K, V>(c)` its empty map, but `*IntSeq(c)` has
-                // no default, as bare `IntSeq` has none.
-                TypeExpr::Constrained(name, _, _) => {
-                    !(name.trim_start_matches('*') == "IntSeq" && !names_user_class(name, scope))
-                }
-                _ => true,
-            })
-            .and_then(|ty| type_default_value_seen(ty, scope, seen)),
+        TypeExpr::Union(variants) => match variants.iter().find(|ty| is_default_type(ty)) {
+            // A nullable default alternative defaults to null.
+            Some(ty) if is_nullable_default(ty, scope) => Some(Value::Null),
+            found => found
+                // The built-in `Map` and `IntSeq` are values a body cannot amend.
+                // A class of that name declared in scope shadows them and keeps
+                // its own default.
+                .filter(|ty| match ty {
+                    TypeExpr::Named(name) => {
+                        !(matches!(
+                            name.trim_start_matches('*').split('<').next(),
+                            Some("Map" | "IntSeq")
+                        ) && !names_user_class(name, scope))
+                    }
+                    // pkl gives `*Map<K, V>(c)` its empty map, but `*IntSeq(c)` has
+                    // no default, as bare `IntSeq` has none.
+                    TypeExpr::Constrained(name, _, _) => {
+                        !(name.trim_start_matches('*') == "IntSeq"
+                            && !names_user_class(name, scope))
+                    }
+                    _ => true,
+                })
+                .and_then(|ty| type_default_value_seen(ty, scope, seen)),
+        },
     }
 }
 

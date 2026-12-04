@@ -6194,7 +6194,7 @@ fn nullable_constrained_default_alternative_keeps_constraint() {
     let class = "class C { n: *Int(this > 1)?|String }\n";
     let v = eval(&format!("{class}a = new C {{}}\nb = new C {{ n = 5 }}"));
     assert_eq!(v["b"]["n"], 5);
-    assert!(v["a"].get("n").is_none());
+    assert!(v["a"]["n"].is_null());
     eval_fails(&format!("{class}a = new C {{ n = 1 }}"));
 }
 
@@ -6725,9 +6725,9 @@ fn element_only_dynamic_is_rejected_by_function_types() {
 
 #[test]
 fn amending_a_property_whose_alias_has_a_nullable_default_starts_from_it() {
-    // Verified against pkl 0.32.2: the nullable `*` alternative leaves the
-    // property unset, but a body amendment still starts from its default,
-    // however many aliases lead to it.
+    // Verified against pkl 0.33.1: the nullable `*` alternative defaults to
+    // null, but a body amendment still starts from its default, however many
+    // aliases lead to it.
     let json = eval(
         "class Item { n = 1; m = 5 }\n\
          typealias A = *Item(true)?|Int\n\
@@ -6743,9 +6743,9 @@ fn amending_a_property_whose_alias_has_a_nullable_default_starts_from_it() {
     for key in ["a", "b", "c", "d", "e", "f", "g", "h"] {
         assert_eq!(json["x"][key], serde_json::json!({"n": 2, "m": 5}), "{key}");
     }
-    // Nothing is amended, so every nullable default stays unset.
+    // Nothing is amended, so every nullable default is null.
     for key in ["a", "b", "d", "e", "f", "g"] {
-        assert!(json["y"].get(key).is_none(), "{key}: {}", json["y"]);
+        assert!(json["y"][key].is_null(), "{key}: {}", json["y"]);
     }
     let listing = eval(
         "typealias L = *Listing<String>(true)?|Int\nclass U { l: L }\nx = new U { l { \"1\" } }\n",
@@ -6827,7 +6827,7 @@ fn amending_through_a_qualified_imported_alias_starts_from_its_default() {
     assert_eq!(json["x"]["b"], serde_json::json!({"n": 3, "m": 5}));
     assert_eq!(json["x"]["c"], serde_json::json!([]));
     assert_eq!(json["x"]["d"], serde_json::json!(["1"]));
-    assert!(json["y"].get("a").is_none(), "{}", json["y"]);
+    assert!(json["y"]["a"].is_null(), "{}", json["y"]);
 }
 
 #[test]
@@ -9545,4 +9545,14 @@ fn a_header_that_reads_super_keeps_the_scope_around_the_body() {
     ] {
         assert_eq!(eval(src)["y"], expected, "{src}");
     }
+}
+
+#[test]
+fn a_marked_nullable_default_reads_null() {
+    assert_eq!(
+        eval(
+            "class Z { x: *Int?|String; l: *Listing?|String }\nlocal z = new Z {}\na = z.x\nb = z.l\n"
+        ),
+        serde_json::json!({"a": null, "b": null})
+    );
 }
