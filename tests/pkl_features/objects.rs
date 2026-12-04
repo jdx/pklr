@@ -9080,3 +9080,9 @@ fn a_spread_reads_every_entry_and_element() {
         assert!(eval_fails(&src).contains("boom"), "{src}");
     }
 }
+
+#[test]
+fn a_nested_generator_does_not_read_a_value_a_failure_replaced() {
+    let src = "local base = new Dynamic { a = 1 }\ny = ((base) { when (true) { a = throw(\"boom\"); when (true) { b = this.a } } }).b\n";
+    assert!(eval_fails(src).contains("boom"));
+}
