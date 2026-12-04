@@ -487,3 +487,32 @@ fn comparing_dynamics_of_different_lengths_reads_them() {
         "boom",
     );
 }
+
+#[test]
+fn comparing_a_module_with_one_amending_it_reads_the_unset_property() {
+    let dir = std::env::temp_dir().join(format!("pklr_amending_module_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("m.pkl"), "req: String\n").unwrap();
+    std::fs::write(dir.join("set.pkl"), "amends \"m.pkl\"\nreq = \"a\"\n").unwrap();
+    std::fs::write(dir.join("unset.pkl"), "amends \"m.pkl\"\n").unwrap();
+    let results: Vec<_> = ["set", "unset"]
+        .into_iter()
+        .map(|other| {
+            let path = dir.join(format!("test_{other}.pkl"));
+            std::fs::write(
+                &path,
+                format!("import \"m.pkl\"\nimport \"{other}.pkl\"\ny = m == {other}\n"),
+            )
+            .unwrap();
+            pklr::eval_to_json(&path)
+        })
+        .collect();
+    std::fs::remove_dir_all(&dir).unwrap();
+    for result in results {
+        let error = result.expect_err("`req` is unset").to_string();
+        assert!(
+            error.contains("Tried to read property `req` but its value is undefined."),
+            "{error}"
+        );
+    }
+}

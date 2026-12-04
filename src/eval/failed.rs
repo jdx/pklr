@@ -206,8 +206,14 @@ fn fail_alike(a: &Value, b: &Value) -> bool {
         && values_eq(a, b)
 }
 
-fn is_module(source: Option<&ObjectSource>) -> bool {
-    source.is_some_and(|source| source.is_module)
+/// Whether one object is a module and the other a `new Dynamic`. A module that
+/// amends another is not marked as one, so the mark alone differing says
+/// nothing.
+fn is_module_and_new_dynamic(a: Option<&ObjectSource>, b: Option<&ObjectSource>) -> bool {
+    let (Some(a), Some(b)) = (a, b) else {
+        return false;
+    };
+    (a.is_module && b.kind == ObjectKind::Dynamic) || (b.is_module && a.kind == ObjectKind::Dynamic)
 }
 
 /// Whether an object is a `Dynamic`, and not a class instance, a module or a
@@ -348,7 +354,7 @@ impl Evaluator {
             // Values of different types or classes differ without being read.
             (Value::Object(_, a_source), Value::Object(_, b_source))
                 if object_kinds_match(a_source.as_deref(), b_source.as_deref()) == Some(false)
-                    || is_module(a_source.as_deref()) != is_module(b_source.as_deref()) =>
+                    || is_module_and_new_dynamic(a_source.as_deref(), b_source.as_deref()) =>
             {
                 return Ok(false);
             }
