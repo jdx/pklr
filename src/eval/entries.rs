@@ -2083,8 +2083,20 @@ impl Evaluator {
             st.child_scope.poison(name.clone(), member.message.clone());
             st.child_scope.record_this_failure(name, &member.message);
             st.map.shift_remove(&**name);
+            // Nor may `this` keep the value an earlier definition gave it.
+            if st.all_props.contains_key(&**name) {
+                cx.entry_owners.release_this(&st.this_aliases);
+                release_this_aliases(&mut st.child_scope, &st.this_aliases);
+                Arc::make_mut(&mut st.all_props).shift_remove(&**name);
+            }
             st.deferred_members.insert(name.clone(), member);
         }
+        refresh_this_aliases(
+            &mut st.child_scope,
+            &st.this_aliases,
+            &st.all_props,
+            st.this_source.as_ref(),
+        );
     }
 
     /// Keep the failure of the member `prop`, to be raised when it is read, or

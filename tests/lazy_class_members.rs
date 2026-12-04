@@ -806,3 +806,29 @@ fn a_null_safe_read_of_this_reports_a_failed_member() {
     .unwrap();
     assert_eq!(value, json!({"y": 1, "z": 3}));
 }
+
+#[test]
+fn printing_reports_failed_elements() {
+    for object in [
+        "new Dynamic { n = 1; new Dynamic { bad = throw(\"boom\") } }",
+        "new Dynamic { c = new Listing { throw(\"boom\") } }",
+        "new Dynamic { c = new Mapping { [\"k\"] = throw(\"boom\") } }",
+        "new Dynamic { c = new Dynamic { n = 1; new Listing { throw(\"boom\") } } }",
+        "new Listing { throw(\"boom\") }",
+    ] {
+        assert_fails(&format!("local d = {object}\ny = d.toString()\n"), "boom");
+    }
+}
+
+#[test]
+fn a_failed_generated_member_leaves_no_inherited_value_in_this() {
+    assert_fails(
+        "local base = new Dynamic { a = 2 }\nlocal m = (base) { when (true) { local q = 1; a = throw(\"boom\") }; c = this.a }\ny = m.c\n",
+        "boom",
+    );
+    let value = eval(
+        "local base = new Dynamic { a = 2; b = 1 }\nlocal m = (base) { when (true) { local q = 1; a = throw(\"boom\") }; c = this.b }\ny = m.c\n",
+    )
+    .unwrap();
+    assert_eq!(value, json!({"y": 1}));
+}

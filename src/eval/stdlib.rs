@@ -331,12 +331,26 @@ fn unprintable_member(value: &Value) -> Option<String> {
             }) {
                 return None;
             }
+            // A `Dynamic` with members keeps its elements beside them.
+            let elements = source
+                .iter()
+                .filter(|source| source.kind == ObjectKind::Dynamic)
+                .flat_map(|source| source.elements.iter());
             super::members::rendered_poisoned_members(source.as_deref())
                 .find(|(_, member)| !member.message.ends_with(super::amend::UNDEFINED_SUFFIX))
                 .map(|(_, member)| member.message.clone())
-                .or_else(|| members.values().find_map(unprintable_member))
+                .or_else(|| {
+                    members
+                        .values()
+                        .chain(elements)
+                        .find_map(unprintable_member)
+                })
         }
         Value::List(items) => items.iter().find_map(unprintable_member),
+        // A `Listing` element or `Mapping` value that failed.
+        Value::Failed(message) if !message.ends_with(super::amend::UNDEFINED_SUFFIX) => {
+            Some(message.to_string())
+        }
         _ => None,
     }
 }
