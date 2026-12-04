@@ -168,6 +168,26 @@ impl Evaluator {
                         captured.insert(nm(THIS_FAILURES), Value::Object(Arc::new(failures), None));
                     }
                 }
+                // So does an object captured through a `local` naming `this`.
+                for name in &refs {
+                    if shadows.contains(name) {
+                        continue;
+                    }
+                    let mut failures = match scope.this_alias(name) {
+                        Some(ThisAlias::Local(level)) => level.this_failures(),
+                        Some(ThisAlias::Captured(failures)) => failures.clone(),
+                        None => continue,
+                    };
+                    if scope.alias_is_this(name) {
+                        failures.extend(scope.this_failures());
+                    }
+                    if !failures.is_empty() {
+                        captured.insert(
+                            nm(format!("{ALIAS_FAILURES}{name}")),
+                            Value::Object(Arc::new(failures), None),
+                        );
+                    }
+                }
                 let captured = Arc::new(captured);
                 self.register_lambda_guard(&captured);
                 Ok(Value::Lambda(Arc::clone(params), captured_body, captured))
@@ -555,7 +575,7 @@ impl Evaluator {
                 let obj = self.eval_field_base(obj_expr, field, scope, depth)?;
                 self.raise_failed_members(&obj, field)?;
                 // Not behind `failed_seen`: a hidden member sets no flag.
-                if let Some(message) = failed_this_member(obj_expr, &obj, field, scope) {
+                if let Some(message) = failed_this_member(obj_expr, &obj, field, scope, false) {
                     return Err(Error::Eval(message));
                 }
                 if let Value::Object(_, Some(source)) = &obj
@@ -695,9 +715,7 @@ impl Evaluator {
                 let obj = self.eval_field_base(obj_expr, field, scope, depth)?;
                 self.raise_failed_members(&obj, field)?;
                 // `?.` skips a null receiver, not a member that failed.
-                if scope.this_failure(field).is_some()
-                    && let Some(message) = failed_this_member(obj_expr, &obj, field, scope)
-                {
+                if let Some(message) = failed_this_member(obj_expr, &obj, field, scope, true) {
                     return Err(Error::Eval(message));
                 }
                 match &obj {
@@ -1602,19 +1620,50 @@ fn class_property_error(source: Option<&ObjectSource>, field: &str) -> Option<St
 
 /// The failure of `this.field`, or of `field` read through a local alias of
 /// `this`, inside the body that declares `field`: a member that failed is not
-/// in `this`, but is poisoned in the scope.
+/// in the object, but its failure is kept in the scope. With `members_only`,
+/// only a failure recorded as a member's counts, not that of a `local`.
 #[inline(never)]
-fn failed_this_member(base: &Expr, this: &Value, field: &str, scope: &Scope) -> Option<String> {
-    if !matches!(this, Value::Object(members, _) if !members.contains_key(field))
-        || !matches!(base, Expr::Ident(name)
-            if name == "this" || scope.visible_this_aliases().iter().any(|alias| **alias == **name))
-    {
+fn failed_this_member(
+    base: &Expr,
+    object: &Value,
+    field: &str,
+    scope: &Scope,
+    members_only: bool,
+) -> Option<String> {
+    let Expr::Ident(name) = base else {
+        return None;
+    };
+    let Value::Object(members, _) = object else {
+        return None;
+    };
+    if members.contains_key(field) {
         return None;
     }
-    scope
-        .this_member_poison(field)
-        .filter(|message| !message.starts_with("undefined variable"))
-        .map(str::to_string)
+    let of = |level: &Scope| {
+        let failure = if members_only {
+            level.this_failure(field)
+        } else {
+            level.this_member_poison(field)
+        };
+        failure.map(str::to_string)
+    };
+    let message = if &**name == "this" {
+        of(scope)
+    } else {
+        let alias = scope.this_alias(name)?;
+        // An alias of the object `this` names here sees what this body knows;
+        // one of an enclosing object, only what is known of that object.
+        let own = scope.alias_is_this(name)
+            || matches!(scope.get("this"), Some(Value::Object(this, _)) if Arc::ptr_eq(this, members));
+        own.then(|| of(scope)).flatten().or_else(|| match alias {
+            ThisAlias::Local(level) => of(level),
+            ThisAlias::Captured(failures) => match failures.get(field) {
+                Some(Value::String(message)) => Some(message.to_string()),
+                _ => None,
+            },
+        })
+    };
+    message.filter(|message| !message.starts_with("undefined variable"))
 }
 
 /// The error a read of `field` on an object with this source raises before the

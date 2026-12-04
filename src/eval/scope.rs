@@ -13,6 +13,20 @@ pub(super) type Name = Arc<str>;
 /// Hidden binding beside a `this`: an object of the messages that reading its
 /// members raises (see `Scope::this_member_poison`).
 pub(super) const THIS_FAILURES: &str = "\0pklr:this-failures";
+/// Prefix of the binding a lambda keeps with a captured alias of `this`: the
+/// failed members of the object the alias names.
+pub(super) const ALIAS_FAILURES: &str = "\0pklr:alias-failures:";
+
+/// Bound in the scope of a generator body, whose `this` is its receiver.
+pub(super) const RECEIVER_THIS: &str = "\0pklr:receiver-this";
+
+/// A name that stands for an object's `this` (see `Scope::this_alias`).
+pub(super) enum ThisAlias<'a> {
+    /// A `local`, bound at this level.
+    Local(&'a Scope),
+    /// A captured one, with the errors reading its failed members raises.
+    Captured(&'a ObjectMap),
+}
 
 // --- Scope ---
 
@@ -267,6 +281,42 @@ impl Scope {
             level = scope.parent.as_deref();
         }
         names
+    }
+
+    /// What `name` is known to be if it stands for an object's `this`: a
+    /// `local` alias, or one a lambda captured with its failed members.
+    pub(super) fn this_alias(&self, name: &str) -> Option<ThisAlias<'_>> {
+        let mut level = Some(self);
+        while let Some(scope) = level {
+            if scope.binds(name) {
+                if scope.this_aliases.contains(name) {
+                    return Some(ThisAlias::Local(scope));
+                }
+                return match scope.vars.get(format!("{ALIAS_FAILURES}{name}").as_str()) {
+                    Some(Value::Object(failures, _)) => Some(ThisAlias::Captured(failures)),
+                    _ => None,
+                };
+            }
+            level = scope.parent.as_deref();
+        }
+        None
+    }
+
+    /// Whether the `this` the local alias `name` stands for is the object
+    /// `this` names here: no body between this scope and the alias has a
+    /// `this` of its own. A generator body's is its receiver.
+    pub(super) fn alias_is_this(&self, name: &str) -> bool {
+        let mut level = Some(self);
+        while let Some(scope) = level {
+            if scope.binds(name) {
+                return scope.this_aliases.contains(name);
+            }
+            if scope.vars.contains_key("this") && !scope.vars.contains_key(RECEIVER_THIS) {
+                return false;
+            }
+            level = scope.parent.as_deref();
+        }
+        false
     }
 
     fn binds(&self, name: &str) -> bool {

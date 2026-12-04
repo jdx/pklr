@@ -8705,3 +8705,44 @@ readsSelf = new C { when (h == 1) { h = 5 } }
         eval_fails("class C { h: Int = 1 }\nc = new C { when (true) { h = 5; when (1) {} } }\n");
     assert!(err.contains("Boolean"), "{err}");
 }
+
+#[test]
+fn a_this_alias_reads_the_failures_of_the_object_it_names() {
+    let outer = "local t = this; a = throw(\"boom\")";
+    for body in [
+        format!("{outer}; child {{ b = t?.a }}; r = child.b"),
+        format!("{outer}; f = () -> t?.a; r = f.apply()"),
+        format!("{outer}; f = () -> () -> t?.a; r = f.apply().apply()"),
+        format!("{outer}; child {{ f = () -> t?.a }}; r = child.f.apply()"),
+        "local t = this; when (true) { a = throw(\"boom\"); r = t?.a }".to_string(),
+    ] {
+        let src = format!("local d = new Dynamic {{ {body} }}\ny = d.r\n");
+        let error = eval_fails(&src);
+        assert!(error.contains("boom"), "{src}{error}");
+    }
+    // A member that failed in a nested body is not the outer object's.
+    for read in ["t?.a", "f.apply()"] {
+        let src = format!(
+            "local d = new Dynamic {{ local t = this; x = 1; child {{ a = throw(\"boom\"); f = () -> t?.a; b = {read} }} }}\ny = d.child.b ?? 2\n"
+        );
+        assert_eq!(eval(&src)["y"], serde_json::json!(2), "{src}");
+    }
+}
+
+#[test]
+fn amending_a_member_a_generator_failed_to_give_raises_its_failure() {
+    let base = "local base = new Dynamic { a { x = 1 } }\nlocal mid = (base) { when (true) { a = throw(\"boom\") } }\n";
+    for amendment in ["a { z = 2 }", "when (true) { a { z = 2 } }"] {
+        let src = format!("{base}y = ((mid) {{ {amendment} }}).a\n");
+        let error = eval_fails(&src);
+        assert!(error.contains("boom"), "{src}{error}");
+    }
+}
+
+#[test]
+fn printing_an_untyped_object_reads_its_nested_elements() {
+    let error = eval_fails(
+        "local o = new { p = 1; new Dynamic { z = throw(\"boom\") } }\ny = o.toString()\n",
+    );
+    assert!(error.contains("boom"), "{error}");
+}
