@@ -9472,3 +9472,24 @@ fn retried_entries_keep_their_order_through_this() {
     assert_eq!(out["y"], order);
     assert_eq!(out["z"], order);
 }
+
+#[test]
+fn an_unread_mapping_value_body_does_not_fail_the_mapping() {
+    for (ty, bad, ok) in [
+        (
+            "Mapping<String, Int>",
+            "new { [throw(\"boom\")] = 1 }",
+            "new { [\"b\"] = 2 }",
+        ),
+        ("Listing<Int>", "{ when (throw(\"boom\")) { 1 } }", "{ 2 }"),
+    ] {
+        let src = format!(
+            "local x: Mapping<String, {ty}> = new {{\n  [\"bad\"] {sep}{bad}\n  [\"ok\"] {sep_ok}{ok}\n}}\ny = x.length\n",
+            sep = if bad.starts_with("new") { "= " } else { "" },
+            sep_ok = if ok.starts_with("new") { "= " } else { "" },
+        );
+        assert_eq!(eval(&src)["y"], 2, "{src}");
+        let read = format!("{src}z = x[\"bad\"]\n");
+        assert!(eval_fails(&read).contains("boom"), "{read}");
+    }
+}
