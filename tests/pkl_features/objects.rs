@@ -9212,3 +9212,13 @@ fn a_captured_this_alias_does_not_read_a_missing_property_as_null() {
     let src = "local d = new Dynamic { local t = this; x = 1; f = () -> () -> () -> t?.x }\ny = d.f.apply().apply().apply()\n";
     assert_eq!(eval(src)["y"], serde_json::json!(1));
 }
+
+#[test]
+fn a_read_of_a_class_that_a_surrounding_body_declares_later_waits_for_it() {
+    for declaration in ["class Later {}", "typealias Later = String"] {
+        let src = format!(
+            "local host = new Dynamic {{\n  local child = new Dynamic {{ value = Later }}\n  {declaration}\n  ready = 1\n  result = child.value == Later\n}}\ny = host.result\n"
+        );
+        assert_eq!(eval(&src)["y"], serde_json::json!(true), "{src}");
+    }
+}
