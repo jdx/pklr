@@ -95,8 +95,8 @@ impl Evaluator {
     }
 
     /// The error a failed member of `value` raises, for an operation that
-    /// reads every member. `length`, `isEmpty` and the keys of a mapping read
-    /// none.
+    /// reads every member. `length`, `isEmpty`, `isNotEmpty` and the keys of a
+    /// mapping read none.
     pub(super) fn raise_failed_members(&self, value: &Value, member: &str) -> Result<()> {
         if !self.failed_seen {
             return Ok(());
@@ -115,6 +115,7 @@ impl Evaluator {
             member,
             "length"
                 | "isEmpty"
+                | "isNotEmpty"
                 | "keys"
                 | "containsKey"
                 | "getOrNull"

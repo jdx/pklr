@@ -1239,7 +1239,9 @@ impl Evaluator {
     ) -> Result<()> {
         st.generated.remove(prop.name.as_ref());
         // An assignment replaces a member an earlier generator failed to give.
-        st.deferred_members.shift_remove(&*prop.name);
+        if !st.deferred_members.is_empty() {
+            st.deferred_members.shift_remove(&*prop.name);
+        }
         if cx.binds_declared(&prop.name) {
             st.child_scope.declare(&prop.name, value.clone());
         } else {
@@ -2235,7 +2237,9 @@ impl Evaluator {
                 ((*prop.name).into(), Value::String(message.into()))
             })
             .collect();
-        if unset.is_empty() {
+        // Only a body that names `this` can read through it, and keeping the
+        // failures copies them into every scope below this one.
+        if unset.is_empty() || !super::entries_mention(cx.entries, "this") {
             return;
         }
         for prop in properties().filter(|prop| prop.value.is_some() || prop.body.is_some()) {

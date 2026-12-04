@@ -9645,3 +9645,36 @@ fn readers_of_a_waiting_replacement_wait_with_it() {
         serde_json::json!({"a": 2, "b": 3, "z": 3, "c": 2})
     );
 }
+
+#[test]
+fn an_unread_mapping_value_body_does_not_fail_the_mapping() {
+    for (ty, bad, ok) in [
+        (
+            "Mapping<String, Int>",
+            "new { [throw(\"boom\")] = 1 }",
+            "new { [\"b\"] = 2 }",
+        ),
+        ("Listing<Int>", "{ when (throw(\"boom\")) { 1 } }", "{ 2 }"),
+    ] {
+        let src = format!(
+            "local x: Mapping<String, {ty}> = new {{\n  [\"bad\"] {sep}{bad}\n  [\"ok\"] {sep_ok}{ok}\n}}\ny = x.length\n",
+            sep = if bad.starts_with("new") { "= " } else { "" },
+            sep_ok = if ok.starts_with("new") { "= " } else { "" },
+        );
+        assert_eq!(eval(&src)["y"], 2, "{src}");
+        let read = format!("{src}z = x[\"bad\"]\n");
+        assert!(eval_fails(&read).contains("boom"), "{read}");
+    }
+}
+
+#[test]
+fn emptiness_checks_read_no_values() {
+    // Verified against pkl 0.33.1.
+    let src = "local m = new Mapping { [\"bad\"] = throw(\"boom\") }\n\
+               local l = new Listing { throw(\"boom\") }\n\
+               a = m.isNotEmpty\nb = m.isEmpty\nc = l.isNotEmpty\n";
+    assert_eq!(
+        eval(src),
+        serde_json::json!({"a": true, "b": false, "c": true})
+    );
+}
