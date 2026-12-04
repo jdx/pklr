@@ -1645,7 +1645,8 @@ impl Evaluator {
                     map.iter().find_map(|(key, value)| match value {
                         Value::Failed(message)
                             if super::entries::missing_key(message).is_some()
-                                && !matches!(before.0.get(key), Some(Value::Failed(_))) =>
+                                && !matches!(before.0.get(key), Some(Value::Failed(old))
+                                    if Arc::ptr_eq(old, message)) =>
                         {
                             Some(message.to_string())
                         }
