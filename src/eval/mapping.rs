@@ -1052,7 +1052,11 @@ impl Evaluator {
         let explicit_default_entries =
             find_default_body_entries(entries).or(inherited_default.entries);
 
-        for entry in entries {
+        let eval_entry = |ev: &mut Self,
+                          entry: &crate::parser::Entry,
+                          map: &mut ObjectMap,
+                          defined_keys: &mut HashSet<Arc<str>>|
+         -> Result<()> {
             match entry {
                 Entry::Predicate(..) => return Err(member_predicates_unsupported()),
                 Entry::DynProperty(key_expr, val_expr) => {
@@ -1073,10 +1077,10 @@ impl Evaluator {
                     });
                     let entry_scope = mapping_scope.as_ref().unwrap_or(&entry_scope);
                     let key_scope = entry_scope.header_for(key_expr);
-                    let class_key = self.class_key_of(key_expr, key_scope);
+                    let class_key = ev.class_key_of(key_expr, key_scope);
                     let key = class_key
                         .is_none()
-                        .then(|| self.eval_expr(key_expr, key_scope, depth + 1))
+                        .then(|| ev.eval_expr(key_expr, key_scope, depth + 1))
                         .transpose()?;
                     let key_str = match class_key {
                         Some(key) => key,
@@ -1091,7 +1095,7 @@ impl Evaluator {
                     let storage_key =
                         equivalent_mapping_key(map, &key_str).unwrap_or_else(|| key_str.clone());
                     if let Some(key) = key.as_ref() {
-                        self.remember_mapping_key(storage_key.clone(), key);
+                        ev.remember_mapping_key(storage_key.clone(), key);
                     }
                     // A function `default` builds each entry's template from the
                     // entry's key.
@@ -1109,7 +1113,7 @@ impl Evaluator {
                             .clone()
                             .unwrap_or_else(|| Value::String(key_str.clone()));
                         applied_default =
-                            Some(self.apply_function(function, &[arg], entry_scope, depth)?);
+                            Some(ev.apply_function(function, &[arg], entry_scope, depth)?);
                         &applied_default
                     } else {
                         &explicit_default
@@ -1128,7 +1132,7 @@ impl Evaluator {
                         map.get(&storage_key)
                         && let Expr::ObjectBody(body) = val_expr
                     {
-                        let val = self.eval_amended_object(
+                        let val = ev.eval_amended_object(
                             existing_map,
                             existing_src,
                             body,
@@ -1136,7 +1140,7 @@ impl Evaluator {
                             depth,
                         )?;
                         map.insert(storage_key, val.into_entry_value());
-                        continue;
+                        return Ok(());
                     }
                     // An entry body of a `Listing` value amends a listing: an
                     // inherited entry's, else the mapping's `default`, else an
@@ -1198,9 +1202,9 @@ impl Evaluator {
                         });
                         let mut amend_scope = entry_scope.child();
                         amend_scope.set("#parent:value", base);
-                        let val = self.eval_expr(&amended, &amend_scope, depth + 1)?;
+                        let val = ev.eval_expr(&amended, &amend_scope, depth + 1)?;
                         map.insert(storage_key, val.into_entry_value());
-                        continue;
+                        return Ok(());
                     }
                     if let Expr::ObjectBody(body) = val_expr
                         && (matches!(map.get(&storage_key), Some(Value::List(_)))
@@ -1242,9 +1246,9 @@ impl Evaluator {
                             }
                             other => other,
                         };
-                        let val = self.eval_value_amendment(base, body, entry_scope, depth)?;
+                        let val = ev.eval_value_amendment(base, body, entry_scope, depth)?;
                         map.insert(storage_key, val.into_entry_value());
-                        continue;
+                        return Ok(());
                     }
                     // A body for a `Mapping` value builds a `Mapping`, with the
                     // keys and values its type names.
@@ -1264,9 +1268,9 @@ impl Evaluator {
                     {
                         let ty = crate::parser::parse_type_name(name.trim_start_matches('*'))?;
                         apply_mapping_type_annotation(&mut base, Some(&ty), entry_scope);
-                        let val = self.eval_value_amendment(base, body, entry_scope, depth)?;
+                        let val = ev.eval_value_amendment(base, body, entry_scope, depth)?;
                         map.insert(storage_key, val.into_entry_value());
-                        continue;
+                        return Ok(());
                     }
                     // An element-only entry body is valid only for an
                     // untyped Mapping or a selected Listing/Dynamic value
@@ -1304,9 +1308,9 @@ impl Evaluator {
                         })
                     {
                         let mixin = Expr::New(Some("Mixin".into()), body.clone(), params);
-                        let val = self.eval_expr(&mixin, entry_scope, depth + 1)?;
+                        let val = ev.eval_expr(&mixin, entry_scope, depth + 1)?;
                         map.insert(storage_key, val.into_entry_value());
-                        continue;
+                        return Ok(());
                     }
                     // `new { ... }` takes its type from the Mapping's value type
                     // and amends its `default`, like a bare `[key] { ... }` body.
@@ -1372,73 +1376,68 @@ impl Evaluator {
                             if let Expr::New(Some(type_name), _, _) = val_expr {
                                 validate_new_object_body(type_name, body, src)?;
                             }
-                            let mut result =
-                                if let Some(default_entries) = explicit_default_entries.as_ref() {
-                                    let mut overlay_entries = default_entries.to_vec();
-                                    overlay_entries.extend(body.iter().cloned());
-                                    self.eval_amended_object(
-                                        template_map,
-                                        src,
-                                        &overlay_entries,
-                                        entry_scope,
-                                        depth,
-                                    )?
-                                } else if !is_typed_new
-                                    && let Some(Value::Object(explicit_map, Some(explicit_src))) =
-                                        explicit_default.as_ref()
-                                    && type_default.is_some()
-                                    && default_type_name.is_some_and(|expected| {
-                                        let chain = explicit_src
-                                            .type_name
-                                            .iter()
-                                            .chain(explicit_src.parent_type_names.iter())
-                                            .cloned()
-                                            .collect::<Vec<_>>();
-                                        let expected = expand_type_alias_names(
-                                            std::slice::from_ref(&expected.to_string()),
-                                            entry_scope,
-                                        );
-                                        expand_type_alias_names(&chain, entry_scope).iter().any(
-                                            |actual| {
-                                                expected.iter().any(|expected| {
-                                                    type_names_match(actual, expected)
-                                                })
-                                            },
-                                        )
-                                    })
-                                {
-                                    // The `default` is itself an instance of the selected
-                                    // value type (for example the synthetic `new Step {}`
-                                    // of a typed mapping literal). Amend its entries so the
-                                    // body's assignments late-bind sibling properties.
-                                    self.eval_amended_object(
-                                        explicit_map,
-                                        explicit_src,
-                                        body,
-                                        entry_scope,
-                                        depth,
-                                    )?
-                                } else if let Some(Value::Object(explicit_map, _)) =
+                            let mut result = if let Some(default_entries) =
+                                explicit_default_entries.as_ref()
+                            {
+                                let mut overlay_entries = default_entries.to_vec();
+                                overlay_entries.extend(body.iter().cloned());
+                                ev.eval_amended_object(
+                                    template_map,
+                                    src,
+                                    &overlay_entries,
+                                    entry_scope,
+                                    depth,
+                                )?
+                            } else if !is_typed_new
+                                && let Some(Value::Object(explicit_map, Some(explicit_src))) =
                                     explicit_default.as_ref()
-                                    && type_default.is_some()
-                                {
-                                    self.eval_object_body_over_template(
-                                        template_map,
-                                        src,
-                                        explicit_map,
-                                        body,
+                                && type_default.is_some()
+                                && default_type_name.is_some_and(|expected| {
+                                    let chain = explicit_src
+                                        .type_name
+                                        .iter()
+                                        .chain(explicit_src.parent_type_names.iter())
+                                        .cloned()
+                                        .collect::<Vec<_>>();
+                                    let expected = expand_type_alias_names(
+                                        std::slice::from_ref(&expected.to_string()),
                                         entry_scope,
-                                        depth,
-                                    )?
-                                } else {
-                                    self.eval_amended_object(
-                                        template_map,
-                                        src,
-                                        body,
-                                        entry_scope,
-                                        depth,
-                                    )?
-                                };
+                                    );
+                                    expand_type_alias_names(&chain, entry_scope).iter().any(
+                                        |actual| {
+                                            expected
+                                                .iter()
+                                                .any(|expected| type_names_match(actual, expected))
+                                        },
+                                    )
+                                })
+                            {
+                                // The `default` is itself an instance of the selected
+                                // value type (for example the synthetic `new Step {}`
+                                // of a typed mapping literal). Amend its entries so the
+                                // body's assignments late-bind sibling properties.
+                                ev.eval_amended_object(
+                                    explicit_map,
+                                    explicit_src,
+                                    body,
+                                    entry_scope,
+                                    depth,
+                                )?
+                            } else if let Some(Value::Object(explicit_map, _)) =
+                                explicit_default.as_ref()
+                                && type_default.is_some()
+                            {
+                                ev.eval_object_body_over_template(
+                                    template_map,
+                                    src,
+                                    explicit_map,
+                                    body,
+                                    entry_scope,
+                                    depth,
+                                )?
+                            } else {
+                                ev.eval_amended_object(template_map, src, body, entry_scope, depth)?
+                            };
                             let type_name = src.type_name.as_deref().or(*default_type_name);
                             if let Some(tn) = type_name
                                 && let Value::Object(_, ref mut result_src) = result
@@ -1477,8 +1476,8 @@ impl Evaluator {
                             }
                             result
                         } else {
-                            let val = self.eval_expr(val_expr, entry_scope, depth + 1);
-                            let val = self.defer_member_error(val)?;
+                            let val = ev.eval_expr(val_expr, entry_scope, depth + 1);
+                            let val = ev.defer_member_error(val)?;
                             apply_mapping_entry_template(
                                 default_template.map(|(_, template)| template),
                                 val,
@@ -1494,9 +1493,9 @@ impl Evaluator {
                     if &*prop.name == "default"
                         && (explicit_default.is_some() || !type_defaults.is_empty()) => {}
                 Entry::Spread(e) => {
-                    let val = self.eval_expr(e, entry_scope.header_for(e), depth + 1)?;
+                    let val = ev.eval_expr(e, entry_scope.header_for(e), depth + 1)?;
                     check_iterable(&val)?;
-                    self.raise_failed_spread(&val)?;
+                    ev.raise_failed_spread(&val)?;
                     if let Value::List(items) = &val
                         && !(items.kind() == ListKind::Dynamic && items.is_empty())
                     {
@@ -1556,7 +1555,7 @@ impl Evaluator {
                     }
                 }
                 Entry::ForGenerator(fgen) => {
-                    let collection = self.eval_expr(
+                    let collection = ev.eval_expr(
                         &fgen.collection,
                         entry_scope.header_for(&fgen.collection),
                         depth + 1,
@@ -1570,7 +1569,7 @@ impl Evaluator {
                         let variables = std::iter::once((fgen.val_var.as_str(), v))
                             .chain(fgen.key_var.as_deref().map(|name| (name, k)));
                         entry_scope.open_generator(&mut iter_scope, variables);
-                        self.eval_mapping_body(
+                        ev.eval_mapping_body(
                             &fgen.body,
                             &iter_scope,
                             depth + 1,
@@ -1587,7 +1586,7 @@ impl Evaluator {
                     }
                 }
                 Entry::WhenGenerator(generator) => {
-                    let condition = self.eval_expr(
+                    let condition = ev.eval_expr(
                         &generator.condition,
                         entry_scope.header_for(&generator.condition),
                         depth + 1,
@@ -1598,7 +1597,7 @@ impl Evaluator {
                         generator.else_body.as_deref().map(Vec::as_slice)
                     };
                     if let Some(selected) = selected {
-                        self.eval_mapping_body(
+                        ev.eval_mapping_body(
                             selected,
                             &entry_scope.generator_scope(),
                             depth + 1,
@@ -1621,6 +1620,80 @@ impl Evaluator {
                 }
                 _ => {}
             }
+            Ok(())
+        };
+        // A direct entry may read through `this` a key a later entry writes, so
+        // one that does not find it waits for the entries after it, keeping
+        // its place.
+        let mut waiting: Vec<(&crate::parser::Entry, usize)> = Vec::new();
+        // Evaluate an entry, undoing it and returning true if it did not find
+        // a key.
+        let attempt = |ev: &mut Self,
+                       entry: &crate::parser::Entry,
+                       map: &mut ObjectMap,
+                       defined_keys: &mut HashSet<Arc<str>>|
+         -> Result<Option<String>> {
+            let before = (map.clone(), defined_keys.clone());
+            let missed = match eval_entry(ev, entry, map, defined_keys) {
+                Err(Error::Eval(message)) if super::entries::missing_key(&message).is_some() => {
+                    Some(message)
+                }
+                other => {
+                    other?;
+                    // The entry may keep the failure as its value.
+                    map.values()
+                        .skip(before.0.len())
+                        .find_map(|value| match value {
+                            Value::Failed(message)
+                                if super::entries::missing_key(message).is_some() =>
+                            {
+                                Some(message.to_string())
+                            }
+                            _ => None,
+                        })
+                }
+            };
+            if missed.is_some() {
+                (*map, *defined_keys) = before;
+            }
+            Ok(missed)
+        };
+        for (index, entry) in entries.iter().enumerate() {
+            let may_wait = bind_mapping_this
+                && index + 1 < entries.len()
+                && super::entries::entry_mentions_this(entry);
+            if !may_wait {
+                eval_entry(self, entry, map, defined_keys)?;
+            } else if attempt(self, entry, map, defined_keys)?.is_some() {
+                waiting.push((entry, map.len()));
+            }
+        }
+        // Once none recovers, those left keep their failures.
+        let mut retrying = true;
+        while !waiting.is_empty() {
+            let mut recovered = false;
+            let mut at = 0;
+            while at < waiting.len() {
+                let (entry, position) = waiting[at];
+                let before = map.len();
+                if !retrying {
+                    eval_entry(self, entry, map, defined_keys)?;
+                } else if attempt(self, entry, map, defined_keys)?.is_some() {
+                    at += 1;
+                    continue;
+                }
+                let added = map.len() - before;
+                for offset in 0..added {
+                    let from = before + offset;
+                    map.move_index(from, (position + offset).min(from));
+                }
+                waiting.remove(at);
+                for (_, later) in &mut waiting[at..] {
+                    *later += added;
+                }
+                recovered = true;
+            }
+            retrying &= recovered;
         }
         Ok(())
     }

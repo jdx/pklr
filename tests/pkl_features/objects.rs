@@ -9463,3 +9463,48 @@ fn keys_spreads_conditions_and_collections_see_the_scope_around_their_body() {
         assert!(error.contains("Cannot find property"), "{src}: {error}");
     }
 }
+
+#[test]
+fn a_body_reads_through_this_what_a_later_entry_writes() {
+    for (src, expected) in [
+        (
+            "y = new Dynamic { a = this[\"k\"] + 1; [\"k\"] = 1 }\n",
+            serde_json::json!({"a": 2, "k": 1}),
+        ),
+        (
+            "y = new Dynamic { a = this[\"x\"]; [\"x\"] = this[\"k\"]; [\"k\"] = 1 }\n",
+            serde_json::json!({"a": 1, "x": 1, "k": 1}),
+        ),
+        (
+            "y = new Mapping { [\"a\"] = this[\"b\"] + 1; [\"b\"] = this[\"c\"]; [\"c\"] = 1 }\n",
+            serde_json::json!({"a": 2, "b": 1, "c": 1}),
+        ),
+        (
+            "y = new Mapping<String, Int> { [\"a\"] = this[\"b\"]; [\"b\"] = 2 }\n",
+            serde_json::json!({"a": 2, "b": 2}),
+        ),
+        (
+            "y = new Listing { this[1] + this[2]; 5; this[1] }\n",
+            serde_json::json!([10, 5, 5]),
+        ),
+        (
+            "y = new Listing { this[1].a; new { a = 1 } }\n",
+            serde_json::json!([1, {"a": 1}]),
+        ),
+    ] {
+        assert_eq!(eval(src)["y"], expected, "{src}");
+    }
+    for (src, expected) in [
+        (
+            "y = new Mapping { [\"a\"] = this[\"z\"]; [\"b\"] = 1 }\n",
+            "Cannot find key",
+        ),
+        (
+            "y = new Listing { this[1]; this[0] }\n",
+            "read before it was evaluated",
+        ),
+    ] {
+        let error = eval_fails(src);
+        assert!(error.contains(expected), "{src}: {error}");
+    }
+}

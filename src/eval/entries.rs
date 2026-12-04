@@ -736,6 +736,7 @@ impl Evaluator {
             generated: HashSet::default(),
             defined_by_layer: None,
             retries_done: false,
+            awaits_key: false,
         };
         self.record_unset_members(&cx, &mut st);
         // First pass: collect locals, class definitions, and type aliases in
@@ -760,6 +761,7 @@ impl Evaluator {
         // a member follows is looked up only for the first such entry.
         let mut last_member: Option<Option<usize>> = None;
         let mut shadow_epoch: Option<usize> = None;
+        let mut last_key: Option<Option<usize>> = None;
         let mut deferred_elements: Vec<(usize, usize, usize)> = Vec::new();
         for (entry_index, entry) in entries.iter().enumerate() {
             // A spread, and the collection or condition of a generator, are
@@ -810,11 +812,19 @@ impl Evaluator {
             // retried, so the state is snapshotted only then. Entries never add
             // to `failed_locals`, so empty before means empty after and the
             // rollback arm below cannot be taken.
-            let rollback = (!st.failed_locals.is_empty()).then(|| st.clone());
+            let last_key =
+                *last_key.get_or_insert_with(|| entries.iter().rposition(entry_may_write_key));
+            st.awaits_key = awaits_later_key(entries, entry_index, last_key);
+            let rollback = (!st.failed_locals.is_empty() || st.awaits_key).then(|| st.clone());
             let result = self.eval_output_entry(&cx, &mut st, entry_index, entry);
+            let awaited = std::mem::take(&mut st.awaits_key);
             match result {
                 Ok(()) => {}
-                Err(Error::Eval(message)) if rollback.is_some() && !st.failed_locals.is_empty() => {
+                Err(Error::Eval(message))
+                    if rollback.is_some()
+                        && (!st.failed_locals.is_empty()
+                            || (awaited && missing_key(&message).is_some())) =>
+                {
                     st = rollback.expect("checked by the guard");
                     failed_entries.push(FailedEntry {
                         index: entry_index,
@@ -1657,6 +1667,10 @@ impl Evaluator {
         };
         let value = match evaluated {
             Ok(value) => value,
+            // The whole entry waits for the key a later one writes.
+            Err(Error::Eval(message)) if st.awaits_key && missing_key(&message).is_some() => {
+                return Err(Error::Eval(message));
+            }
             // What can never be found waits with them, to be kept as the
             // member's failure.
             Err(Error::Eval(message)) if retryable || self.never_binds(cx, &message) => {
@@ -1713,6 +1727,7 @@ impl Evaluator {
         match result {
             Err(Error::Eval(message))
                 if (!st.failed_locals.is_empty() && !st.retries_done)
+                    || (st.awaits_key && missing_key(&message).is_some())
                     || !(super::failed::is_deferrable_member_failure(&message)
                         // What can never be found is the failure of this value
                         // alone.
@@ -2297,7 +2312,15 @@ impl Evaluator {
                 let entry_index = failed_entries[at].index;
                 let entry = &cx.entries[entry_index];
                 let before = st.clone();
-                match self.eval_output_entry(cx, st, entry_index, entry) {
+                st.awaits_key = !st.retries_done
+                    && awaits_later_key(
+                        cx.entries,
+                        entry_index,
+                        cx.entries.iter().rposition(entry_may_write_key),
+                    );
+                let result = self.eval_output_entry(cx, st, entry_index, entry);
+                st.awaits_key = false;
+                match result {
                     Ok(()) => {
                         recovered_entry = true;
                         failed_entries[at].done = true;
@@ -2585,6 +2608,9 @@ struct BodyState<'a> {
     /// Set once no retry can recover another entry: a failure while a `local`
     /// still waits is then final.
     retries_done: bool,
+    /// The entry being evaluated reads `this` and a later one may write the
+    /// key it reads, so a key it does not find is not yet its failure.
+    awaits_key: bool,
 }
 
 /// Whether a body needs its dynamic member names tracked for duplicates: it
@@ -2691,7 +2717,28 @@ fn missing_name(message: &str) -> Option<&str> {
         .and_then(|rest| rest.split('`').next())
 }
 
-fn missing_key(message: &str) -> Option<&str> {
+fn entry_may_write_key(entry: &Entry) -> bool {
+    matches!(
+        entry,
+        Entry::DynProperty(..)
+            | Entry::Elem(_)
+            | Entry::ForGenerator(_)
+            | Entry::WhenGenerator(_)
+            | Entry::Spread(_)
+    )
+}
+
+/// Whether the entry at `index` reads `this` before the last entry of the body
+/// that may write a key.
+pub(super) fn entry_mentions_this(entry: &Entry) -> bool {
+    entries_mention(std::slice::from_ref(entry), "this")
+}
+
+fn awaits_later_key(entries: &[Entry], index: usize, last_key: Option<usize>) -> bool {
+    last_key.is_some_and(|last| index < last) && entry_mentions_this(&entries[index])
+}
+
+pub(super) fn missing_key(message: &str) -> Option<&str> {
     message
         .strip_prefix("Cannot find key `")
         .and_then(|rest| rest.strip_suffix("`."))

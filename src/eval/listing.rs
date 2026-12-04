@@ -217,12 +217,19 @@ impl Evaluator {
                 .iter()
                 .filter(|entry| matches!(entry, Entry::Elem(_)))
                 .count();
+        // Elements that read through `this` one still to come.
+        let mut waiting: Vec<(usize, Expr, Scope)> = Vec::new();
         for entry in entries {
             if reads_this && matches!(entry, Entry::Elem(_) | Entry::DynProperty(..)) {
                 let mut snapshot = items.clone();
                 // Elements still to come, so `this` has about its final length.
-                snapshot.resize(total_len.max(items.len()), Value::Null);
+                snapshot.resize(
+                    total_len.max(items.len()),
+                    Value::Failed(PENDING_ELEMENT.into()),
+                );
                 listing_scope.set("this", Value::List(ListValue::new(this_kind, snapshot)));
+                // Reading a placeholder raises.
+                self.failed_seen = true;
             }
             match entry {
                 Entry::Predicate(..) => return Err(member_predicates_unsupported()),
@@ -250,7 +257,12 @@ impl Evaluator {
                 Entry::Elem(expr) => {
                     let (expr, elem_scope) = typed_listing_elem(expr, &listing_scope, elem_class);
                     let element = self.eval_expr(&expr, &elem_scope, depth + 1);
-                    items.push(self.defer_member_error(element)?)
+                    if reads_this && is_pending_element(&element) {
+                        waiting.push((items.len(), expr, elem_scope));
+                        items.push(Value::Failed(PENDING_ELEMENT.into()));
+                    } else {
+                        items.push(self.defer_member_error(element)?)
+                    }
                 }
                 Entry::DynProperty(index, value) => {
                     let index =
@@ -345,6 +357,23 @@ impl Evaluator {
                     }
                 }
                 _ => {}
+            }
+        }
+        // Evaluate them now, until none recovers: what is left reads itself.
+        let mut recovered = true;
+        while recovered && !waiting.is_empty() {
+            recovered = false;
+            for (position, expr, mut elem_scope) in std::mem::take(&mut waiting) {
+                let mut snapshot = items.clone();
+                snapshot.resize(total_len.max(items.len()), Value::Null);
+                elem_scope.set("this", Value::List(ListValue::new(this_kind, snapshot)));
+                let element = self.eval_expr(&expr, &elem_scope, depth + 1);
+                if is_pending_element(&element) {
+                    waiting.push((position, expr, elem_scope));
+                } else {
+                    items[position] = self.defer_member_error(element)?;
+                    recovered = true;
+                }
             }
         }
         Ok(())
@@ -681,6 +710,17 @@ fn reject_generated_property(scope: &Scope, body: &[Entry]) -> Result<()> {
 pub(super) const LISTING_ELEM_CLASS: &str = "\0listing_elem_class";
 
 /// An element expression, and the scope to evaluate it in. An untyped
+/// What reading an element not yet evaluated raises.
+const PENDING_ELEMENT: &str = "Listing element read before it was evaluated.";
+
+fn is_pending_element(result: &Result<Value>) -> bool {
+    match result {
+        Err(Error::Eval(message)) => message == PENDING_ELEMENT,
+        Ok(Value::Failed(message)) => &**message == PENDING_ELEMENT,
+        _ => false,
+    }
+}
+
 /// `new { ... }` of a `Listing<T>` becomes a `T`; any other element is kept.
 /// The class is bound by value: `T` may be visible only where the listing's
 /// type was declared, not in this scope.
