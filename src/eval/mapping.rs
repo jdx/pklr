@@ -1640,17 +1640,17 @@ impl Evaluator {
                 }
                 other => {
                     other?;
-                    // The entry may keep the failure as its value.
-                    map.values()
-                        .skip(before.0.len())
-                        .find_map(|value| match value {
-                            Value::Failed(message)
-                                if super::entries::missing_key(message).is_some() =>
-                            {
-                                Some(message.to_string())
-                            }
-                            _ => None,
-                        })
+                    // The entry may keep the failure as its value, also in place
+                    // of an inherited one.
+                    map.iter().find_map(|(key, value)| match value {
+                        Value::Failed(message)
+                            if super::entries::missing_key(message).is_some()
+                                && !matches!(before.0.get(key), Some(Value::Failed(_))) =>
+                        {
+                            Some(message.to_string())
+                        }
+                        _ => None,
+                    })
                 }
             };
             if missed.is_some() {
@@ -1659,7 +1659,9 @@ impl Evaluator {
             Ok(missed)
         };
         for (index, entry) in entries.iter().enumerate() {
+            // A generator or spread writes other keys too, so it cannot wait.
             let may_wait = bind_mapping_this
+                && matches!(entry, crate::parser::Entry::DynProperty(..))
                 && index + 1 < entries.len()
                 && super::entries::entry_mentions_this(entry);
             if !may_wait {

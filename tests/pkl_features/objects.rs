@@ -9468,6 +9468,22 @@ fn keys_spreads_conditions_and_collections_see_the_scope_around_their_body() {
 fn a_body_reads_through_this_what_a_later_entry_writes() {
     for (src, expected) in [
         (
+            "y = new Dynamic { a = this[\"k\"]; b = a + 1; c = b; [\"k\"] = 1 }\n",
+            serde_json::json!({"a": 1, "b": 2, "c": 2, "k": 1}),
+        ),
+        (
+            "local m = new Mapping<String, Int> { [\"a\"] = 0 }\ny = (m) { [\"a\"] = this[\"b\"]; [\"b\"] = 2 }\n",
+            serde_json::json!({"a": 2, "b": 2}),
+        ),
+        (
+            "y = new Listing { this[1]; when (true) { 5 } }\n",
+            serde_json::json!([5, 5]),
+        ),
+        (
+            "y = new Listing { default { x = 1 }; if (this[1] == 5) new {} else new {}; 5 }\n",
+            serde_json::json!([{"x": 1}, 5]),
+        ),
+        (
             "y = new Dynamic { a = this[\"k\"] + 1; [\"k\"] = 1 }\n",
             serde_json::json!({"a": 2, "k": 1}),
         ),

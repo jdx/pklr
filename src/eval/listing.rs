@@ -251,13 +251,19 @@ impl Evaluator {
                         );
                         Expr::Binop(BinOp::Add, Box::new(made), Box::new(Expr::ObjectBody(body)))
                     });
-                    let element = self.eval_expr(&element, &listing_scope, depth + 1);
-                    items.push(self.defer_member_error(element)?)
+                    let rewritten = element;
+                    let element = self.eval_expr(&rewritten, &listing_scope, depth + 1);
+                    if reads_this && is_pending_element(&element, entries_may_add(entries)) {
+                        waiting.push((items.len(), rewritten, listing_scope.clone()));
+                        items.push(Value::Failed(PENDING_ELEMENT.into()));
+                    } else {
+                        items.push(self.defer_member_error(element)?)
+                    }
                 }
                 Entry::Elem(expr) => {
                     let (expr, elem_scope) = typed_listing_elem(expr, &listing_scope, elem_class);
                     let element = self.eval_expr(&expr, &elem_scope, depth + 1);
-                    if reads_this && is_pending_element(&element) {
+                    if reads_this && is_pending_element(&element, entries_may_add(entries)) {
                         waiting.push((items.len(), expr, elem_scope));
                         items.push(Value::Failed(PENDING_ELEMENT.into()));
                     } else {
@@ -368,7 +374,7 @@ impl Evaluator {
                 snapshot.resize(total_len.max(items.len()), Value::Null);
                 elem_scope.set("this", Value::List(ListValue::new(this_kind, snapshot)));
                 let element = self.eval_expr(&expr, &elem_scope, depth + 1);
-                if is_pending_element(&element) {
+                if is_pending_element(&element, false) {
                     waiting.push((position, expr, elem_scope));
                 } else {
                     items[position] = self.defer_member_error(element)?;
@@ -713,12 +719,29 @@ pub(super) const LISTING_ELEM_CLASS: &str = "\0listing_elem_class";
 /// What reading an element not yet evaluated raises.
 const PENDING_ELEMENT: &str = "Listing element read before it was evaluated.";
 
-fn is_pending_element(result: &Result<Value>) -> bool {
+/// Whether `result` failed on an element still to come. While a generator or
+/// spread `may_add` elements, an index out of range may be one.
+fn is_pending_element(result: &Result<Value>, may_add: bool) -> bool {
+    let pending = |message: &str| {
+        message == PENDING_ELEMENT
+            || (may_add
+                && message.starts_with("Element index `")
+                && message.contains("is out of range"))
+    };
     match result {
-        Err(Error::Eval(message)) => message == PENDING_ELEMENT,
-        Ok(Value::Failed(message)) => &**message == PENDING_ELEMENT,
+        Err(Error::Eval(message)) => pending(message),
+        Ok(Value::Failed(message)) => pending(message),
         _ => false,
     }
+}
+
+fn entries_may_add(entries: &[Entry]) -> bool {
+    entries.iter().any(|entry| {
+        matches!(
+            entry,
+            Entry::Spread(_) | Entry::ForGenerator(_) | Entry::WhenGenerator(_)
+        )
+    })
 }
 
 /// `new { ... }` of a `Listing<T>` becomes a `T`; any other element is kept.
