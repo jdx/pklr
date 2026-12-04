@@ -9478,6 +9478,10 @@ fn keys_spreads_conditions_and_collections_see_the_scope_around_their_body() {
 fn a_body_reads_through_this_what_a_later_entry_writes() {
     for (src, expected) in [
         (
+            "local m = new Mapping { [\"a\"] = this[\"gone\"] }\ny = (m) { [\"a\"] = this[\"b\"]; [\"b\"] = 2 }\n",
+            serde_json::json!({"a": 2, "b": 2}),
+        ),
+        (
             "y = new Dynamic { a = this[\"k\"]; b = a + 1; c = b; [\"k\"] = 1 }\n",
             serde_json::json!({"a": 1, "b": 2, "c": 2, "k": 1}),
         ),
