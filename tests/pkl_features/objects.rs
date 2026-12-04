@@ -9598,3 +9598,21 @@ fn a_marked_alternative_is_not_read_as_a_quoted_name() {
     let error = eval_fails("typealias A = B\ntypealias B = A\nclass Z { x: A }\ny = new Z {}.x\n");
     assert!(!error.is_empty());
 }
+
+#[test]
+fn a_dynamic_answers_about_its_properties_without_reading_its_elements() {
+    let src = "local d = new Dynamic { throw(\"boom\") }\na = d.hasProperty(\"missing\")\nb = d.getPropertyOrNull(\"missing\")\nc = d.getClass().simpleName\n";
+    let out = eval(src);
+    assert_eq!(out["a"], serde_json::json!(false));
+    assert_eq!(out["b"], serde_json::Value::Null);
+    assert_eq!(out["c"], serde_json::json!("Dynamic"));
+}
+
+#[test]
+fn retried_entries_keep_their_order_through_this() {
+    let src = "local d = new Dynamic {\n  local x = q\n  f = () -> this\n  q = p\n  p = 1\n  [\"a\"] = x\n  [\"b\"] = x\n  [\"c\"] = 2\n  [\"d\"] = x\n}\ny = d.toMap().keys.toList()\nz = d.f.apply().toMap().keys.toList()\n";
+    let out = eval(src);
+    let order = serde_json::json!(["f", "q", "p", "a", "b", "c", "d"]);
+    assert_eq!(out["y"], order);
+    assert_eq!(out["z"], order);
+}
