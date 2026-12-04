@@ -9265,3 +9265,18 @@ fn a_replayed_chain_of_body_amendments_is_restored_once() {
     let src = "class S { limit = 0; items: Listing(length <= limit) = new Listing {} }\nlocal s = new S { items { 1 } }\nlocal t = (s) { items { 2 } }\ny = ((t) { limit = 5 }).items\n";
     assert_eq!(eval(src)["y"], serde_json::json!([1, 2]));
 }
+
+#[test]
+fn adding_members_to_an_element_only_dynamic_does_not_read_its_elements() {
+    let base = "local d = new Dynamic { throw(\"boom\"); 2 }\n";
+    for (read, expected) in [
+        ("((d) { n = 1 }).n", 1),
+        ("((d) { n = 1 })[1]", 2),
+        ("(((d) { n = 1 }) { m = 2 })[1]", 2),
+    ] {
+        let src = format!("{base}y = {read}\n");
+        assert_eq!(eval(&src)["y"], serde_json::json!(expected), "{src}");
+    }
+    let error = eval_fails(&format!("{base}y = ((d) {{ n = 1 }})[0]\n"));
+    assert!(error.contains("boom"), "{error}");
+}
