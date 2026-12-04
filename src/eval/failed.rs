@@ -189,8 +189,8 @@ pub(super) fn same_storage(a: &Value, b: &Value) -> bool {
     }
 }
 
-/// Whether two objects are the same, down to the members that failed. Pkl
-/// finds them equal.
+/// Whether two instances of a class are the same, down to the members that
+/// failed. Pkl finds them equal, but reads every member of a `Dynamic`.
 fn fail_alike(a: &Value, b: &Value) -> bool {
     let (Value::Object(a_map, Some(a_source)), Value::Object(b_map, Some(b_source))) = (a, b)
     else {
@@ -198,7 +198,8 @@ fn fail_alike(a: &Value, b: &Value) -> bool {
     };
     // A failure further down is not compared, so it is read.
     let nested = |map: &ObjectMap| map.values().any(|value| deep_failed(value).is_some());
-    a_source.poisoned_members.is_some()
+    a_source.type_name.is_some()
+        && a_source.poisoned_members.is_some()
         && a_source.poisoned_members == b_source.poisoned_members
         && !nested(a_map)
         && !nested(b_map)
@@ -224,12 +225,18 @@ fn deep_failed(value: &Value) -> Option<&str> {
                 if !seen.insert(Arc::as_ptr(map) as *const () as usize) {
                     continue;
                 }
-                // A failed member of a class instance, which reading every
-                // member raises. A class declaration's members are only its
-                // defaults.
+                // A class declaration's members are only its defaults, and a
+                // class is compared by identity.
+                if source
+                    .as_ref()
+                    .is_some_and(|source| source.kind == ObjectKind::Class)
+                {
+                    continue;
+                }
+                // A failed member of an instance, which reading every member
+                // raises.
                 if let Some(member) = source
                     .as_ref()
-                    .filter(|source| source.kind != ObjectKind::Class)
                     .and_then(|source| source.poisoned_members.as_ref())
                     .and_then(|members| members.values().find(|member| member.rendered))
                 {
@@ -280,54 +287,64 @@ impl Evaluator {
         {
             return Ok(());
         }
-        self.raise_paired_failures(a, b, &mut HashSet::default())
+        self.raise_paired_failures(a, b, &mut HashSet::default())?;
+        Ok(())
     }
 
-    /// `raise_compared_failures` for values holding a failure. A pair of lists
-    /// met again through another path is not walked twice.
+    /// `raise_compared_failures` for values holding a failure, returning
+    /// whether they are equal: like the comparison, it reads nothing past the
+    /// first difference. A pair of lists met again through another path is not
+    /// walked twice.
     fn raise_paired_failures(
         &self,
         a: &Value,
         b: &Value,
         seen: &mut HashSet<(usize, usize)>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if crate::stack::exhausted() {
             crate::stack::limit_hit();
             return Err(Error::Eval("maximum recursion depth exceeded".into()));
         }
         if same_storage(a, b) || fail_alike(a, b) {
-            return Ok(());
+            return Ok(true);
         }
         match (a, b) {
             (Value::List(a_items), Value::List(b_items))
                 if a_items.kind() != b_items.kind() || a_items.len() != b_items.len() =>
             {
-                return Ok(());
+                return Ok(false);
             }
-            (Value::List(a_items), Value::List(b_items)) if a_items.kind() != ListKind::Set => {
+            // The elements of a `Dynamic` are all read, like its members.
+            (Value::List(a_items), Value::List(b_items))
+                if !matches!(a_items.kind(), ListKind::Set | ListKind::Dynamic) =>
+            {
+                // The walk ends at a difference, so a pair met before was equal.
                 if !seen.insert((a_items.storage_addr(), b_items.storage_addr())) {
-                    return Ok(());
+                    return Ok(true);
                 }
-                return a_items
-                    .iter()
-                    .zip(b_items.iter())
-                    .try_for_each(|(a, b)| self.raise_paired_failures(a, b, seen));
+                for (a, b) in a_items.iter().zip(b_items.iter()) {
+                    if !self.raise_paired_failures(a, b, seen)? {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
             }
             // Values of different types or classes differ without being read.
             (Value::Object(_, a_source), Value::Object(_, b_source))
                 if object_kinds_match(a_source.as_deref(), b_source.as_deref()) == Some(false) =>
             {
-                return Ok(());
+                return Ok(false);
             }
             (Value::Failed(_), _) | (_, Value::Failed(_)) => {}
             (Value::List(_), Value::List(_)) | (Value::Object(..), Value::Object(..)) => {}
             // An element-only `Dynamic` is held as a list.
             (Value::List(list), Value::Object(..)) | (Value::Object(..), Value::List(list))
                 if list.kind() == ListKind::Dynamic => {}
-            _ => return Ok(()),
+            _ => return Ok(values_eq(a, b)),
         }
         self.raise_deep_failed(a)?;
-        self.raise_deep_failed(b)
+        self.raise_deep_failed(b)?;
+        Ok(values_eq(a, b))
     }
 
     /// The error of a failed member inside `value`, for an operation that

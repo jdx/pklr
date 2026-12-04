@@ -400,3 +400,46 @@ fn values_of_different_types_differ_without_being_read() {
         assert_eq!(value, json!({"y": false}), "{read}");
     }
 }
+
+#[test]
+fn comparing_lists_reads_nothing_past_the_first_difference() {
+    const CLASS: &str = "class S { check = throw(\"boom\") }\n";
+    const OK: &str = "new S { check = \"ok\" }";
+    for (read, expected) in [
+        (format!("List(0, new S {{}}) == List(1, {OK})"), false),
+        (format!("List(0, new S {{}}) != List(1, {OK})"), true),
+        (
+            format!("List(List(0), new S {{}}) == List(List(1), {OK})"),
+            false,
+        ),
+    ] {
+        let value = eval(&format!("{CLASS}y = {read}\n")).unwrap();
+        assert_eq!(value, json!({"y": expected}), "{read}");
+    }
+    assert_fails(
+        &format!("{CLASS}y = List(new S {{}}, 0) == List({OK}, 1)\n"),
+        "boom",
+    );
+}
+
+#[test]
+fn comparing_dynamics_reads_their_failed_members() {
+    const CLASS: &str = "class S { check = throw(\"boom\") }\nlocal x = new S {}\n";
+    for read in [
+        "new S {}.toDynamic() == new S {}.toDynamic()",
+        "(new S {}.toDynamic()) { new S {} } == (new S {}.toDynamic()) { new S {} }",
+        "new Dynamic { new S {} } == new Dynamic { new S {} }",
+        "new Dynamic { x } == new Dynamic { x }",
+    ] {
+        assert_fails(&format!("{CLASS}y = {read}\n"), "boom");
+    }
+}
+
+#[test]
+fn classes_do_not_read_their_defaults() {
+    let value = eval(
+        "class T { check = throw(\"boom\") }\nclass S { child = new T {} }\nclass U {}\nn = new T { check = \"\" }.check\ny = Set(S, U).length\n",
+    )
+    .unwrap();
+    assert_eq!(value, json!({"n": "", "y": 2}));
+}
