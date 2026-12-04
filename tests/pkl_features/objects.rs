@@ -9279,3 +9279,9 @@ fn a_restored_body_amendment_evaluates_the_value_it_amends_again() {
         assert_eq!(eval(&src)["y"], serde_json::json!(kept), "{src}");
     }
 }
+
+#[test]
+fn a_replayed_chain_of_body_amendments_is_restored_once() {
+    let src = "class S { limit = 0; items: Listing(length <= limit) = new Listing {} }\nlocal s = new S { items { 1 } }\nlocal t = (s) { items { 2 } }\ny = ((t) { limit = 5 }).items\n";
+    assert_eq!(eval(src)["y"], serde_json::json!([1, 2]));
+}

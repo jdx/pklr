@@ -3288,7 +3288,12 @@ fn restore_assignments(value: Value, written: &Value, failures: &IndexMap<Name, 
             scopes.push(scope);
             continue;
         };
-        if replaced(entry).is_none() {
+        // The chain goes in once, where the last failure stood.
+        if replaced(entry).is_none()
+            || restored.entries[index + 1..]
+                .iter()
+                .any(|later| replaced(later).as_ref() == Some(name))
+        {
             continue;
         }
         // Every assignment as the first pass recorded it: a body amends the
