@@ -2696,6 +2696,7 @@ fn never_writes(entries: &[Entry], key: &str) -> bool {
 fn declares(entries: &[Entry], name: &str) -> bool {
     entries.iter().any(|entry| match entry {
         Entry::Property(prop) => &*prop.name == name,
+        Entry::ClassDef(declared, ..) | Entry::TypeAlias(declared, ..) => declared.as_str() == name,
         Entry::ForGenerator(generator) => declares(&generator.body, name),
         Entry::WhenGenerator(generator) => {
             declares(&generator.body, name)
