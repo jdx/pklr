@@ -9248,3 +9248,25 @@ fn a_restored_body_amendment_keeps_the_bindings_of_the_value_it_amends() {
     let src = "class C { kept: String = \"d\"; n = 1 }\nclass S { limit = 1; child: C(n <= limit) = new C {} }\nlocal function make(x) = new S { child = new C { kept = x } }\nlocal x = \"other\"\nlocal s = (make(\"arg\")) { child { n = 2 } }\ny = ((s) { limit = 3 }).child\n";
     assert_eq!(eval(src)["y"], serde_json::json!({"kept": "arg", "n": 2}));
 }
+
+#[test]
+fn a_restored_body_amendment_evaluates_the_value_it_amends_again() {
+    let class = "class C { kept: String = \"d\"; n = 1 }\n";
+    for (properties, amendment, kept) in [
+        (
+            "limit = 1; w = \"a\"; child: C(n <= limit) = new C { kept = w }",
+            "w = \"b\"; limit = 3",
+            "b",
+        ),
+        (
+            "limit = 1; hidden child: C(n <= limit) = new C { kept = \"h\" }",
+            "limit = 3",
+            "h",
+        ),
+    ] {
+        let src = format!(
+            "{class}class S {{ {properties} }}\nlocal s = new S {{ child {{ n = 2 }} }}\ny = ((s) {{ {amendment} }}).child.kept\n"
+        );
+        assert_eq!(eval(&src)["y"], serde_json::json!(kept), "{src}");
+    }
+}

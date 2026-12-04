@@ -824,12 +824,7 @@ impl Evaluator {
             }
             let replayed =
                 self.eval_amended_object(base_map, &failing_base, &failing, current_scope, depth)?;
-            return Ok(restore_assignments(
-                replayed,
-                &result,
-                base_map,
-                &mistyped_overrides,
-            ));
+            return Ok(restore_assignments(replayed, &result, &mistyped_overrides));
         }
         // An amendment that now gives a member its value ends its earlier
         // undefined state.
@@ -3262,68 +3257,50 @@ fn failed_property(prop: &Property, message: &str) -> Property {
     prop
 }
 
-/// The binding a restored body amendment reads the value it amends from.
-const RESTORED_BASE: &str = "#restored-base";
-
 /// Put back into the source of `value` the assignments that `written` records
 /// where `value` has their failures, so that a later amendment evaluates them
 /// again.
-fn restore_assignments(
-    value: Value,
-    written: &Value,
-    base_map: &ObjectMap,
-    failures: &IndexMap<Name, String>,
-) -> Value {
+fn restore_assignments(value: Value, written: &Value, failures: &IndexMap<Name, String>) -> Value {
     let Value::Object(map, Some(mut source)) = value else {
         return value;
     };
     let Value::Object(_, Some(written)) = written else {
         return Value::Object(map, Some(source));
     };
-    let restored = Arc::make_mut(&mut source);
-    let mut scopes = restored.entry_scopes.clone();
-    scopes.resize(restored.entries.len(), None);
-    for (index, entry) in Arc::make_mut(&mut restored.entries).iter_mut().enumerate() {
+    // Whether `entry` is the failure that replaced an assignment, and of what.
+    let replaced = |entry: &Entry| {
         let Entry::Property(prop) = entry else {
+            return None;
+        };
+        let failure = failures.get(prop.name.as_ref())?;
+        matches!(&prop.value, Some(Expr::Throw(message))
+            if matches!(&**message, Expr::String(message) if **message == **failure))
+        .then(|| prop.name.clone())
+    };
+    let names: Vec<Name> = source.entries.iter().filter_map(replaced).collect();
+    let restored = Arc::make_mut(&mut source);
+    let mut entries = Vec::new();
+    let mut scopes = Vec::new();
+    for (index, entry) in restored.entries.iter().enumerate() {
+        let scope = restored.entry_scopes.get(index).cloned().flatten();
+        let Some(name) = names.iter().find(|name| assignment(entry, name).is_some()) else {
+            entries.push(entry.clone());
+            scopes.push(scope);
             continue;
         };
-        let name = prop.name.clone();
-        let replaced = failures.get(name.as_ref()).is_some_and(|failure| {
-            matches!(&prop.value, Some(Expr::Throw(message))
-                if matches!(&**message, Expr::String(message) if **message == **failure))
-        });
-        if !replaced {
+        if replaced(entry).is_none() {
             continue;
         }
-        // The assignment as the amendment recorded it before it failed, with
-        // the type it declares and the scope it was written in.
-        if let Some(at) = written
-            .entries
-            .iter()
-            .rposition(|entry| assignment(entry, &name).is_some())
-        {
-            *entry = written.entries[at].clone();
-            scopes[index] = written.entry_scopes.get(at).cloned().flatten();
-        }
-        // A body alone amends the value the member had, which carries the
-        // bindings it was made with.
-        if let Entry::Property(prop) = entry
-            && prop.value.is_none()
-            && let Some(body) = &prop.body
-            && let Some(base) = base_map.get(name.as_ref())
-        {
-            let base = Expr::TemplateLocals(
-                LocalBindings(Arc::new(vec![(Arc::from(RESTORED_BASE), base.clone())])),
-                Box::new(Expr::Ident(RESTORED_BASE.to_string())),
-            );
-            let overlay = Expr::ObjectBody(body.clone());
-            *prop = Arc::new(Property {
-                value: Some(Expr::Binop(BinOp::Add, Box::new(base), Box::new(overlay))),
-                body: None,
-                ..(**prop).clone()
-            });
+        // Every assignment as the first pass recorded it: a body amends the
+        // ones before it, each in the scope it was written in.
+        for (at, entry) in written.entries.iter().enumerate() {
+            if assignment(entry, name).is_some() {
+                entries.push(entry.clone());
+                scopes.push(written.entry_scopes.get(at).cloned().flatten());
+            }
         }
     }
+    restored.entries = entries.into();
     restored.entry_scopes = scopes;
     Value::Object(map, Some(source))
 }
