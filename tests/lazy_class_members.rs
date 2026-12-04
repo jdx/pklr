@@ -766,3 +766,15 @@ fn super_text_reports_a_failed_inherited_value() {
     let error = result.unwrap_err().to_string();
     assert!(error.contains("boom"), "{error}");
 }
+
+#[test]
+fn interpolating_an_object_reports_a_nested_failed_member() {
+    const BAD: &str = "new Dynamic { bad = throw(\"boom\") }";
+    for src in [
+        format!("local d = new Dynamic {{ child = {BAD} }}\ny = \"\\(d)\""),
+        format!("local d = new Dynamic {{ child = new Listing {{ {BAD} }} }}\ny = d.toString()"),
+        format!("y = \"\\(List({BAD}))\""),
+    ] {
+        assert_fails(&format!("{src}\n"), "boom");
+    }
+}
