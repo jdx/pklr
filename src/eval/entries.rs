@@ -595,12 +595,15 @@ impl Evaluator {
                     .iter()
                     .map(|(key, value)| (key.clone(), value.clone())),
             );
+            // A member that failed has no value left over from an outer body.
+            let failed = receiver_failures(scope, members);
+            receiver.retain(|key, _| !failed.contains_key(&**key));
             Arc::new(receiver)
         });
         if let Some(members) = receiver_members {
             child_scope.set(RECEIVER_THIS, Value::Bool(true));
             // The receiver lacks its failed members; reading one raises.
-            child_scope.set_this_failures(members.failures());
+            child_scope.set_this_failures(receiver_failures(scope, members));
         }
         let this_aliases = Vec::<Name>::new();
         // With `pkl:ref` in use, `this` of an instance body keeps the class it
@@ -2904,4 +2907,13 @@ fn drop_hidden_generated_members(map: &mut ObjectMap, generated: &ObjectMap, bas
             map.shift_remove(key);
         }
     }
+}
+
+/// The failed members of the receiver of a generator body written in `scope`:
+/// those already kept, and those still waiting for a retry.
+fn receiver_failures(scope: &Scope, members: &ReceiverMembers<'_>) -> ObjectMap {
+    let mut failures = scope.this_failures();
+    failures.retain(|name, _| !members.own.contains_key(&**name));
+    failures.extend(members.failures());
+    failures
 }

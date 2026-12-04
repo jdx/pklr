@@ -8830,3 +8830,9 @@ fn a_generator_body_reads_the_failure_of_a_receiver_member() {
     assert_eq!(eval(src)["y"], serde_json::json!(1));
     assert!(eval_fails(&src.replace("d.c", "d.b")).contains("boom"));
 }
+
+#[test]
+fn a_nested_generator_does_not_read_a_value_a_failure_replaced() {
+    let src = "local base = new Dynamic { a = 1 }\ny = ((base) { when (true) { a = throw(\"boom\"); when (true) { b = this.a } } }).b\n";
+    assert!(eval_fails(src).contains("boom"));
+}
