@@ -8827,3 +8827,44 @@ fn imported_classes_naming_themselves_complete_through_a_symlinked_directory() {
     let json = pklr::eval_to_json(&dir.join("link/main.pkl")).unwrap();
     assert_eq!(json["n"]["children"][0][0]["s"], "d");
 }
+
+#[test]
+fn a_captured_this_alias_does_not_read_a_failed_local() {
+    for read in ["t?.a", "this?.a"] {
+        let src = format!(
+            "local d = new Dynamic {{ local t = this; local a = throw(\"boom\"); x = 1; f = () -> {read}; r = f.apply() ?? 2 }}\ny = d.r\n"
+        );
+        assert_eq!(eval(&src)["y"], serde_json::json!(2), "{src}");
+    }
+}
+
+#[test]
+fn this_does_not_read_the_inherited_value_of_a_member_a_generator_fails() {
+    let error = eval_fails(
+        "local base = new Dynamic { a = 2 }\nlocal d = (base) { when (true) { a = throw(\"boom\"); c = this.a } }\ny = d.c\n",
+    );
+    assert!(error.contains("boom"), "{error}");
+}
+
+#[test]
+fn super_skips_only_a_generator_that_assigned_the_member() {
+    for generator in [
+        "when (false) { local q = 7; a = q }",
+        "when (true) { local a = 9 }",
+    ] {
+        let src = format!(
+            "local base = new Dynamic {{ b = 1; a = b }}\nlocal m = (base) {{ {generator} }}\ny = (m) {{ b = 5; a = super.a }}\n"
+        );
+        assert_eq!(
+            eval(&src)["y"],
+            serde_json::json!({"a": 5, "b": 5}),
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn replacing_an_entry_discards_a_generated_amendment_of_it() {
+    let src = "local base = new Dynamic { [\"a\"] = new Dynamic { x = 1 } }\nlocal m = (base) { when (true) { [\"a\"] { x = 7 } } }\ny = (m) { [\"a\"] = new Dynamic { x = 5 } }\n";
+    assert_eq!(eval(src)["y"]["a"], serde_json::json!({"x": 5}));
+}

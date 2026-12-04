@@ -2687,7 +2687,11 @@ fn without_replaced_assignments(
                         has_modifier(&prop.modifiers, Modifier::Local)
                             || !properties.contains(&*prop.name)
                     }
-                    _ => literal_entry_key(entry).is_none_or(|key| !keys.contains_key(&key)),
+                    // A body amending the replaced entry goes with it.
+                    Entry::DynProperty(key, _) => {
+                        literal_key(key).is_none_or(|key| !keys.contains_key(&key))
+                    }
+                    _ => true,
                 })
                 .map(|entry| without_replaced_assignments(entry.clone(), properties, keys))
                 .collect(),
