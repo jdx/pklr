@@ -1513,7 +1513,7 @@ impl Evaluator {
                 );
                 // Like an entry, an element is evaluated only when read.
                 let value = self.eval_expr(expr, &active_scope, cx.depth + 1);
-                st.elements.push(self.defer_output_error(st, value)?);
+                st.elements.push(self.defer_output_error(cx, st, value)?);
             }
             Entry::ClassDef(..) | Entry::TypeAlias(..) => {} // handled in scope setup
             Entry::Predicate(..) => return Err(member_predicates_unsupported()),
@@ -1684,11 +1684,25 @@ impl Evaluator {
     /// The value of an element or entry, keeping its failure until it is read.
     /// A name or property not found, or a failure while a `local` still waits,
     /// propagates so that the body can retry.
-    fn defer_output_error(&mut self, st: &BodyState, result: Result<Value>) -> Result<Value> {
+    fn defer_output_error(
+        &mut self,
+        cx: &BodyContext,
+        st: &BodyState,
+        result: Result<Value>,
+    ) -> Result<Value> {
         match result {
             Err(Error::Eval(message))
                 if (!st.failed_locals.is_empty() && !st.retries_done)
-                    || !super::failed::is_deferrable_member_failure(&message) =>
+                    || !(super::failed::is_deferrable_member_failure(&message)
+                        // What can never be found is the failure of this value
+                        // alone.
+                        || (missing_key(&message).is_some_and(|key| {
+                            self.open_bodies.iter().all(|body| never_writes(body, key))
+                        }))
+                        // A member this body declares may only be waiting.
+                        || (self.never_binds(cx, &message)
+                            && !missing_name(&message)
+                                .is_some_and(|name| declares(cx.entries, name)))) =>
             {
                 Err(Error::Eval(message))
             }
@@ -1700,11 +1714,7 @@ impl Evaluator {
     /// a property or method that no body around the one being evaluated
     /// declares. Such a body may bind it later and evaluate this one again.
     fn never_binds(&self, cx: &BodyContext, message: &str) -> bool {
-        let Some(name) = message
-            .strip_prefix("Cannot find property `")
-            .or_else(|| message.strip_prefix("Cannot find method `"))
-            .and_then(|rest| rest.split('`').next())
-        else {
+        let Some(name) = missing_name(message) else {
             return false;
         };
         // A class may be supplied what it reads by an instance or a subclass.
@@ -1843,7 +1853,7 @@ impl Evaluator {
             // so nested property amendments work properly.
             let amended =
                 self.eval_amended_object(template_map, src, body, &active_scope, cx.depth);
-            let mut result = self.defer_output_error(st, amended)?;
+            let mut result = self.defer_output_error(cx, st, amended)?;
             // Propagate the template's type_name so converters can match.
             if let Some(ref tn) = src.type_name
                 && let Value::Object(_, ref mut result_src) = result
@@ -1889,7 +1899,7 @@ impl Evaluator {
                 })
         };
         // An entry is evaluated only when read.
-        let val = self.defer_output_error(st, val)?;
+        let val = self.defer_output_error(cx, st, val)?;
         drop(active_scope);
         cx.entry_owners.release_this(&st.this_aliases);
         props_insert_mapping(
@@ -2652,10 +2662,30 @@ pub(super) fn body_member_is_non_const(entries: &[Entry], name: &str) -> bool {
     })
 }
 
-/// Names a body can define as object properties, including names in generator
-/// branches that may later bind. They must shadow enclosing bindings while a
-/// const local waits to learn whether the branch actually produces them.
 /// Whether a body declares `name`, as a member or a `local`, in any branch.
+fn missing_name(message: &str) -> Option<&str> {
+    message
+        .strip_prefix("Cannot find property `")
+        .or_else(|| message.strip_prefix("Cannot find method `"))
+        .and_then(|rest| rest.split('`').next())
+}
+
+fn missing_key(message: &str) -> Option<&str> {
+    message
+        .strip_prefix("Cannot find key `")
+        .and_then(|rest| rest.strip_suffix("`."))
+}
+
+/// Whether no entry of a body can define the key rendered as `key`: each key
+/// it writes is a literal, and another.
+fn never_writes(entries: &[Entry], key: &str) -> bool {
+    entries.iter().all(|entry| match entry {
+        Entry::DynProperty(Expr::String(written), _) => format!("{:?}", &**written) != key,
+        Entry::Property(_) | Entry::Elem(_) | Entry::ClassDef(..) | Entry::TypeAlias(..) => true,
+        _ => false,
+    })
+}
+
 fn declares(entries: &[Entry], name: &str) -> bool {
     entries.iter().any(|entry| match entry {
         Entry::Property(prop) => &*prop.name == name,

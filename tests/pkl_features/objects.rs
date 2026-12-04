@@ -9183,3 +9183,14 @@ fn a_mistyped_assignment_in_a_when_leaves_siblings_readable() {
     let src = "class S { check: String = \"a\"; child: Dynamic = new Dynamic { x = 1 } }\nlocal s = new S { when (true) { check = 5 }; child = new { x = 2 } }\ny = s.child.x\n";
     assert_eq!(eval(src)["y"], serde_json::json!(2));
 }
+
+#[test]
+fn an_entry_that_can_never_be_found_fails_only_where_read() {
+    for value in ["nope.x", "m[\"zz\"]"] {
+        let src = format!(
+            "local m = new Mapping {{ [\"q\"] = 1 }}\nlocal d = new Dynamic {{ [\"a\"] = {value}; [\"b\"] = 2 }}\ny = d[\"b\"]\n"
+        );
+        assert_eq!(eval(&src)["y"], serde_json::json!(2), "{src}");
+        assert!(eval_fails(&src.replace("d[\"b\"]", "d[\"a\"]")).contains("Cannot find"));
+    }
+}
