@@ -197,10 +197,7 @@ fn fail_alike(a: &Value, b: &Value) -> bool {
         return false;
     };
     // A failure further down is not compared, so it is read.
-    let nested = |map: &ObjectMap| {
-        map.values()
-            .any(|value| deep_failed(value, 0, &mut HashSet::default()).is_some())
-    };
+    let nested = |map: &ObjectMap| map.values().any(|value| deep_failed(value).is_some());
     a_source.poisoned_members.is_some()
         && a_source.poisoned_members == b_source.poisoned_members
         && !nested(a_map)
@@ -209,41 +206,44 @@ fn fail_alike(a: &Value, b: &Value) -> bool {
 }
 
 /// The first failed member anywhere inside `value`. A collection met again
-/// through another path is not walked twice.
-fn deep_failed<'v>(value: &'v Value, depth: usize, seen: &mut HashSet<usize>) -> Option<&'v str> {
-    if depth > 64 {
-        return None;
-    }
-    match value {
-        Value::Failed(message) => Some(message),
-        Value::List(items) => {
-            if !seen.insert(items.storage_addr()) {
-                return None;
+/// through another path is not walked twice. The walk keeps its own stack, so
+/// it reaches a failure however deeply it is nested.
+fn deep_failed(value: &Value) -> Option<&str> {
+    let mut seen = HashSet::default();
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        let first_child = pending.len();
+        match value {
+            Value::Failed(message) => return Some(message),
+            Value::List(items) => {
+                if seen.insert(items.storage_addr()) {
+                    pending.extend(items.iter());
+                }
             }
-            items
-                .iter()
-                .find_map(|item| deep_failed(item, depth + 1, seen))
+            Value::Object(map, source) => {
+                if !seen.insert(Arc::as_ptr(map) as *const () as usize) {
+                    continue;
+                }
+                // A failed member of a class instance, which reading every
+                // member raises. A class declaration's members are only its
+                // defaults.
+                if let Some(member) = source
+                    .as_ref()
+                    .filter(|source| source.kind != ObjectKind::Class)
+                    .and_then(|source| source.poisoned_members.as_ref())
+                    .and_then(|members| members.values().find(|member| member.rendered))
+                {
+                    return Some(&member.message);
+                }
+                pending.extend(map.values());
+                pending.extend(source.iter().flat_map(|source| source.elements.iter()));
+            }
+            _ => {}
         }
-        Value::Object(map, source) => {
-            if !seen.insert(Arc::as_ptr(map) as *const () as usize) {
-                return None;
-            }
-            // A failed member of a class instance, which reading every member
-            // raises. A class declaration's members are only its defaults.
-            if let Some(member) = source
-                .as_ref()
-                .filter(|source| source.kind != ObjectKind::Class)
-                .and_then(|source| source.poisoned_members.as_ref())
-                .and_then(|members| members.values().find(|member| member.rendered))
-            {
-                return Some(&member.message);
-            }
-            map.values()
-                .chain(source.iter().flat_map(|source| source.elements.iter()))
-                .find_map(|item| deep_failed(item, depth + 1, seen))
-        }
-        _ => None,
+        // Popped from the end, so the first child goes last.
+        pending[first_child..].reverse();
     }
+    None
 }
 
 impl Evaluator {
@@ -269,7 +269,7 @@ impl Evaluator {
 
     /// Whether a member of `value` failed.
     pub(super) fn holds_failed(&self, value: &Value) -> bool {
-        self.failed_seen && deep_failed(value, 0, &mut HashSet::default()).is_some()
+        self.failed_seen && deep_failed(value).is_some()
     }
 
     /// The error comparing `a` with `b` raises. A value equals itself, and
@@ -321,7 +321,7 @@ impl Evaluator {
         if !self.failed_seen {
             return Ok(());
         }
-        match deep_failed(value, 0, &mut HashSet::default()) {
+        match deep_failed(value) {
             Some(message) => Err(Error::Eval(message.to_string())),
             None => Ok(()),
         }

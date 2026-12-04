@@ -367,3 +367,19 @@ fn amending_a_converted_dynamic_with_an_element_keeps_its_failed_members() {
     let value = eval(&format!("{CLASS}y = x[0]\n")).unwrap();
     assert_eq!(value, json!({"y": 1}));
 }
+
+#[test]
+fn comparing_reaches_a_deeply_nested_failure() {
+    let mut src =
+        format!("{THROWS}local a0 = new S {{}}\nlocal b0 = new S {{ scheme = \"ok\" }}\n");
+    for i in 1..=70 {
+        src += &format!(
+            "local a{i} = List(a{})\nlocal b{i} = List(b{})\n",
+            i - 1,
+            i - 1
+        );
+    }
+    for read in ["a70 == b70", "Set(a70).length"] {
+        assert_fails(&format!("{src}y = {read}\n"), "set scheme");
+    }
+}
