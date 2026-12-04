@@ -1198,7 +1198,8 @@ impl Evaluator {
                         });
                         let mut amend_scope = entry_scope.child();
                         amend_scope.set("#parent:value", base);
-                        let val = self.eval_expr(&amended, &amend_scope, depth + 1)?;
+                        let val = self.eval_expr(&amended, &amend_scope, depth + 1);
+                        let val = self.defer_member_error(val)?;
                         map.insert(storage_key, val.into_entry_value());
                         continue;
                     }
@@ -1242,7 +1243,8 @@ impl Evaluator {
                             }
                             other => other,
                         };
-                        let val = self.eval_value_amendment(base, body, entry_scope, depth)?;
+                        let val = self.eval_value_amendment(base, body, entry_scope, depth);
+                        let val = self.defer_member_error(val)?;
                         map.insert(storage_key, val.into_entry_value());
                         continue;
                     }
@@ -1264,7 +1266,8 @@ impl Evaluator {
                     {
                         let ty = crate::parser::parse_type_name(name.trim_start_matches('*'))?;
                         apply_mapping_type_annotation(&mut base, Some(&ty), entry_scope);
-                        let val = self.eval_value_amendment(base, body, entry_scope, depth)?;
+                        let val = self.eval_value_amendment(base, body, entry_scope, depth);
+                        let val = self.defer_member_error(val)?;
                         map.insert(storage_key, val.into_entry_value());
                         continue;
                     }
