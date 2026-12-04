@@ -750,7 +750,10 @@ impl Evaluator {
             || matches!(&result, Value::Object(map, Some(source)) if has_stale_undefined(source, map)))
             && let Value::Object(map, Some(source)) = result
         {
-            self.rendered_member_failed |= type_failures.values().any(|member| member.rendered);
+            let rendered = type_failures.values().any(|member| member.rendered);
+            self.rendered_member_failed |= rendered;
+            // `==` and hashing look for failed members only once one is seen.
+            self.failed_seen |= rendered;
             let mut source = Arc::unwrap_or_clone(source);
             let mut poisoned = source
                 .poisoned_members
@@ -792,6 +795,7 @@ impl Evaluator {
                     .unwrap_or_default();
                 for (name, member) in kept {
                     self.rendered_member_failed |= member.rendered;
+                    self.failed_seen |= member.rendered;
                     poisoned
                         .entry(name.clone())
                         .or_insert_with(|| member.clone());

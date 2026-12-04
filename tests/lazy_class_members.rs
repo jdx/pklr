@@ -274,3 +274,41 @@ fn spread_replaces_a_failed_member_that_has_later_siblings() {
     .unwrap();
     assert_eq!(value, json!({"y": {"check": "ok", "z": ""}}));
 }
+
+#[test]
+fn comparing_reads_an_unset_required_property() {
+    for read in [
+        "new S {} == new S { m = \"a\" }",
+        "new S { n = 1 } != new S { m = \"a\" }",
+        "local x: S = new {}\ny = x == new S { m = \"a\" }",
+        "Set(new S {}).length",
+    ] {
+        let read = if read.starts_with("local") {
+            read.to_string()
+        } else {
+            format!("y = {read}")
+        };
+        assert_fails(
+            &format!("class S {{ m: String; n = 0 }}\n{read}\n"),
+            "Tried to read property `m` but its value is undefined.",
+        );
+    }
+    let value = eval("class S { m: String }\ny = new S {} == new S {}\n").unwrap();
+    assert_eq!(value, json!({"y": true}));
+}
+
+#[test]
+fn comparing_reads_an_imported_modules_required_property() {
+    let dir = std::env::temp_dir().join(format!("pklr_required_module_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("m.pkl"), "req: String\n").unwrap();
+    let path = dir.join("test.pkl");
+    std::fs::write(&path, "import \"m.pkl\"\ny = m == (m) { req = \"a\" }\n").unwrap();
+    let result = pklr::eval_to_json(&path);
+    std::fs::remove_dir_all(&dir).unwrap();
+    let error = result.expect_err("`req` is unset").to_string();
+    assert!(
+        error.contains("Tried to read property `req` but its value is undefined."),
+        "{error}"
+    );
+}
