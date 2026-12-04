@@ -71,19 +71,24 @@ impl Evaluator {
         }
     }
 
+    /// The error converting a `Dynamic` raises: `toList()` and `toMap()` read
+    /// every member and element, which a property read of one does not.
+    pub(super) fn raise_failed_conversion(&self, value: &Value, method: &str) -> Result<()> {
+        if self.failed_seen
+            && matches!(method, "toList" | "toMap")
+            && let Some(message) = failed_in_dynamic(value)
+        {
+            return Err(Error::Eval(message.to_string()));
+        }
+        Ok(())
+    }
+
     /// The error a failed member of `value` raises, for an operation that
     /// reads every member. `length`, `isEmpty` and the keys of a mapping read
     /// none.
     pub(super) fn raise_failed_members(&self, value: &Value, member: &str) -> Result<()> {
         if !self.failed_seen {
             return Ok(());
-        }
-        // A property read of a `Dynamic` reads only that member; converting it
-        // reads every member and element.
-        if matches!(member, "toList" | "toMap")
-            && let Some(message) = failed_in_dynamic(value)
-        {
-            return Err(Error::Eval(message.to_string()));
         }
         if matches!(
             member,

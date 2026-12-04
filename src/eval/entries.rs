@@ -631,7 +631,7 @@ impl Evaluator {
         // Generators and other output entries can also read one of those
         // deferred properties. Keep the whole entry for the same retry phase
         // instead of treating the temporary poison as its final error.
-        let mut failed_entries: Vec<(usize, String)> = Vec::new();
+        let mut failed_entries: Vec<FailedEntry> = Vec::new();
         // A const local may only read const members. Seed this with actual
         // inherited members, then add own and generated members as they bind.
         let mut non_const_members: HashSet<Name> = HashSet::default();
@@ -780,7 +780,13 @@ impl Evaluator {
                 Ok(()) => {}
                 Err(Error::Eval(message)) if rollback.is_some() && !st.failed_locals.is_empty() => {
                     st = rollback.expect("checked by the guard");
-                    failed_entries.push((entry_index, message));
+                    failed_entries.push(FailedEntry {
+                        index: entry_index,
+                        message,
+                        element: st.elements.len(),
+                        member: st.map.len(),
+                        done: false,
+                    });
                 }
                 Err(Error::Eval(_)) if deferrable && st.failed_iteration != usize::MAX => {
                     let resume = std::mem::take(&mut st.failed_iteration);
@@ -804,6 +810,11 @@ impl Evaluator {
             let added = st.elements.split_off(before);
             let at = position + inserted;
             inserted += added.len();
+            for failed in &mut failed_entries {
+                if failed.index > entry_index {
+                    failed.element += added.len();
+                }
+            }
             st.elements.splice(at..at, added);
         }
         // Retry non-property output entries only after ordinary properties
@@ -2190,23 +2201,28 @@ impl Evaluator {
         &mut self,
         cx: &BodyContext<'a, '_>,
         st: &mut BodyState<'a>,
-        mut failed_entries: Vec<(usize, String)>,
+        mut failed_entries: Vec<FailedEntry>,
     ) -> Result<()> {
         while !failed_entries.is_empty() {
-            let mut retrying = std::mem::take(&mut failed_entries);
             let mut recovered_entry = false;
-            for (entry_index, _) in retrying.drain(..) {
+            for at in 0..failed_entries.len() {
+                let entry_index = failed_entries[at].index;
                 let entry = &cx.entries[entry_index];
                 let before = st.clone();
                 match self.eval_output_entry(cx, st, entry_index, entry) {
-                    Ok(()) => recovered_entry = true,
+                    Ok(()) => {
+                        recovered_entry = true;
+                        failed_entries[at].done = true;
+                        restore_places(st, &before, &mut failed_entries, at);
+                    }
                     Err(Error::Eval(message)) => {
                         *st = before;
-                        failed_entries.push((entry_index, message));
+                        failed_entries[at].message = message;
                     }
                     Err(error) => return Err(error),
                 }
             }
+            failed_entries.retain(|failed| !failed.done);
             if !recovered_entry {
                 // What still waits for a `local` never gets it, so an element
                 // or entry keeps its failure.
@@ -2214,7 +2230,7 @@ impl Evaluator {
                     st.retries_done = true;
                     continue;
                 }
-                return Err(Error::Eval(failed_entries[0].1.clone()));
+                return Err(Error::Eval(failed_entries[0].message.clone()));
             }
         }
         Ok(())
@@ -3016,5 +3032,37 @@ fn drop_hidden_generated_members(map: &mut ObjectMap, generated: &ObjectMap, bas
         if hidden {
             map.shift_remove(key);
         }
+    }
+}
+
+/// An output entry that failed while a `local` was pending, and where its
+/// elements and members belong.
+struct FailedEntry {
+    index: usize,
+    message: String,
+    element: usize,
+    member: usize,
+    done: bool,
+}
+
+/// Move what the entry `failed[at]` added, since `before`, to where the entry
+/// was written, and the places of the entries after it along.
+fn restore_places(st: &mut BodyState, before: &BodyState, failed: &mut [FailedEntry], at: usize) {
+    let (index, element, member) = (failed[at].index, failed[at].element, failed[at].member);
+    let elements = st.elements.len().saturating_sub(before.elements.len());
+    if elements > 0 {
+        let added = st.elements.split_off(before.elements.len());
+        let element = element.min(st.elements.len());
+        st.elements.splice(element..element, added);
+    }
+    let members = st.map.len().saturating_sub(before.map.len());
+    for offset in 0..members {
+        let from = before.map.len() + offset;
+        let to = (member + offset).min(from);
+        st.map.move_index(from, to);
+    }
+    for later in failed.iter_mut().filter(|later| later.index > index) {
+        later.element += elements;
+        later.member += members;
     }
 }

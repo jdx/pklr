@@ -9018,3 +9018,16 @@ fn a_null_safe_read_of_this_waits_for_a_later_member() {
     let src = "local d = new Dynamic { this?.m; m = 1 }\ny = d[0]\n";
     assert_eq!(eval(src)["y"], serde_json::json!(1));
 }
+
+#[test]
+fn a_failed_element_keeps_its_place() {
+    let src = "local d = new Dynamic { local x = throw(\"boom\"); x; 2; w = 1 }\ny = d[1]\n";
+    assert_eq!(eval(src)["y"], serde_json::json!(2));
+    assert!(eval_fails(&src.replace("d[1]", "d[0]")).contains("boom"));
+}
+
+#[test]
+fn a_property_named_like_a_conversion_reads_only_itself() {
+    let src = "local d = new Dynamic { toList = 7; toMap = 8; throw(\"boom\") }\ny = d.toList + d.toMap\n";
+    assert_eq!(eval(src)["y"], serde_json::json!(15));
+}
