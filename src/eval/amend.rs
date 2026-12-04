@@ -829,7 +829,12 @@ impl Evaluator {
                 .chain(written_overlay)
                 .cloned()
                 .collect();
-            return Ok(restore_assignments(result, &written, &mistyped_overrides));
+            return Ok(restore_assignments(
+                result,
+                &written,
+                &mistyped_overrides,
+                current_scope,
+            ));
         }
         // An amendment that now gives a member its value ends its earlier
         // undefined state.
@@ -3268,6 +3273,7 @@ fn restore_assignments(
     value: Value,
     overlay: &[Entry],
     failures: &IndexMap<Name, String>,
+    scope: &Scope,
 ) -> Value {
     let Value::Object(map, Some(mut source)) = value else {
         return value;
@@ -3283,14 +3289,29 @@ fn restore_assignments(
         if !replaced {
             continue;
         }
+        // A body amends what the assignments before it gave the member.
         let written = overlay
             .iter()
-            .rev()
-            .find_map(|entry| assignment(entry, &prop.name));
+            .filter_map(|entry| assignment(entry, &prop.name))
+            .fold(None, |earlier: Option<Arc<Property>>, next| {
+                let next = Arc::new(next.clone());
+                Some(match earlier {
+                    Some(earlier) if next.value.is_none() => {
+                        compose_amended_object(&earlier, &next, None, scope)
+                    }
+                    Some(earlier) if next.type_ann.is_none() => Arc::new(Property {
+                        type_ann: earlier.type_ann.clone(),
+                        ..(*next).clone()
+                    }),
+                    _ => next,
+                })
+            });
         if let Some(written) = written {
             let mut restored = Property::clone(prop);
             restored.value = written.value.clone();
             restored.body = written.body.clone();
+            // The member keeps its declared type, which the failure dropped.
+            restored.type_ann = written.type_ann.clone().or(restored.type_ann);
             *prop = Arc::new(restored);
         }
     }
