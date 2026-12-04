@@ -9194,3 +9194,12 @@ fn an_entry_that_can_never_be_found_fails_only_where_read() {
         assert!(eval_fails(&src.replace("d[\"b\"]", "d[\"a\"]")).contains("Cannot find"));
     }
 }
+
+#[test]
+fn a_failing_local_of_an_elements_body_raises_only_where_read() {
+    for kind in ["Dynamic", "Listing"] {
+        let src = format!("local d = new {kind} {{ local x = throw(\"boom\"); x; 2 }}\ny = d[1]\n");
+        assert_eq!(eval(&src)["y"], serde_json::json!(2), "{src}");
+        assert!(eval_fails(&src.replace("d[1]", "d[0]")).contains("boom"));
+    }
+}

@@ -1124,8 +1124,17 @@ impl Evaluator {
                 // A cycle: bind in declaration order.
                 .unwrap_or(0);
             let (prop, expr) = pending.remove(ready);
-            let value = self.eval_expr(expr, scope, depth + 1)?;
-            bind_listing_member(scope, prop, value);
+            match self.eval_expr(expr, scope, depth + 1) {
+                Ok(value) => bind_listing_member(scope, prop, value),
+                // A `local` that fails is a failure only where it is read.
+                Err(Error::Eval(message))
+                    if has_modifier(&prop.modifiers, Modifier::Local)
+                        && super::failed::is_deferrable_member_failure(&message) =>
+                {
+                    scope.poison(prop.name.clone(), message);
+                }
+                Err(error) => return Err(error),
+            }
             unbound.remove(&prop.name);
         }
         Ok(())
