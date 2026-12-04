@@ -143,20 +143,35 @@ impl Evaluator {
                         }
                     }
                 }
-                let mut active = scope_for_object_entry(
-                    index,
-                    &receiver,
-                    Some(&source.entry_scopes),
-                    &owners,
-                    Some((&definition, &source.body_members)),
-                );
                 // A later `when` that assigns the member has the final word,
                 // which only the evaluated object holds.
-                let overridden = source.entries[index + 1..].iter().any(|entry| {
-                    matches!(entry, Entry::WhenGenerator(generator)
-                        if self.when_assigns(generator, field, &active, depth + 1))
-                });
+                let overridden =
+                    source
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .skip(index + 1)
+                        .any(|(position, entry)| {
+                            let Entry::WhenGenerator(generator) = entry else {
+                                return false;
+                            };
+                            let written = scope_for_object_entry(
+                                position,
+                                &receiver,
+                                Some(&source.entry_scopes),
+                                &owners,
+                                Some((&definition, &source.body_members)),
+                            );
+                            self.when_assigns(generator, field, &written, depth + 1)
+                        });
                 if !overridden {
+                    let mut active = scope_for_object_entry(
+                        index,
+                        &receiver,
+                        Some(&source.entry_scopes),
+                        &owners,
+                        Some((&definition, &source.body_members)),
+                    );
                     // Reconstruct a body amendment from its own parent, rather
                     // than reapplying it to the already-amended cached member.
                     if prop.body.is_some() {

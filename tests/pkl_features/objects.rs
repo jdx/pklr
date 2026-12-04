@@ -8868,3 +8868,25 @@ fn replacing_an_entry_discards_a_generated_amendment_of_it() {
     let src = "local base = new Dynamic { [\"a\"] = new Dynamic { x = 1 } }\nlocal m = (base) { when (true) { [\"a\"] { x = 7 } } }\ny = (m) { [\"a\"] = new Dynamic { x = 5 } }\n";
     assert_eq!(eval(src)["y"]["a"], serde_json::json!({"x": 5}));
 }
+
+#[test]
+fn a_lambda_reads_the_failure_of_a_module_member_through_this() {
+    for read in ["this.a", "this?.a"] {
+        let src =
+            format!("hidden a = throw(\"boom\")\nhidden f = () -> {read}\ny = f.apply() ?? 2\n");
+        assert!(eval_fails(&src).contains("boom"), "{src}");
+    }
+}
+
+#[test]
+fn a_generator_body_reads_the_failure_of_a_receiver_member() {
+    let src = "local d = new Dynamic { a = throw(\"boom\"); when (true) { b = this.a }; c = 1 }\ny = d.c\n";
+    assert_eq!(eval(src)["y"], serde_json::json!(1));
+    assert!(eval_fails(&src.replace("d.c", "d.b")).contains("boom"));
+}
+
+#[test]
+fn super_decides_a_later_condition_where_it_is_written() {
+    let src = "local base = new Dynamic { b = 1; a = b }\nlocal f = (flag) -> (base) { when (flag) { a = 7 } }\nlocal m = f.apply(false)\ny = (m) { b = 5; a = super.a }\n";
+    assert_eq!(eval(src)["y"]["a"], serde_json::json!(5));
+}
