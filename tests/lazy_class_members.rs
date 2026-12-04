@@ -516,3 +516,19 @@ fn comparing_a_module_with_one_amending_it_reads_the_unset_property() {
         );
     }
 }
+
+#[test]
+fn a_module_differs_from_a_map_or_object_with_other_members_without_reading_it() {
+    let dir = std::env::temp_dir().join(format!("pklr_module_unlike_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("m.pkl"), "req: String\n").unwrap();
+    let path = dir.join("test.pkl");
+    std::fs::write(
+        &path,
+        "import \"m.pkl\"\nlocal o: Dynamic = new { x = 1 }\na = m != Map(\"a\", 1)\nb = Map(\"x\", 1) == m\nc = m == o\n",
+    )
+    .unwrap();
+    let result = pklr::eval_to_json(&path);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(result.unwrap(), json!({"a": true, "b": false, "c": false}));
+}

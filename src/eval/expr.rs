@@ -1086,7 +1086,10 @@ impl Evaluator {
         // Comparing two objects reads all their members.
         // A value equals itself without reading any.
         if matches!(op, BinOp::Eq | BinOp::Ne) {
-            self.raise_compared_failures(&l, &r)?;
+            // It also knows values that differ though `values_eq` cannot tell.
+            if !self.raise_compared_failures(&l, &r)? {
+                return Ok(Value::Bool(matches!(op, BinOp::Ne)));
+            }
         }
         match op {
             BinOp::Pipe => {

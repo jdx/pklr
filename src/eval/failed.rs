@@ -206,14 +206,34 @@ fn fail_alike(a: &Value, b: &Value) -> bool {
         && values_eq(a, b)
 }
 
-/// Whether one object is a module and the other a `new Dynamic`. A module that
+/// Whether one object is a module and the other plainly is not: a
+/// `new Dynamic`, or an object with a member the module lacks. A module that
 /// amends another is not marked as one, so the mark alone differing says
-/// nothing.
-fn is_module_and_new_dynamic(a: Option<&ObjectSource>, b: Option<&ObjectSource>) -> bool {
-    let (Some(a), Some(b)) = (a, b) else {
-        return false;
+/// nothing, but it adds no member. It may have no source, like a `Map`, so an
+/// empty `Map` cannot be told from it.
+fn is_module_and_unlike(
+    a: (&ObjectMap, Option<&ObjectSource>),
+    b: (&ObjectMap, Option<&ObjectSource>),
+) -> bool {
+    let is_module = |source: Option<&ObjectSource>| source.is_some_and(|source| source.is_module);
+    let (module, other) = match (is_module(a.1), is_module(b.1)) {
+        (true, false) => (a, b),
+        (false, true) => (b, a),
+        _ => return false,
     };
-    (a.is_module && b.kind == ObjectKind::Dynamic) || (b.is_module && a.kind == ObjectKind::Dynamic)
+    other
+        .1
+        .is_some_and(|source| source.kind == ObjectKind::Dynamic)
+        || !member_names(other).is_subset(&member_names(module))
+}
+
+/// The names of an object's members, failed ones included.
+fn member_names<'a>((map, source): (&'a ObjectMap, Option<&'a ObjectSource>)) -> HashSet<&'a str> {
+    let failed = source
+        .and_then(|source| source.poisoned_members.as_ref())
+        .into_iter()
+        .flat_map(|members| members.keys());
+    map.keys().chain(failed).map(|name| &**name).collect()
 }
 
 /// Whether an object is a `Dynamic`, and not a class instance, a module or a
@@ -300,15 +320,15 @@ impl Evaluator {
     }
 
     /// The error comparing `a` with `b` raises. A value equals itself, and
-    /// the elements of two lists are compared in pairs.
-    pub(super) fn raise_compared_failures(&self, a: &Value, b: &Value) -> Result<()> {
+    /// the elements of two lists are compared in pairs. `false` when that
+    /// found the values different.
+    pub(super) fn raise_compared_failures(&self, a: &Value, b: &Value) -> Result<bool> {
         if !self.failed_seen
             || (self.raise_deep_failed(a).is_ok() && self.raise_deep_failed(b).is_ok())
         {
-            return Ok(());
+            return Ok(true);
         }
-        self.raise_paired_failures(a, b, &mut HashSet::default())?;
-        Ok(())
+        self.raise_paired_failures(a, b, &mut HashSet::default())
     }
 
     /// `raise_compared_failures` for values holding a failure, returning
@@ -352,9 +372,12 @@ impl Evaluator {
                 return Ok(true);
             }
             // Values of different types or classes differ without being read.
-            (Value::Object(_, a_source), Value::Object(_, b_source))
+            (Value::Object(a_map, a_source), Value::Object(b_map, b_source))
                 if object_kinds_match(a_source.as_deref(), b_source.as_deref()) == Some(false)
-                    || is_module_and_new_dynamic(a_source.as_deref(), b_source.as_deref()) =>
+                    || is_module_and_unlike(
+                        (a_map, a_source.as_deref()),
+                        (b_map, b_source.as_deref()),
+                    ) =>
             {
                 return Ok(false);
             }
