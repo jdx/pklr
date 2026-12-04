@@ -688,15 +688,12 @@ fn type_default_value_seen(
             // A nullable default alternative defaults to null.
             Some(ty) if is_nullable_default(ty, scope) => Some(Value::Null),
             found => found
-                // The built-in `Map` and `IntSeq` are values a body cannot amend.
-                // A class of that name declared in scope shadows them and keeps
-                // its own default.
+                // The built-in `IntSeq` has no default. A class of that name
+                // declared in scope shadows it and keeps its own.
                 .filter(|ty| match ty {
                     TypeExpr::Named(name) => {
-                        !(matches!(
-                            name.trim_start_matches('*').split('<').next(),
-                            Some("Map" | "IntSeq")
-                        ) && !names_user_class(name, scope))
+                        !(name.trim_start_matches('*').split('<').next() == Some("IntSeq")
+                            && !names_user_class(name, scope))
                     }
                     // pkl gives `*Map<K, V>(c)` its empty map, but `*IntSeq(c)` has
                     // no default, as bare `IntSeq` has none.

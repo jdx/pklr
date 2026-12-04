@@ -234,6 +234,12 @@ impl Evaluator {
                     _ => {}
                 }
             }
+            // A `Map` is a value, which no body amends.
+            if let Some(Value::Object(_, None)) = amendment_base {
+                return Err(Error::Eval(
+                    "Cannot instantiate, or amend an instance of, external class `Map`.".into(),
+                ));
+            }
             if let Some(Value::List(items)) = amendment_base
                 && matches!(items.kind(), ListKind::List | ListKind::Set)
             {

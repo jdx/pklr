@@ -5923,7 +5923,6 @@ fn amending_union_marking_a_standard_library_type_without_default_is_undefined()
         "*DataSize",
         "*Regex",
         "*Pair<Int, Int>",
-        "*Map<String, Int>",
         "*Boolean",
         "*Any",
     ] {
@@ -5985,9 +5984,12 @@ fn marked_user_class_named_like_a_builtin_keeps_its_default() {
 }
 
 #[test]
-fn marked_builtin_map_and_intseq_have_no_default() {
-    let json = eval("class C { value: *Map<String, Int>|String }\nc = new C {}\n");
-    assert_eq!(json["c"], serde_json::json!({}));
+fn marked_builtin_map_defaults_to_empty_and_intseq_has_no_default() {
+    // Verified against pkl 0.33.1.
+    for ty in ["*Map|String", "*Map<String, Int>|String", "String|*Map"] {
+        let json = eval(&format!("class C {{ value: {ty} }}\nc = new C {{}}\n"));
+        assert_eq!(json["c"], serde_json::json!({"value": {}}), "{ty}");
+    }
     let error = eval_fails("class C { value: *IntSeq|String }\nc = new C {}\n");
     assert!(error.contains("Tried to read property `value`"), "{error}");
 }
@@ -9900,4 +9902,14 @@ fn a_function_element_of_another_listing_keeps_its_own() {
                y = b[0].apply()\nz = b[1].apply()\n";
     let result = eval(src);
     assert_eq!((&result["y"], &result["z"]), (&1.into(), &1.into()));
+}
+
+#[test]
+fn a_map_property_cannot_be_amended() {
+    // Verified against pkl 0.33.1.
+    for decl in ["Map", "*Map<String, Int>|String", "Map = Map()"] {
+        let src = format!("class C {{ x: {decl} }}\ny = new C {{ x {{ [\"a\"] = 1 }} }}\n");
+        let error = eval_fails(&src);
+        assert!(error.contains("external class `Map`"), "{decl}: {error}");
+    }
 }
