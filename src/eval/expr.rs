@@ -890,10 +890,10 @@ impl Evaluator {
                                 child.mark_this_alias(name.as_str());
                             }
                         }
-                        // A name that does not resolve may yet be bound, so the
-                        // whole read waits for it rather than keeping the error.
+                        // A read of the local raises the error, so a member
+                        // reading one that may yet be bound still waits for it.
                         Err(Error::Eval(message))
-                            if super::failed::is_deferrable_member_failure(&message)
+                            if super::failed::is_member_failure(&Error::Eval(message.clone()))
                                 && !super::failed::is_unresolved_name(&message) =>
                         {
                             child.poison(name.as_str(), message);
