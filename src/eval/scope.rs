@@ -17,6 +17,10 @@ pub(super) const THIS_FAILURES: &str = "\0pklr:this-failures";
 /// failed members of the object the alias names.
 pub(super) const ALIAS_FAILURES: &str = "\0pklr:alias-failures:";
 
+/// Bound in the scope of a type constraint to the value being checked, which
+/// is its `this` and is complete.
+pub(super) const CONSTRAINED_VALUE: &str = "\0pklr:constrained-value";
+
 /// Bound in the scope of a generator body, whose `this` is its receiver.
 pub(super) const RECEIVER_THIS: &str = "\0pklr:receiver-this";
 

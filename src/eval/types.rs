@@ -2962,14 +2962,24 @@ fn lacks_default(ty: &crate::parser::TypeExpr, scope: &Scope, aliases: usize) ->
     use crate::parser::TypeExpr;
     let named = |name: &str| {
         let name = name.trim_start_matches('*');
+        // A quoted alias or class may be named like a nullable or a generic
+        // type.
+        let literal = alias_of(scope, name);
+        let quoted = literal.is_some()
+            || matches!(scope.get(name), Some(Value::Object(_, Some(source)))
+                if source.kind == ObjectKind::Class);
         // A nullable type defaults to null.
-        if name.ends_with('?') {
+        if !quoted && name.ends_with('?') {
             return false;
         }
-        let base = name.split('<').next().unwrap_or(name);
-        match alias_of(scope, base) {
-            // The bound stops an alias that names itself.
-            Some(alias) => aliases < 64 && lacks_default(alias, scope, aliases + 1),
+        let base = if quoted {
+            name
+        } else {
+            name.split('<').next().unwrap_or(name)
+        };
+        match literal.or_else(|| alias_of(scope, base)) {
+            // The bound stops an alias that names itself, which `pkl` rejects.
+            Some(alias) => aliases >= 1024 || lacks_default(alias, scope, aliases + 1),
             None => match resolve_dotted(scope, base) {
                 // A class declared in scope shadows the built-in of its name.
                 Some(Value::Object(_, Some(source))) if source.kind == ObjectKind::Class => {

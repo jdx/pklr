@@ -1913,6 +1913,10 @@ pub(super) fn generic_alias_key(name: &str) -> String {
 fn constraint_scope_for(scope: &Scope, val: &Value) -> Scope {
     let mut constraint_scope = scope.child();
     constraint_scope.set("this", val.clone());
+    // A `Map` has no source, like an object still being built.
+    if matches!(val, Value::Object(_, None)) {
+        constraint_scope.set(CONSTRAINED_VALUE, val.clone());
+    }
     match val {
         Value::String(s) => {
             constraint_scope.set("length", Value::Int(s.chars().count() as i64));

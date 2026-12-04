@@ -9420,3 +9420,25 @@ fn a_body_for_a_mapping_value_builds_a_mapping() {
         assert!(error.contains("Expected value of type `Int`"), "{error}");
     }
 }
+
+#[test]
+fn a_quoted_type_name_keeps_its_default_and_a_checked_map_is_complete() {
+    assert_eq!(
+        eval("typealias `Int<X>` = Dynamic\nclass Z { x: `Int<X>` }\ny = new Z {}.x\n")["y"],
+        serde_json::json!({})
+    );
+    for src in [
+        "typealias `C?` = Int\nclass Z { x: `C?` }\ny = new Z {}.x\n",
+        "abstract class `C?` {}\nclass Z { x: `C?` }\ny = new Z {}.x\n",
+    ] {
+        let error = eval_fails(src);
+        assert!(
+            error.contains("Tried to read property `x`"),
+            "{src}: {error}"
+        );
+    }
+    assert_eq!(
+        eval("y: Map<String, Int>(this.length == 1 && this.keys.length == 1) = Map(\"a\", 1)\n")["y"],
+        serde_json::json!({"a": 1})
+    );
+}
