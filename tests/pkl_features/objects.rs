@@ -10432,3 +10432,171 @@ fn a_waiting_mapping_entry_keeps_its_place_among_the_keys() {
     assert_eq!(out["y"], "a,b,c,k");
     assert_eq!(out["w"], "z,a,b,d,c,k");
 }
+
+#[test]
+fn a_local_reading_a_replaced_key_waits_for_the_replacement() {
+    // Verified against pkl 0.33.1.
+    for body in [
+        "local q = this[\"a\"]; [\"b\"] = q; [\"a\"] = 2",
+        "local q = this[\"a\"]; local f = () -> q; [\"b\"] = f.apply(); [\"a\"] = 2",
+        "local n = this.length; [\"b\"] = this[\"a\"]; [\"a\"] = 2",
+    ] {
+        let src = format!(
+            "local base = new Mapping<String, Int> {{ [\"a\"] = 10 }}\n\
+             y = (base) {{ {body} }}\n"
+        );
+        assert_eq!(eval(&src)["y"]["b"], 2, "{body}");
+    }
+}
+
+#[test]
+fn an_entry_cannot_read_what_it_replaces_through_a_local() {
+    // Verified against pkl 0.33.1.
+    for body in [
+        "local q = this[\"a\"]; [\"a\"] = q + 1",
+        "local f = () -> this[\"a\"]; [\"a\"] = f.apply() + 1",
+    ] {
+        let src = format!(
+            "local base = new Mapping<String, Int> {{ [\"a\"] = 10 }}\n\
+             y = (base) {{ {body} }}\n"
+        );
+        assert!(
+            eval_fails(&src).contains("A stack overflow occurred."),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn an_unread_local_of_a_mapping_does_not_fail_it() {
+    // Verified against pkl 0.33.1.
+    let out = eval("y = new Mapping { local q = this.keys.first; [\"a\"] = 1 }\n");
+    assert_eq!(out["y"]["a"], 1);
+    let out = eval("y = new Mapping { local q = this.keys.first; [\"a\"] = 1; [\"b\"] = q }\n");
+    assert_eq!(out["y"]["b"], "a");
+}
+
+#[test]
+fn an_amended_mapping_literal_has_mapping_properties_while_built() {
+    // Verified against pkl 0.33.1.
+    let src = "local base = new Mapping { [\"a\"] = 0 }\n\
+               y = (base) { [\"b\"] = this.isNotEmpty; when (true) { [\"c\"] = this.keys.contains(\"a\") } }\n";
+    let out = eval(src);
+    assert_eq!(out["y"]["b"], true);
+    assert_eq!(out["y"]["c"], true);
+}
+
+#[test]
+fn a_recovered_entry_keeps_a_later_generator_element_in_place() {
+    // Verified against pkl 0.33.1.
+    let src = "local o = new Dynamic {\n\
+               this[\"k\"]\n\
+               a = this[\"k\"]\n\
+               b = c\n\
+               c = a\n\
+               [\"k\"] = 1\n\
+               when (true) { d + 1 }\n\
+               d = 9\n\
+               }\n\
+               x = List(o[0], o[1])\n";
+    assert_eq!(eval(src)["x"], serde_json::json!([1, 10]));
+}
+
+#[test]
+fn an_element_waits_for_a_waiting_property_read_through_this() {
+    // Verified against pkl 0.33.1.
+    let src = "local o = new Dynamic { a = this[\"k\"]; [\"k\"] = 1; this.a + 1 }\n\
+               x = o[0]\n";
+    assert_eq!(eval(src)["x"], 2);
+}
+
+#[test]
+fn a_listing_function_chosen_by_an_expression_sees_later_elements() {
+    // Verified against pkl 0.33.1.
+    let src = "local o = new Listing { if (true) (() -> this[1] == null) else (() -> false); null }\n\
+               x = o[0].apply()\n";
+    assert_eq!(eval(src)["x"], true);
+}
+
+#[test]
+fn an_earlier_mapping_entry_waits_for_a_replacement_however_it_is_found() {
+    // Verified against pkl 0.33.1.
+    for body in [
+        "[\"b\"] = this[\"a\"]; [key] = 2",
+        "[\"b\"] = this[\"a\"]; local q = this; [\"a\"] = 2",
+        "[\"b\"] = this[\"a\"]; when (this != null) {}; [\"a\"] = 2",
+    ] {
+        let src = format!(
+            "local key = \"a\"\n\
+             local base = new Mapping<String, Int> {{ [\"a\"] = 1 }}\n\
+             y = (base) {{ {body} }}\n"
+        );
+        assert_eq!(eval(&src)["y"]["b"], 2, "{body}");
+    }
+}
+
+#[test]
+fn a_listing_element_function_of_another_object_keeps_its_this() {
+    // Verified against pkl 0.33.1.
+    let src = "local l = new Listing { new Dynamic { x = 1; f = () -> this.x }.f; this[2]; 5 }\n\
+               y = l[0].apply()\n\
+               z = l[1]\n";
+    let out = eval(src);
+    assert_eq!(out["y"], 1);
+    assert_eq!(out["z"], 5);
+}
+
+#[test]
+fn a_generator_body_waits_for_a_waiting_property_read_through_this() {
+    // Verified against pkl 0.33.1.
+    for (body, read, expected) in [
+        ("when (true) { this.a + 1 }", "o[0]", 2),
+        ("for (i in List(1, 2)) { this.a + i }", "o[1]", 3),
+        ("when (true) { b = this.a + 1 }", "o.b", 2),
+        (
+            "when (true) { when (true) { [\"z\"] = this.a } }",
+            "o[\"z\"]",
+            1,
+        ),
+    ] {
+        let src = format!(
+            "local o = new Dynamic {{ a = this[\"k\"]; [\"k\"] = 1; {body} }}\n\
+             x = {read}\n"
+        );
+        assert_eq!(eval(&src)["x"], expected, "{body}");
+    }
+}
+
+#[test]
+fn a_listing_element_function_sees_later_elements_through_a_name_for_this() {
+    // Verified against pkl 0.33.1.
+    let src = "local l = new Listing { let (t = this) () -> t[1] + this[2]; 5; 6 }\n\
+               y = l[0].apply()\n";
+    assert_eq!(eval(src)["y"], 11);
+}
+
+#[test]
+fn a_name_a_mapping_local_binds_itself_does_not_order_it() {
+    // Verified against pkl 0.33.1.
+    for body in [
+        "local f = (q) -> q; local q = f.apply(1); [\"a\"] = q",
+        "local f = let (q = 0) q + 1; local q = f; [\"a\"] = q",
+        "local f = new Listing { for (q in List(1)) { q } }; local q = f[0]; [\"a\"] = q",
+        "local f = new Dynamic { local q = 1; r = q }; local q = f.r; [\"a\"] = q",
+    ] {
+        let out = eval(&format!("y = new Mapping {{ {body} }}\n"));
+        assert_eq!(out["y"]["a"], 1, "{body}");
+    }
+}
+
+#[test]
+fn a_recursive_listing_function_sees_the_final_listing_through_a_name_for_this() {
+    // Verified against pkl 0.33.1.
+    let src = "local base = new Listing { let (t = this) (n) -> if (n == 0) t[1] else t[0].apply(n - 1); 5 }\n\
+               local y = (base) { [1] = 7 }\n\
+               z = y[0].apply(10)\n\
+               w = base[0].apply(10)\n";
+    let out = eval(src);
+    assert_eq!(out["z"], 7);
+    assert_eq!(out["w"], 5);
+}
