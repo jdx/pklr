@@ -10577,3 +10577,32 @@ fn a_recursive_listing_function_sees_the_final_listing_through_a_name_for_this()
     assert_eq!(out["z"], 7);
     assert_eq!(out["w"], 5);
 }
+
+#[test]
+fn a_map_declared_in_a_parent_class_cannot_be_amended_in_a_subclass() {
+    // Verified against pkl 0.33.1.
+    for decl in ["Map", "*Map|String"] {
+        for body in ["{ [\"a\"] = 1 }", "{}"] {
+            let src = format!(
+                "open class A {{ x: {decl} }}\nclass B extends A {{ x {body} }}\ny = new B {{}}.x\n"
+            );
+            let error = eval_fails(&src);
+            assert!(
+                error.contains("external class `Map`"),
+                "{decl} {body}: {error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_module_held_in_a_member_can_still_be_amended() {
+    // Verified against pkl 0.33.1.
+    for held in ["child = m", "child = module"] {
+        let src = format!(
+            "x = 1\nlocal m = module\nlocal o = new Dynamic {{ {held} }}\n\
+             result = (o) {{ child {{ x = 2 }} }}.child.x\n"
+        );
+        assert_eq!(eval(&src)["result"], 2, "{held}");
+    }
+}
