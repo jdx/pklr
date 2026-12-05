@@ -1758,13 +1758,12 @@ fn is_untyped_dynamic(val: &Value) -> bool {
     }
 }
 
-/// The type a union's default alternative stands for when it keeps type
-/// arguments (`*Listing<Int>`, stored as the name `*Listing<Int>`): the `*`
-/// marks the default and is not part of the type.
+/// The type a union's default alternative stands for when its name keeps type
+/// arguments or a `?` (`*Listing<Int>` and `*Map?` are stored as written): the
+/// `*` marks the default and is not part of the type.
 pub(super) fn unmarked_generic(name: &str) -> Option<crate::parser::TypeExpr> {
     let plain = name.strip_prefix('*')?;
-    plain
-        .contains('<')
+    (plain.contains('<') || plain.ends_with('?'))
         .then(|| crate::parser::parse_type_name(plain).ok())
         .flatten()
 }

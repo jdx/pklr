@@ -809,29 +809,20 @@ impl Evaluator {
                 // amendment stays untyped.
                 if state == UnionAmendState::ExternalMap
                     && matches!(parent.entries.get(index), Some(Entry::Property(parent_prop))
-                        if matches!(parent_prop.value, Some(Expr::New(..) | Expr::InferredNew(..))))
+                        if matches!(parent_prop.value, Some(Expr::New(..) | Expr::InferredNew(..)))
+                            || (parent_prop.body.is_some()
+                                && self.type_takes_dynamic(ty, &declaring, &mut Vec::new())))
                 {
                     typed.push(entry.clone());
                     continue;
                 }
+                // A parent that set an explicit `null` is amended from that
+                // `null`, and the declared type judges what the body builds.
                 if state == UnionAmendState::ExternalMap
                     && matches!(parent.entries.get(index), Some(Entry::Property(parent_prop))
                         if matches!(parent_prop.value, Some(Expr::Null)))
                 {
-                    // Amending null builds a Dynamic, which another
-                    // alternative of the type may accept.
-                    if self.type_takes_dynamic(ty, &declaring, &mut Vec::new()) {
-                        typed.push(entry.clone());
-                        continue;
-                    }
-                    // pkl names the type without its own `?`; one written
-                    // on an alternative of a union stays.
-                    let declared = match ty {
-                        crate::parser::TypeExpr::Nullable(inner) => display_type_expr(inner),
-                        crate::parser::TypeExpr::Union(_) => display_type_expr(ty),
-                        _ => display_type_expr(ty).trim_end_matches('?').to_string(),
-                    };
-                    state = UnionAmendState::NullMap(declared);
+                    state = UnionAmendState::ParentNull;
                 }
                 if matches!(
                     state,
@@ -1165,7 +1156,7 @@ pub(super) fn encode_union_amend(
         UnionAmendState::NullDefault(union) => ("null", union.as_str()),
         UnionAmendState::NoDefault => ("none", ""),
         UnionAmendState::ExternalMap => ("map", ""),
-        UnionAmendState::NullMap(ty) => ("nullmap", ty.as_str()),
+        UnionAmendState::ParentNull => ("parentnull", ""),
         _ => ("ok", ""),
     };
     format!(
@@ -1206,7 +1197,7 @@ pub(super) fn recorded_union_amend(
         "null" => UnionAmendState::NullDefault(union.to_string()),
         "none" => UnionAmendState::NoDefault,
         "map" => UnionAmendState::ExternalMap,
-        "nullmap" => UnionAmendState::NullMap(union.to_string()),
+        "parentnull" => UnionAmendState::ParentNull,
         _ => UnionAmendState::NotUnion,
     })
 }
