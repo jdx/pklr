@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 use std::cell::RefCell;
 
 use rustc_hash::{FxBuildHasher, FxHashSet};
@@ -9,6 +10,90 @@ pub(super) type FxIndexMap<K, V> = IndexMap<K, V, FxBuildHasher>;
 /// between scopes, which happens for every evaluated entry, does not
 /// allocate.
 pub(super) type Name = Arc<str>;
+
+/// Hidden binding beside a `this`: an object of the messages that reading its
+/// members raises (see `Scope::this_failure`).
+pub(super) const THIS_FAILURES: &str = "\0pklr:this-failures";
+/// The binding a lambda keeps with the aliases of `this` it captures: for each,
+/// the failed members of the object it names.
+pub(super) const ALIAS_FAILURES: &str = "\0pklr:alias-failures";
+
+/// Bound in the scope of a type constraint to the value being checked, which
+/// is its `this` and is complete.
+pub(super) const CONSTRAINED_VALUE: &str = "\0pklr:constrained-value";
+
+/// Bound with a function that is a listing element: a number naming the
+/// listing, then the positions of the elements that are such functions (see
+/// `refreshed_listing_this`).
+pub(super) const LISTING_FUNCTIONS: &str = "\0pklr:listing-functions";
+
+/// Bound with such a function: the names besides `this` that it captured the
+/// listing under, which are given the same value.
+pub(super) const LISTING_ALIASES: &str = "\0pklr:listing-aliases";
+
+/// The names `captured` binds its listing under besides `this`.
+fn listing_aliases(captured: &ScopeMap) -> impl Iterator<Item = &str> {
+    let names = match captured.get(LISTING_ALIASES) {
+        Some(Value::List(names)) => Some(names.iter()),
+        _ => None,
+    };
+    names.into_iter().flatten().filter_map(|name| match name {
+        Value::String(name) => Some(&**name),
+        _ => None,
+    })
+}
+
+/// Gives the listing a function element captured, under every name it did.
+pub(super) fn set_listing_this(captured: &mut ScopeMap, this: &Value) {
+    let aliases = listing_aliases(captured).map(name_of).collect::<Vec<_>>();
+    for name in aliases.into_iter().chain([name_of("this")]) {
+        captured.insert(name, this.clone());
+    }
+}
+
+/// The `this` a call of a function element sees. Each function element in it is
+/// made to see that `this` too, so that calling one from another reaches the
+/// whole listing again, however deep.
+fn refreshed_listing_this(captured: &ScopeMap) -> Option<Value> {
+    let marker = captured.get(LISTING_FUNCTIONS)?;
+    let (Value::List(positions), Some(this @ Value::List(list))) = (marker, captured.get("this"))
+    else {
+        return None;
+    };
+    let mut refreshed = None;
+    for position in positions.iter().skip(1) {
+        let Value::Int(position) = position else {
+            continue;
+        };
+        let position = *position as usize;
+        // A function may see another `this` than its listing, say under a
+        // constraint: only the listing's own elements are changed.
+        let Some(Value::Lambda(params, body, env)) = list.get(position) else {
+            continue;
+        };
+        if env.get(LISTING_FUNCTIONS) != Some(marker) {
+            continue;
+        }
+        let mut env = Arc::clone(env);
+        set_listing_this(Arc::make_mut(&mut env), this);
+        let function = Value::Lambda(Arc::clone(params), Arc::clone(body), env);
+        refreshed
+            .get_or_insert_with(|| list.clone())
+            .replace_function(position, function);
+    }
+    refreshed.map(Value::List)
+}
+
+/// Bound in the scope of a generator body, whose `this` is its receiver.
+pub(super) const RECEIVER_THIS: &str = "\0pklr:receiver-this";
+
+/// A name that stands for an object's `this` (see `Scope::this_alias`).
+pub(super) enum ThisAlias<'a> {
+    /// A `local`, bound at this level.
+    Local(&'a Scope),
+    /// A captured one, with the errors reading its failed members raises.
+    Captured(&'a ObjectMap),
+}
 
 // --- Scope ---
 
@@ -71,7 +156,33 @@ pub(crate) struct Scope {
     pub(super) alias_module: Option<Arc<PathBuf>>,
     pub(super) receiver_entries: Option<Arc<Vec<Entry>>>,
     pub(super) receiver_list_base: Option<usize>,
+    /// What entry keys, spreads, `when` conditions and `for` collections of
+    /// the body owning this scope see: the scope around the body.
+    pub(super) header: Option<Arc<Scope>>,
+    /// On a scope a generator evaluates its body in, the header of that body,
+    /// which belongs to the same object.
+    pub(super) generator_header: Option<Arc<Scope>>,
+    /// Set on a body whose headers name something it declares too, so what
+    /// captures its scope for an object keeps the header to replay with.
+    pub(super) keeps_header: bool,
     pub(super) parent: Option<Arc<Scope>>,
+}
+
+/// The header of a body (see [`Scope::header`]) kept with its captured scope.
+/// It takes no part in comparing what captured it.
+#[derive(Clone, Default)]
+pub(crate) struct HeaderScope(pub(super) Option<Arc<Scope>>);
+
+impl PartialEq for HeaderScope {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for HeaderScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HeaderScope")
+    }
 }
 
 /// Empty maps shared by new scopes. Most scopes never bind anything at some
@@ -133,6 +244,9 @@ impl Default for Scope {
             alias_module: None,
             receiver_entries: None,
             receiver_list_base: None,
+            header: None,
+            generator_header: None,
+            keeps_header: false,
             parent: None,
         }
     }
@@ -161,7 +275,14 @@ impl Scope {
                 }
             }
         }
-        scope.child()
+        let mut call = scope.child();
+        if let Some(this) = refreshed_listing_this(captured) {
+            for name in listing_aliases(captured) {
+                call.set(name, this.clone());
+            }
+            call.set("this", this);
+        }
+        call
     }
 
     /// Record in `captured`, the bindings a function captures from this scope,
@@ -194,6 +315,146 @@ impl Scope {
                 Value::Object(Arc::new(identities), None),
             );
         }
+    }
+
+    /// Record in `captured` which of its names a body declared, so one still
+    /// wins over an inherited member of an object the function writes.
+    pub(super) fn capture_declared(&self, captured: &mut ScopeMap) {
+        let mut markers = match captured.get(CAPTURED_IDENTITIES) {
+            Some(Value::Object(identities, _)) => (**identities).clone(),
+            _ => ObjectMap::default(),
+        };
+        // A marker from an enclosing capture goes stale when a nested scope
+        // rebinds the name as an inherited member; only the current ones stay.
+        markers.retain(|key, _| !key.starts_with(CAPTURED_DECLARED));
+        for name in captured.keys() {
+            if self.is_declared(name) {
+                markers.insert(format!("{CAPTURED_DECLARED}{name}").into(), Value::Null);
+            }
+        }
+        if markers.is_empty() {
+            // Nor do the stale ones stay when nothing replaces them.
+            captured.shift_remove(CAPTURED_IDENTITIES);
+        } else {
+            captured.insert(
+                CAPTURED_IDENTITIES.into(),
+                Value::Object(Arc::new(markers), None),
+            );
+        }
+    }
+
+    /// The scope of a body opened at this one.
+    pub(super) fn open_body(&self) -> Self {
+        let mut body = self.child();
+        body.header = Some(
+            self.generator_header
+                .clone()
+                .unwrap_or_else(|| Arc::new(self.clone())),
+        );
+        body
+    }
+
+    /// The scope to walk again, at this one, a body that was opened before: it
+    /// keeps the header that body had.
+    pub(super) fn rewalk_body(&self) -> Self {
+        let mut level = Some(self);
+        while let Some(scope) = level {
+            if scope.generator_header.is_some() {
+                break;
+            }
+            if scope.header.is_some() {
+                return self.child();
+            }
+            level = scope.parent.as_deref();
+        }
+        self.open_body()
+    }
+
+    /// The header to capture along with this scope.
+    fn kept_header(&self) -> HeaderScope {
+        let mut level = Some(self);
+        while let Some(scope) = level {
+            if let Some(header) = &scope.header {
+                return HeaderScope(scope.keeps_header.then(|| Arc::clone(header)));
+            }
+            level = scope.parent.as_deref();
+        }
+        HeaderScope::default()
+    }
+
+    /// The scope the entry headers of the body evaluated here see.
+    pub(super) fn header(&self) -> &Scope {
+        let mut level = Some(self);
+        while let Some(scope) = level {
+            if let Some(header) = &scope.header {
+                return header;
+            }
+            level = scope.parent.as_deref();
+        }
+        self
+    }
+
+    /// Where to evaluate an entry key, spread, condition or collection written
+    /// in the body evaluated here: around the body, with the body's `super`.
+    pub(super) fn header_for(&self, expr: &Expr) -> Cow<'_, Scope> {
+        // An internal name is bound by the evaluator in the body's own scope.
+        if matches!(expr, Expr::Ident(name) if name.starts_with('\0')) {
+            return Cow::Borrowed(self);
+        }
+        let header = self.header();
+        if !super::analysis::expr_mentions(expr, "super") {
+            return Cow::Borrowed(header);
+        }
+        let mut scope = header.child();
+        if let Some(parent) = self.get("super") {
+            scope.set("super", parent.clone());
+        }
+        scope.receiver_entries = self.receiver_entries.clone();
+        scope.receiver_list_base = self.receiver_list_base;
+        Cow::Owned(scope)
+    }
+
+    /// A copy of this body's scope for a `when` to run its body in.
+    pub(super) fn generator_scope(&self) -> Scope {
+        let mut scope = self.clone();
+        self.open_generator(&mut scope, []);
+        scope
+    }
+
+    /// Mark `scope`, which a generator of the body evaluated here runs its
+    /// body in, with the header that body has, binding the generator's
+    /// variables.
+    pub(super) fn open_generator<'a>(
+        &self,
+        scope: &mut Scope,
+        variables: impl IntoIterator<Item = (&'a str, Value)>,
+    ) {
+        let mut header = self.header().child();
+        for (name, value) in variables {
+            header.set(name, value);
+        }
+        scope.generator_header = Some(Arc::new(header));
+    }
+
+    /// Takes the elements out of the listing each level holds as `this`, for a
+    /// scope that is kept until it is given a `this` of its own.
+    pub(super) fn forget_listing_this(&mut self) {
+        if matches!(self.vars.get("this"), Some(Value::List(_))) {
+            self.set("this", Value::Null);
+        }
+        if let Some(parent) = &mut self.parent
+            && parent.holds_listing_this()
+        {
+            Arc::make_mut(parent).forget_listing_this();
+        }
+    }
+
+    fn holds_listing_this(&self) -> bool {
+        matches!(self.vars.get("this"), Some(Value::List(_)))
+            || self
+                .parent
+                .as_ref()
+                .is_some_and(|parent| parent.holds_listing_this())
     }
 
     pub(super) fn child(&self) -> Self {
@@ -263,6 +524,55 @@ impl Scope {
             level = scope.parent.as_deref();
         }
         names
+    }
+
+    /// Whether any name in this scope may stand for an object's `this`.
+    pub(super) fn has_this_aliases(&self) -> bool {
+        !self.this_aliases.is_empty()
+            || self.vars.contains_key(ALIAS_FAILURES)
+            || self
+                .parent
+                .as_ref()
+                .is_some_and(|parent| parent.has_this_aliases())
+    }
+
+    /// What `name` is known to be if it stands for an object's `this`: a
+    /// `local` alias, or one a lambda captured with its failed members.
+    pub(super) fn this_alias(&self, name: &str) -> Option<ThisAlias<'_>> {
+        let mut level = Some(self);
+        while let Some(scope) = level {
+            if scope.binds(name) {
+                if scope.this_aliases.contains(name) {
+                    return Some(ThisAlias::Local(scope));
+                }
+                let Some(Value::Object(by_alias, _)) = scope.vars.get(ALIAS_FAILURES) else {
+                    return None;
+                };
+                return match by_alias.get(name) {
+                    Some(Value::Object(failures, _)) => Some(ThisAlias::Captured(failures)),
+                    _ => None,
+                };
+            }
+            level = scope.parent.as_deref();
+        }
+        None
+    }
+
+    /// Whether the `this` the local alias `name` stands for is the object
+    /// `this` names here: no body between this scope and the alias has a
+    /// `this` of its own. A generator body's is its receiver.
+    pub(super) fn alias_is_this(&self, name: &str) -> bool {
+        let mut level = Some(self);
+        while let Some(scope) = level {
+            if scope.binds(name) {
+                return scope.this_aliases.contains(name);
+            }
+            if scope.vars.contains_key("this") && !scope.vars.contains_key(RECEIVER_THIS) {
+                return false;
+            }
+            level = scope.parent.as_deref();
+        }
+        false
     }
 
     fn binds(&self, name: &str) -> bool {
@@ -381,6 +691,14 @@ impl Scope {
         }
     }
 
+    /// Poison `name`, dropping any value this level holds for it.
+    pub(super) fn fail(&mut self, name: Name, message: String) {
+        if self.vars.contains_key(&*name) {
+            Arc::make_mut(&mut self.vars).shift_remove(&*name);
+        }
+        self.poison(name, message);
+    }
+
     pub(super) fn poison(&mut self, name: impl Into<Name>, message: String) {
         Arc::make_mut(&mut self.poisoned).insert(name.into(), message);
     }
@@ -405,16 +723,65 @@ impl Scope {
         })
     }
 
+    /// The failure this level records for `this.name`: of a member no body
+    /// supplies, or of one that had failed when a lambda captured `this`.
+    fn recorded_this_failure(&self, name: &str) -> Option<&str> {
+        match self.vars.get(THIS_FAILURES)? {
+            Value::Object(failures, _) => match failures.get(name)? {
+                Value::String(message) => Some(message),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Record the errors reading members of the object `this` names here
+    /// raises, beyond those of the members this scope poisons.
+    pub(super) fn set_this_failures(&mut self, failures: ObjectMap) {
+        if !failures.is_empty() {
+            self.set(THIS_FAILURES, Value::Object(Arc::new(failures), None));
+        }
+    }
+
     /// The error of member `name` of the object `this` names here: a failure
-    /// recorded no further out than the body that binds `this`.
-    pub(super) fn this_member_poison(&self, name: &str) -> Option<&String> {
-        self.poisoned.get(name).or_else(|| {
+    /// recorded no further out than the body that binds `this`. A failed `local`
+    /// is poisoned too, but is no member.
+    pub(super) fn this_failure(&self, name: &str) -> Option<&str> {
+        self.recorded_this_failure(name).or_else(|| {
             if self.vars.contains_key("this") {
                 None
             } else {
-                self.parent.as_ref()?.this_member_poison(name)
+                self.parent.as_ref()?.this_failure(name)
             }
         })
+    }
+
+    /// Record that reading member `name` of `this` raises `message`.
+    pub(super) fn record_this_failure(&mut self, name: &str, message: &str) {
+        let mut failures = match self.vars.get(THIS_FAILURES) {
+            Some(Value::Object(failures, _)) => (**failures).clone(),
+            _ => ObjectMap::default(),
+        };
+        failures.insert(name.into(), Value::String(message.into()));
+        self.set_this_failures(failures);
+    }
+
+    /// The errors of the failed members of the object `this` names here, for a
+    /// lambda to keep with the `this` it captures. A failed `local` is no
+    /// member.
+    pub(super) fn this_failures(&self) -> ObjectMap {
+        let mut failures = if self.vars.contains_key("this") {
+            ObjectMap::default()
+        } else {
+            self.parent
+                .as_ref()
+                .map(|parent| parent.this_failures())
+                .unwrap_or_default()
+        };
+        if let Some(Value::Object(recorded, _)) = self.vars.get(THIS_FAILURES) {
+            failures.extend(recorded.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        failures
     }
 
     pub(super) fn set_type_alias(
@@ -590,6 +957,7 @@ impl Scope {
 /// The bindings an object's definition saw, flattened.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct SourceScopeParts {
+    pub(crate) header: HeaderScope,
     pub(crate) values: ScopeMap,
     pub(crate) declared: NameSet,
     pub(crate) module_identities: IndexMap<String, String>,
@@ -627,6 +995,7 @@ impl PendingScope {
             module_identities.shift_remove(name);
         }
         SourceScopeParts {
+            header: self.scope.kept_header(),
             values,
             declared: self.scope.flatten_declared(),
             module_identities,
@@ -876,6 +1245,7 @@ pub(super) fn capture_scope_names<'a>(
         }
     }
     CapturedScope {
+        header: HeaderScope::default(),
         values: scope.flatten_names(names),
         declared,
         body_members: HashSet::default(),
@@ -888,6 +1258,7 @@ pub(super) fn capture_scope_names<'a>(
 
 pub(super) fn capture_scope(scope: &Scope) -> CapturedScope {
     CapturedScope {
+        header: HeaderScope::default(),
         values: scope.flatten(),
         declared: scope.flatten_declared(),
         body_members: HashSet::default(),
@@ -911,6 +1282,7 @@ pub(super) fn object_source_type_namespace(source: &ObjectSource) -> Option<Stri
 pub(super) fn capture_object_source_scope(source: &ObjectSource) -> CapturedScope {
     let type_namespace = object_source_type_namespace(source);
     CapturedScope {
+        header: source.scope_header().clone(),
         values: source.scope().clone(),
         declared: source.scope_declared().clone(),
         body_members: source.body_members.clone(),
@@ -927,6 +1299,10 @@ pub(super) fn restore_scope(captured: &CapturedScope) -> Scope {
     // whole instead of rehashing every binding into a new map.
     let mut scope = Scope {
         type_namespace: captured.type_namespace.clone(),
+        // A body replayed at this scope keeps the header it had.
+        header: captured.header.0.clone(),
+        generator_header: captured.header.0.clone(),
+        keeps_header: captured.header.0.is_some(),
         ..Scope::default()
     };
     if !captured.values.is_empty() {
@@ -1020,10 +1396,21 @@ impl EntryOwners {
         owned: &HashSet<Name>,
     ) -> Scope {
         let mut cache = self.bindings.borrow_mut();
-        let cached = cache.entry(key).or_insert_with(|| ObjectBindings {
-            scope: lexical.child(),
-            hidden: FxHashSet::default(),
-            seen: Vec::new(),
+        let cached = cache.entry(key).or_insert_with(|| {
+            let mut scope = lexical.child();
+            // The lexical scope is the one around the entry's body, unless
+            // it is a body's own, captured with the header around it.
+            if lexical.header.is_none() {
+                scope.header = lexical
+                    .generator_header
+                    .clone()
+                    .or_else(|| scope.parent.clone());
+            }
+            ObjectBindings {
+                scope,
+                hidden: FxHashSet::default(),
+                seen: Vec::new(),
+            }
         });
         update_object_bindings(cached, lexical, object, owned);
         cached.scope.clone()
@@ -1279,11 +1666,9 @@ fn same_value(a: &Value, b: &Value) -> bool {
 /// amendment resolve names in the scope where the amendment was declared.
 /// Both scopes keep which of their names were declared in a body, so an entry's
 /// inherited members still resolve after those names.
-pub(super) fn mapping_amendment_scopes(
-    captured: &ScopeMap,
-    captured_declared: &NameSet,
-    current: &Scope,
-) -> (Scope, Scope) {
+pub(super) fn mapping_amendment_scopes(source: &ObjectSource, current: &Scope) -> (Scope, Scope) {
+    let captured = source.scope();
+    let captured_declared = source.scope_declared();
     let current_declared = current.flatten_declared();
     let mut inherited = Scope::default();
     for (key, value) in captured {
@@ -1318,6 +1703,9 @@ pub(super) fn mapping_amendment_scopes(
     for (key, ty) in current.flatten_type_aliases() {
         amendment.set_type_alias(key, ty);
     }
+    // The inherited entries' headers read what they did where they were
+    // written.
+    inherited.generator_header = source.scope_header().0.clone();
     (inherited, amendment)
 }
 

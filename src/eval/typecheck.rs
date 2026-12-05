@@ -152,7 +152,7 @@ impl Evaluator {
 
     /// Whether the type a union marks with `*` is known to supply no default
     /// value: a standard library type other than `Listing`, `Mapping` and
-    /// `Dynamic` (`Int`, `Duration`, `Map<K, V>`, ...), directly or behind
+    /// `Dynamic` and `Map` (`Int`, `Duration`, `Pair`, ...), directly or behind
     /// aliases. A class, or a type this cannot resolve, counts as supplying
     /// one.
     fn selected_type_lacks_default(
@@ -210,7 +210,6 @@ impl Evaluator {
                 | "DataSize"
                 | "Pair"
                 | "Regex"
-                | "Map"
                 | "List"
                 | "Set"
                 | "Collection"
@@ -221,6 +220,39 @@ impl Evaluator {
                 | "Typed"
                 | "Class"
         ) || name.starts_with("Function")
+    }
+
+    /// Whether the value a property declared `ty` starts from is the built-in
+    /// `Map`: `ty` names it, or marks it with `*`, directly or behind aliases.
+    pub(super) fn selects_external_map(
+        &mut self,
+        ty: &TypeExpr,
+        scope: &Scope,
+        seen: &mut Vec<String>,
+    ) -> bool {
+        let name = match ty {
+            TypeExpr::Named(name) => name.trim_start_matches('*'),
+            TypeExpr::Constrained(base, _, form) => constrained_name(base, *form).0,
+            TypeExpr::Generic(name, _) => name.as_str(),
+            TypeExpr::Union(variants) => {
+                return variants
+                    .iter()
+                    .find(|variant| is_default_type(variant))
+                    .is_some_and(|marked| self.selects_external_map(marked, scope, seen));
+            }
+            TypeExpr::Nullable(inner) => return self.selects_external_map(inner, scope, seen),
+        };
+        let name = name.trim_end_matches('?');
+        let name = name.split('<').next().unwrap_or(name);
+        if let Some((alias, alias_scope)) = self.resolve_unvisited_alias(name, scope, seen) {
+            let alias_scope = alias_scope.as_ref().unwrap_or(scope);
+            return self.selects_external_map(&alias, alias_scope, seen);
+        }
+        // `base.Map`, through an import of `pkl:base`, is the built-in too.
+        stdlib_qualified_member(scope, name) == Some("Map")
+            || (name == "Map"
+                && !matches!(resolve_dotted(scope, name),
+                    Some(Value::Object(_, Some(source))) if source.kind == ObjectKind::Class))
     }
 
     /// Whether a type the union marks with `*` is nullable, directly or behind
@@ -282,6 +314,9 @@ impl Evaluator {
     /// from, and that module's own imports through theirs; one that cannot be
     /// resolved is not a union here, so it is never rejected.
     pub(super) fn union_amend_state(&mut self, ty: &TypeExpr, scope: &Scope) -> UnionAmendState {
+        if self.selects_external_map(ty, scope, &mut Vec::new()) {
+            return UnionAmendState::ExternalMap;
+        }
         self.union_amend_state_in(ty, scope, false, &mut Vec::new())
     }
 
@@ -1745,6 +1780,11 @@ pub(super) enum UnionAmendState {
     /// A nullable union with no `*` alternative: the property is null. Holds
     /// the union as written, for the error message.
     NullDefault(String),
+    /// The type starts from the built-in `Map`, which no body amends.
+    ExternalMap,
+    /// A `Map` type that a parent class set to an explicit `null`, which a
+    /// body then amends.
+    ParentNull,
 }
 
 /// The type `Int` when `name` is `base.Int` and `base` is the import of
@@ -1913,6 +1953,10 @@ pub(super) fn generic_alias_key(name: &str) -> String {
 fn constraint_scope_for(scope: &Scope, val: &Value) -> Scope {
     let mut constraint_scope = scope.child();
     constraint_scope.set("this", val.clone());
+    // A `Map` has no source, like an object still being built.
+    if matches!(val, Value::Object(_, None)) {
+        constraint_scope.set(CONSTRAINED_VALUE, val.clone());
+    }
     match val {
         Value::String(s) => {
             constraint_scope.set("length", Value::Int(s.chars().count() as i64));

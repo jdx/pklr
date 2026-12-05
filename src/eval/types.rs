@@ -649,7 +649,11 @@ fn type_default_value_seen(
                 // A marked alternative (`*A`) takes its default from what `A`
                 // aliases.
                 let base = name.trim_start_matches('*');
-                match alias_of(scope, base) {
+                // A marked generic or nullable type is not a quoted alias
+                // spelled the same.
+                let lookalike =
+                    name.starts_with('*') && (base.contains('<') || base.ends_with('?'));
+                match alias_of(scope, base).filter(|_| !lookalike) {
                     Some(alias) => {
                         if seen.iter().any(|seen| seen == base) {
                             break None;
@@ -680,30 +684,27 @@ fn type_default_value_seen(
             "Map" => Some(Value::Object(Arc::default(), None)),
             _ => resolve_dotted(scope, name).map(as_instance),
         },
-        TypeExpr::Union(variants) => variants
-            .iter()
-            .find(|ty| is_default_type(ty))
-            // A nullable default alternative leaves the property unset, as
-            // `*Int?` does.
-            .filter(|ty| !is_nullable_default(ty, scope))
-            // The built-in `Map` and `IntSeq` are values with no default of
-            // their own. A class of that name declared in scope shadows them
-            // and keeps its own default.
-            .filter(|ty| match ty {
-                TypeExpr::Named(name) => {
-                    !(matches!(
-                        name.trim_start_matches('*').split('<').next(),
-                        Some("Map" | "IntSeq")
-                    ) && !names_user_class(name, scope))
-                }
-                // pkl gives `*Map<K, V>(c)` its empty map, but `*IntSeq(c)` has
-                // no default, as bare `IntSeq` has none.
-                TypeExpr::Constrained(name, _, _) => {
-                    !(name.trim_start_matches('*') == "IntSeq" && !names_user_class(name, scope))
-                }
-                _ => true,
-            })
-            .and_then(|ty| type_default_value_seen(ty, scope, seen)),
+        TypeExpr::Union(variants) => match variants.iter().find(|ty| is_default_type(ty)) {
+            // A nullable default alternative defaults to null.
+            Some(ty) if is_nullable_default(ty, scope) => Some(Value::Null),
+            found => found
+                // The built-in `IntSeq` has no default. A class of that name
+                // declared in scope shadows it and keeps its own.
+                .filter(|ty| match ty {
+                    TypeExpr::Named(name) => {
+                        !(name.trim_start_matches('*').split('<').next() == Some("IntSeq")
+                            && !names_user_class(name, scope))
+                    }
+                    // pkl gives `*Map<K, V>(c)` its empty map, but `*IntSeq(c)` has
+                    // no default, as bare `IntSeq` has none.
+                    TypeExpr::Constrained(name, _, _) => {
+                        !(name.trim_start_matches('*') == "IntSeq"
+                            && !names_user_class(name, scope))
+                    }
+                    _ => true,
+                })
+                .and_then(|ty| type_default_value_seen(ty, scope, seen)),
+        },
     }
 }
 
@@ -2110,6 +2111,11 @@ pub(super) fn merge_values(base: Value, overlay: Value) -> Value {
     match (base, overlay) {
         (Value::Object(mut b, base_src), Value::Object(o, overlay_src)) => {
             let b_map = Arc::make_mut(&mut b);
+            let had_failed = [&base_src, &overlay_src].into_iter().any(|source| {
+                source
+                    .as_ref()
+                    .is_some_and(|source| source.poisoned_members.is_some())
+            });
             for (k, v) in o.iter() {
                 let storage_key = b_map
                     .get_key_value(k)
@@ -2128,6 +2134,11 @@ pub(super) fn merge_values(base: Value, overlay: Value) -> Value {
                     b_map.insert(storage_key, v.clone());
                 }
             }
+            let failed = if had_failed {
+                merge_failed_members(b_map, base_src.as_deref(), &o, overlay_src.as_deref())
+            } else {
+                None
+            };
             // Keep the base's source (entries/scope for late binding), but when it
             // carries no class identity, inherit the overlay's. This preserves a
             // concrete value's type when it is merged onto a typeless default
@@ -2144,10 +2155,41 @@ pub(super) fn merge_values(base: Value, overlay: Value) -> Value {
                 (Some(b), _) => Some(b),
                 (None, o) => o,
             };
+            let src = match src {
+                Some(src) if had_failed => {
+                    let mut src = Arc::unwrap_or_clone(src);
+                    src.poisoned_members = failed;
+                    Some(Arc::new(src))
+                }
+                src => src,
+            };
             as_instance(Value::Object(b, src))
         }
         (_, overlay) => overlay,
     }
+}
+
+/// The failed members of an object made by laying `overlay` over a base: the
+/// base's that the overlay does not redefine, and the overlay's own, which are
+/// removed from `merged`.
+pub(super) fn merge_failed_members(
+    merged: &mut ObjectMap,
+    base: Option<&ObjectSource>,
+    overlay: &ObjectMap,
+    overlay_source: Option<&ObjectSource>,
+) -> Option<Arc<IndexMap<Name, PoisonedMember>>> {
+    let mut failed = base
+        .and_then(|source| source.poisoned_members.as_deref())
+        .cloned()
+        .unwrap_or_default();
+    failed.retain(|name, _| !overlay.contains_key(&**name));
+    if let Some(own) = overlay_source.and_then(|source| source.poisoned_members.as_deref()) {
+        for (name, member) in own {
+            merged.shift_remove(&**name);
+            failed.insert(name.clone(), member.clone());
+        }
+    }
+    (!failed.is_empty()).then(|| Arc::new(failed))
 }
 
 /// Classes and type aliases of `pkl:base`, and the keyword types, that a type
@@ -2909,25 +2951,126 @@ pub(super) fn undefined_property_message(name: &str) -> String {
 }
 
 /// Whether a property declared with this type and no value stays undefined:
-/// its type supplies no default. Only plain primitives (and unions of them or
-/// of string literals) are recognised, so a type this cannot resolve is never
+/// its type supplies no default. Only the standard library types without one
+/// and abstract classes are recognised, so a type this cannot resolve is never
 /// reported as lacking one.
 pub(super) fn type_lacks_default(ty: &crate::parser::TypeExpr, scope: &Scope) -> bool {
+    lacks_default(ty, scope, &mut Vec::new())
+}
+
+/// [`type_lacks_default`], having followed `aliases` type aliases.
+fn lacks_default(ty: &crate::parser::TypeExpr, scope: &Scope, seen: &mut Vec<String>) -> bool {
     use crate::parser::TypeExpr;
-    fn primitive(name: &str, scope: &Scope) -> bool {
-        matches!(name, "String" | "Int" | "Float" | "Number" | "Boolean")
-            && alias_of(scope, name).is_none()
-            && !names_user_class(name, scope)
-    }
-    match ty {
-        TypeExpr::Named(name) => primitive(name, scope),
-        TypeExpr::Constrained(name, _, BaseForm::Text) => primitive(name, scope),
-        TypeExpr::Union(variants) => variants.iter().all(|variant| match variant {
-            TypeExpr::Named(name) => {
-                primitive(name, scope) || string_literal_type_value(name).is_some()
+    let mut named = |name: &str, mut written_quoted: bool| {
+        let mark = seen.len();
+        let mut name = name;
+        // A chain of plain aliases is followed in a loop, not by recursion.
+        let lacks = loop {
+            // A marked alternative is read as it is written, not as a quoted name.
+            let written_quoted = std::mem::take(&mut written_quoted);
+            let marked = name.starts_with('*') && !written_quoted;
+            let bare = name.trim_start_matches('*');
+            // A quoted alias or class may be named like a nullable or a generic
+            // type.
+            let literal = alias_of(scope, bare).filter(|_| !marked);
+            let quoted = !marked
+                && (literal.is_some()
+                    || matches!(scope.get(bare), Some(Value::Object(_, Some(source)))
+                    if source.kind == ObjectKind::Class));
+            // A nullable type defaults to null.
+            if !quoted && bare.ends_with('?') {
+                break false;
             }
-            _ => false,
-        }),
+            let base = if quoted {
+                bare
+            } else {
+                bare.split('<').next().unwrap_or(bare)
+            };
+            match literal.or_else(|| alias_of(scope, base)) {
+                Some(alias) => {
+                    // An alias that names itself, which `pkl` rejects, has no default.
+                    if seen.iter().any(|seen| seen == base) {
+                        break true;
+                    }
+                    seen.push(base.to_string());
+                    match alias {
+                        TypeExpr::Named(next) => name = next,
+                        other => break lacks_default(other, scope, seen),
+                    }
+                }
+                None => {
+                    break match resolve_dotted(scope, base) {
+                        // A class declared in scope shadows the built-in of its name.
+                        Some(Value::Object(_, Some(source)))
+                            if source.kind == ObjectKind::Class =>
+                        {
+                            source.is_abstract
+                        }
+                        _ => is_builtin_without_default(base),
+                    };
+                }
+            }
+        };
+        seen.truncate(mark);
+        lacks
+    };
+    match ty {
+        TypeExpr::Named(name) | TypeExpr::Constrained(name, _, BaseForm::Text) => {
+            named(name, false)
+        }
+        TypeExpr::Constrained(name, _, BaseForm::Quoted) => named(name, true),
+        TypeExpr::Generic(name, _) => named(name, false),
+        // A union without a `*` alternative has no default, and neither has
+        // one that marks a type without one.
+        TypeExpr::Union(variants) => match variants.iter().find(|variant| is_default_type(variant))
+        {
+            Some(TypeExpr::Named(name) | TypeExpr::Constrained(name, _, BaseForm::Text)) => {
+                named(name, false)
+            }
+            Some(TypeExpr::Constrained(name, _, BaseForm::Quoted)) => named(name, true),
+            Some(_) => false,
+            None => true,
+        },
         _ => false,
     }
+}
+
+/// The standard library types whose properties have no default value.
+fn is_builtin_without_default(name: &str) -> bool {
+    matches!(
+        name,
+        "String"
+            | "Boolean"
+            | "Int"
+            | "Int8"
+            | "Int16"
+            | "Int32"
+            | "UInt"
+            | "UInt8"
+            | "UInt16"
+            | "UInt32"
+            | "Float"
+            | "Number"
+            | "Duration"
+            | "DataSize"
+            | "Pair"
+            | "Regex"
+            | "Any"
+            | "Object"
+            | "Typed"
+            | "Bytes"
+            | "IntSeq"
+            | "Function"
+            | "Function0"
+            | "Function1"
+            | "Function2"
+            | "Function3"
+            | "Function4"
+            | "Function5"
+            | "Class"
+            | "Module"
+            | "Annotation"
+            | "unknown"
+            | "nothing"
+    )
 }

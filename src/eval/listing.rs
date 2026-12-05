@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::value::{ListLayer, ListLayers};
+use std::sync::Mutex;
 
 impl Evaluator {
     /// Read one member of the amended receiver without forcing unrelated
@@ -22,7 +23,7 @@ impl Evaluator {
             crate::stack::limit_hit();
             return Err(Error::Eval("maximum recursion depth exceeded".into()));
         }
-        let scope = scope.child();
+        let scope = scope.rewalk_body();
         let mut locals = inherited_locals.to_vec();
         for entry in entries {
             match entry {
@@ -43,7 +44,7 @@ impl Evaluator {
                     *position += 1;
                 }
                 Entry::DynProperty(index, expr) => {
-                    let index = self.eval_expr(index, &scope, depth + 1)?;
+                    let index = self.eval_expr(index, &scope.header_for(index), depth + 1)?;
                     let Value::Int(index) = index else {
                         return Err(Error::Eval(
                             "listing index amendment requires an Int index".into(),
@@ -81,19 +82,28 @@ impl Evaluator {
                     *position = (*position).max(index + 1);
                 }
                 Entry::Spread(expr) => {
-                    let values = listing_spread_values(self.eval_expr(expr, &scope, depth + 1)?)?;
+                    let spread = self.eval_expr(expr, &scope.header_for(expr), depth + 1)?;
+                    self.raise_failed_spread(&spread)?;
+                    let values = listing_spread_values(spread)?;
                     if target >= *position && target - *position < values.len() {
                         *value = Some(values[target - *position].clone());
                     }
                     *position += values.len();
                 }
                 Entry::ForGenerator(generator) => {
-                    let collection = self.eval_expr(&generator.collection, &scope, depth + 1)?;
+                    let collection = self.eval_expr(
+                        &generator.collection,
+                        &scope.header_for(&generator.collection),
+                        depth + 1,
+                    )?;
                     for (key, item) in collection_to_items(collection)? {
                         let mut iter_scope = scope.child();
                         let mut iter_locals = locals.clone();
                         // Bind generator variables after enclosing locals so
                         // shadowing does not change those locals' definitions.
+                        let variables = std::iter::once((generator.val_var.as_str(), item.clone()))
+                            .chain(generator.key_var.as_deref().map(|name| (name, key.clone())));
+                        scope.open_generator(&mut iter_scope, variables);
                         let value_binding = format!("\0listing_generator_value:{depth}");
                         iter_scope.set(&value_binding, item.clone());
                         iter_scope.set(&generator.val_var, item);
@@ -117,7 +127,11 @@ impl Evaluator {
                     }
                 }
                 Entry::WhenGenerator(generator) => {
-                    let condition = self.eval_expr(&generator.condition, &scope, depth + 1)?;
+                    let condition = self.eval_expr(
+                        &generator.condition,
+                        &scope.header_for(&generator.condition),
+                        depth + 1,
+                    )?;
                     let selected = if expect_bool(&condition)? {
                         Some(generator.body.as_slice())
                     } else {
@@ -126,7 +140,7 @@ impl Evaluator {
                     if let Some(selected) = selected {
                         self.eval_listing_member(
                             selected,
-                            &scope,
+                            &scope.generator_scope(),
                             depth + 1,
                             target,
                             position,
@@ -157,9 +171,16 @@ impl Evaluator {
         if super::entries_mention(entries, "outer") {
             let mut with_outer = scope.child();
             super::entries::bind_outer(&mut with_outer, scope, entries, &[]);
-            return self.eval_listing_inner(entries, &with_outer, depth, items, elem_class);
+            // The headers are written around the body, with its `outer`.
+            with_outer.generator_header = Some(
+                scope
+                    .generator_header
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(scope.clone())),
+            );
+            return self.eval_listing_inner(entries, &with_outer, depth, items, elem_class, None);
         }
-        self.eval_listing_inner(entries, scope, depth, items, elem_class)
+        self.eval_listing_inner(entries, scope, depth, items, elem_class, None)
     }
 
     fn eval_listing_inner(
@@ -169,8 +190,10 @@ impl Evaluator {
         depth: usize,
         items: &mut Vec<Value>,
         elem_class: Option<&Arc<Value>>,
+        mut enclosing: Option<Enclosing<'_>>,
     ) -> Result<()> {
-        let mut listing_scope = scope.child();
+        let mut listing_scope = scope.open_body();
+        listing_scope.keeps_header |= super::entries::headers_name_a_member(entries);
         // The listing's `default`, which an untyped `new { ... }` element
         // amends and the body may read.
         let listing_default = match scope.get(LISTING_DEFAULT) {
@@ -185,13 +208,17 @@ impl Evaluator {
         self.bind_listing_members(entries, &mut listing_scope, keep_default, depth)?;
         // `this` in an element reads the elements before it.
         let final_this = scope.get(LISTING_FINAL_THIS).cloned();
-        let reads_this = final_this.is_none()
-            && entries.iter().any(|entry| {
-                matches!(entry, Entry::Elem(expr) | Entry::DynProperty(_, expr)
-                    if mapping_entry_mentions_this(expr))
-            });
+        let reads_this = final_this.is_none() && {
+            let mut flags = ListingBodyFlags::default();
+            listing_body_flags(entries, &mut flags);
+            flags.reads_this
+        };
         if let Some(this) = final_this {
             listing_scope.set("this", this);
+            // Marks the functions a replay makes (see `relink_functions`).
+            if let Some(marker @ Value::List(_)) = scope.get(LISTING_REPLAY) {
+                listing_scope.set(LISTING_FUNCTIONS, marker.clone());
+            }
         }
         // `this` has the kind of the body being built (a Dynamic's `super`
         // is a Dynamic list).
@@ -204,12 +231,63 @@ impl Evaluator {
                 .iter()
                 .filter(|entry| matches!(entry, Entry::Elem(_)))
                 .count();
-        for entry in entries {
+        // The indexes defined so far, also by the bodies around a generator's.
+        let mut written = enclosing
+            .as_mut()
+            .map(|outer| std::mem::take(outer.written))
+            .unwrap_or_default();
+        // Elements that read through `this` one still to come.
+        let mut waiting: Vec<(usize, Expr, Scope)> = Vec::new();
+        // A generator body's enclosing one may still add what an element reads.
+        let may_add = enclosing.is_some() || entries_may_add(entries);
+        // Elements that are functions reading `this`.
+        let mut functions: Vec<usize> = Vec::new();
+        let outer_replaced = enclosing.as_ref().map_or(&[][..], |outer| outer.replaced);
+        // The elements this body replaces, by the entry that does: until it
+        // has, `this` does not have them.
+        let mut replaced: Vec<(usize, usize)> = Vec::new();
+        // Their indexes, kept so each runs once. As in Pkl, they run, and
+        // fail, before any element does.
+        let mut indexes = std::collections::HashMap::new();
+        if reads_this {
+            let parent_len = scope
+                .receiver_list_base
+                .map_or(items.len(), |len| len.min(items.len()));
+            for (at, entry) in entries.iter().enumerate() {
+                // Which elements a generator replaces is only known once it
+                // runs: until then, it may be any of the parent's.
+                if generates_replacement(entry) {
+                    replaced.extend((0..parent_len).map(|index| (at, index)));
+                }
+                if let Entry::DynProperty(index, _) = entry {
+                    let index =
+                        self.eval_expr(index, &listing_scope.header_for(index), depth + 1)?;
+                    if let Value::Int(index) = index
+                        && let Ok(index) = usize::try_from(index)
+                    {
+                        replaced.push((at, index));
+                    }
+                    indexes.insert(at, index);
+                }
+            }
+        }
+        for (at, entry) in entries.iter().enumerate() {
             if reads_this && matches!(entry, Entry::Elem(_) | Entry::DynProperty(..)) {
                 let mut snapshot = items.clone();
                 // Elements still to come, so `this` has about its final length.
-                snapshot.resize(total_len.max(items.len()), Value::Null);
+                snapshot.resize(
+                    total_len.max(items.len()),
+                    Value::Failed(PENDING_ELEMENT.into()),
+                );
+                let here = replaced.iter().filter(|(entry, _)| *entry >= at);
+                for &index in here.map(|(_, index)| index).chain(outer_replaced) {
+                    if index < items.len() {
+                        snapshot[index] = Value::Failed(PENDING_ELEMENT.into());
+                    }
+                }
                 listing_scope.set("this", Value::List(ListValue::new(this_kind, snapshot)));
+                // Reading a placeholder raises.
+                self.failed_seen = true;
             }
             match entry {
                 Entry::Predicate(..) => return Err(member_predicates_unsupported()),
@@ -231,16 +309,39 @@ impl Evaluator {
                         );
                         Expr::Binop(BinOp::Add, Box::new(made), Box::new(Expr::ObjectBody(body)))
                     });
-                    let element = self.eval_expr(&element, &listing_scope, depth + 1);
-                    items.push(self.defer_member_error(element)?)
+                    let rewritten = element;
+                    let element = self.eval_expr(&rewritten, &listing_scope, depth + 1);
+                    if reads_this && is_pending_element(&element, may_add) {
+                        waiting.push((items.len(), rewritten, forget_this(listing_scope.clone())));
+                        items.push(Value::Failed(PENDING_ELEMENT.into()));
+                    } else {
+                        items.push(self.defer_listing_element(element)?)
+                    }
                 }
-                Entry::Elem(expr) => {
-                    let (expr, elem_scope) = typed_listing_elem(expr, &listing_scope, elem_class);
+                Entry::Elem(value) => {
+                    let (expr, elem_scope) = typed_listing_elem(value, &listing_scope, elem_class);
                     let element = self.eval_expr(&expr, &elem_scope, depth + 1);
-                    items.push(self.defer_member_error(element)?)
+                    if reads_this && is_pending_element(&element, may_add) {
+                        waiting.push((
+                            items.len(),
+                            expr,
+                            queued_scope(value, &listing_scope, elem_class),
+                        ));
+                        items.push(Value::Failed(PENDING_ELEMENT.into()));
+                    } else {
+                        if reads_this && is_function_of_this(&element, &elem_scope) {
+                            functions.push(items.len());
+                        }
+                        items.push(self.defer_listing_element(element)?)
+                    }
                 }
                 Entry::DynProperty(index, value) => {
-                    let index = self.eval_expr(index, &listing_scope, depth + 1)?;
+                    let index = match indexes.remove(&at) {
+                        Some(index) => index,
+                        None => {
+                            self.eval_expr(index, &listing_scope.header_for(index), depth + 1)?
+                        }
+                    };
                     let Value::Int(index) = index else {
                         return Err(Error::Eval(format!(
                             "Expected key of type `Int`, but got type `{}`.",
@@ -262,6 +363,11 @@ impl Evaluator {
                                 parent_len as i64 - 1
                             ))
                         })?;
+                    if !written.insert(index) {
+                        return Err(Error::Eval(format!(
+                            "Duplicate definition of member `{index}`."
+                        )));
+                    }
                     let element = if let Expr::ObjectBody(entries) = value {
                         self.eval_value_amendment(
                             items[index].clone(),
@@ -272,25 +378,52 @@ impl Evaluator {
                     } else {
                         // A replacement `new { ... }` is an element of the
                         // declared class too.
+                        let original = value;
                         let (value, elem_scope) =
                             typed_listing_elem(value, &listing_scope, elem_class);
-                        self.eval_expr(&value, &elem_scope, depth + 1)
+                        let element = self.eval_expr(&value, &elem_scope, depth + 1);
+                        if reads_this && is_pending_element(&element, may_add) {
+                            waiting.push((
+                                index,
+                                value,
+                                queued_scope(original, &listing_scope, elem_class),
+                            ));
+                            items[index] = Value::Failed(PENDING_ELEMENT.into());
+                            continue;
+                        }
+                        if reads_this && is_function_of_this(&element, &elem_scope) {
+                            functions.push(index);
+                        }
+                        element
                     };
                     items[index] = self.defer_member_error(element)?;
                 }
                 Entry::Spread(expr) => {
-                    let value = self.eval_expr(expr, &listing_scope, depth + 1)?;
+                    let value = self.eval_expr(expr, &listing_scope.header_for(expr), depth + 1)?;
+                    self.raise_failed_spread(&value)?;
                     items.extend(listing_spread_values(value)?.iter().cloned());
                 }
                 Entry::ForGenerator(generator) => {
-                    let collection =
-                        self.eval_expr(&generator.collection, &listing_scope, depth + 1)?;
+                    let collection = self.eval_expr(
+                        &generator.collection,
+                        &listing_scope.header_for(&generator.collection),
+                        depth + 1,
+                    )?;
+                    // A later iteration may replace what an earlier one reads.
+                    let later = replaced_after(&replaced, at, outer_replaced);
+                    let later = later
+                        .into_iter()
+                        .chain(replaced_by(&replaced, at))
+                        .collect::<Vec<_>>();
                     for (key, value) in collection_to_items(collection)? {
                         let mut iter_scope = listing_scope.child();
-                        iter_scope.set(&generator.val_var, value);
+                        iter_scope.set(&generator.val_var, value.clone());
                         if let Some(key_var) = &generator.key_var {
-                            iter_scope.set(key_var, key);
+                            iter_scope.set(key_var, key.clone());
                         }
+                        let variables = std::iter::once((generator.val_var.as_str(), value))
+                            .chain(generator.key_var.as_deref().map(|name| (name, key)));
+                        listing_scope.open_generator(&mut iter_scope, variables);
                         reject_generated_property(&listing_scope, &generator.body)?;
                         self.eval_listing_inner(
                             &generator.body,
@@ -298,12 +431,21 @@ impl Evaluator {
                             depth + 1,
                             items,
                             elem_class,
+                            Some(Enclosing {
+                                waiting: &mut waiting,
+                                functions: &mut functions,
+                                replaced: &later,
+                                written: &mut written,
+                            }),
                         )?;
                     }
                 }
                 Entry::WhenGenerator(generator) => {
-                    let condition =
-                        self.eval_expr(&generator.condition, &listing_scope, depth + 1)?;
+                    let condition = self.eval_expr(
+                        &generator.condition,
+                        &listing_scope.header_for(&generator.condition),
+                        depth + 1,
+                    )?;
                     let selected = if expect_bool(&condition)? {
                         Some(generator.body.as_slice())
                     } else {
@@ -311,20 +453,78 @@ impl Evaluator {
                     };
                     if let Some(selected) = selected {
                         reject_generated_property(&listing_scope, selected)?;
+                        let later = replaced_after(&replaced, at, outer_replaced);
                         self.eval_listing_inner(
                             selected,
-                            &listing_scope,
+                            &listing_scope.generator_scope(),
                             depth + 1,
                             items,
                             elem_class,
+                            Some(Enclosing {
+                                waiting: &mut waiting,
+                                functions: &mut functions,
+                                replaced: &later,
+                                written: &mut written,
+                            }),
                         )?;
                     }
                 }
                 _ => {}
             }
         }
+        // Those of a generator body wait with the body around it.
+        if let Some(enclosing) = enclosing {
+            *enclosing.written = written;
+            enclosing.waiting.append(&mut waiting);
+            enclosing.functions.append(&mut functions);
+            return Ok(());
+        }
+        // Evaluate them now, until none recovers: what is left reads itself.
+        let mut recovered = true;
+        while recovered && !waiting.is_empty() {
+            recovered = false;
+            // A waiting element may call a function among them.
+            bind_functions(&functions, items, this_kind);
+            for (position, expr, mut elem_scope) in std::mem::take(&mut waiting) {
+                let mut snapshot = items.clone();
+                snapshot.resize(total_len.max(items.len()), Value::Null);
+                elem_scope.set("this", Value::List(ListValue::new(this_kind, snapshot)));
+                let element = self.eval_expr(&expr, &elem_scope, depth + 1);
+                if is_pending_element(&element, false) {
+                    waiting.push((position, expr, forget_this(elem_scope)));
+                } else {
+                    if is_function_of_this(&element, &elem_scope) {
+                        functions.push(position);
+                    }
+                    items[position] = self.defer_listing_element(element)?;
+                    recovered = true;
+                }
+            }
+        }
+        bind_functions(&functions, items, this_kind);
         Ok(())
     }
+}
+
+/// Makes the function elements at `functions` see `this` as `items` now are.
+/// Only what they captured changes: the expressions that made them do not run
+/// again.
+fn bind_functions(functions: &[usize], items: &mut [Value], this_kind: ListKind) {
+    if functions.is_empty() {
+        return;
+    }
+    // Each keeps where the others are, so that a call reaches them as made
+    // here (see `LISTING_FUNCTIONS`).
+    let marker = Value::List(ListValue::new(
+        ListKind::List,
+        vec![Value::Int(next_listing())],
+    ));
+    for &position in functions {
+        if let Value::Lambda(_, _, env) = &mut items[position] {
+            Arc::make_mut(env).insert(LISTING_FUNCTIONS.into(), marker.clone());
+        }
+    }
+    relink_functions(items, &marker, this_kind);
 }
 
 /// The scope binding of a listing's `default`: a `Lambda`, or `Null`.
@@ -356,7 +556,96 @@ pub(super) fn implicit_listing_default(elem_class: Option<&Arc<Value>>) -> Value
     )
 }
 
+/// What a generator body shares with the body around it.
+struct Enclosing<'a> {
+    /// Elements that wait, which the outermost body evaluates.
+    waiting: &'a mut Vec<(usize, Expr, Scope)>,
+    /// Functions reading `this`, which the outermost body makes again.
+    functions: &'a mut Vec<usize>,
+    /// The indexes that entries after the generator replace.
+    replaced: &'a [usize],
+    /// The indexes the whole body has defined so far.
+    written: &'a mut std::collections::HashSet<usize>,
+}
+
+/// The indexes replaced after entry `at`, here or around this body.
+fn replaced_after(replaced: &[(usize, usize)], at: usize, outer: &[usize]) -> Vec<usize> {
+    let here = replaced.iter().filter(|(entry, _)| *entry > at);
+    here.map(|(_, index)| *index)
+        .chain(outer.iter().copied())
+        .collect()
+}
+
+/// The indexes entry `at` itself replaces.
+fn replaced_by(replaced: &[(usize, usize)], at: usize) -> impl Iterator<Item = usize> + '_ {
+    let own = replaced.iter().filter(move |(entry, _)| *entry == at);
+    own.map(|(_, index)| *index)
+}
+
+/// Whether `entry` is a generator that replaces elements by index.
+fn generates_replacement(entry: &Entry) -> bool {
+    let replaces = |body: &[Entry]| {
+        body.iter()
+            .any(|entry| matches!(entry, Entry::DynProperty(..)) || generates_replacement(entry))
+    };
+    match entry {
+        Entry::ForGenerator(generator) => replaces(&generator.body),
+        Entry::WhenGenerator(generator) => {
+            replaces(&generator.body)
+                || generator
+                    .else_body
+                    .as_deref()
+                    .is_some_and(|body| replaces(body))
+        }
+        _ => false,
+    }
+}
+
+/// Whether `element`, made in `scope`, is a function that captured the `this`
+/// the scope holds: the listing being built, not another object.
+fn is_function_of_this(element: &Result<Value>, scope: &Scope) -> bool {
+    let (Ok(Value::Lambda(_, _, env)), Some(Value::List(this))) = (element, scope.get("this"))
+    else {
+        return false;
+    };
+    matches!(env.get("this"), Some(Value::List(captured)) if captured.shares_items(this))
+}
+
+/// Records in `captured` the names besides `this` that it binds that listing
+/// under, such as `t` of `let (t = this)`, before `this` is given a new one.
+fn record_aliases(captured: &mut ScopeMap) {
+    let Some(Value::List(this)) = captured.get("this") else {
+        return;
+    };
+    let aliases = captured
+        .iter()
+        .filter(|(name, value)| {
+            &***name != "this" && matches!(value, Value::List(list) if list.shares_items(this))
+        })
+        .map(|(name, _)| Value::String((&**name).into()))
+        .collect::<Vec<_>>();
+    if !aliases.is_empty() {
+        let aliases = Value::List(ListValue::new(ListKind::List, aliases));
+        captured.insert(LISTING_ALIASES.into(), aliases);
+    }
+}
+
+/// The scope element `expr` of a body in `listing_scope` is tried again in. It
+/// holds no elements, at any level.
+fn queued_scope(expr: &Expr, listing_scope: &Scope, elem_class: Option<&Arc<Value>>) -> Scope {
+    typed_listing_elem(expr, &forget_this(listing_scope.clone()), elem_class).1
+}
+
+/// `scope` without the elements `this` holds in it: a scope kept for later gets
+/// them anew, and each copy of them takes memory.
+fn forget_this(mut scope: Scope) -> Scope {
+    scope.set("this", Value::Null);
+    scope.forget_listing_this();
+    scope
+}
+
 /// What a listing body makes late bound.
+#[derive(Default)]
 struct ListingBodyFlags {
     /// An element reads `this`.
     reads_this: bool,
@@ -556,6 +845,10 @@ impl Evaluator {
         depth: usize,
     ) -> Result<Vec<Value>> {
         let mut final_items: Option<Vec<Value>> = None;
+        let marker = Value::List(ListValue::new(
+            ListKind::List,
+            vec![Value::Int(next_listing())],
+        ));
         // Elements that read `this` read the previous pass's result, so
         // repeat until they settle (each pass fixes at least one more).
         // A chain of `this[i]` reads is at most as long as the final list, so
@@ -581,7 +874,7 @@ impl Evaluator {
                     .with_elem_class(elem_class.cloned())
                     .with_layers(parent_layers);
                 scope.set("super", Value::List(super_list));
-                scope.set(LISTING_REPLAY, Value::Null);
+                scope.set(LISTING_REPLAY, marker.clone());
                 scope.receiver_entries = Some(layer.entries.clone());
                 scope.receiver_list_base = Some(items.len());
                 scope.set(
@@ -631,7 +924,56 @@ impl Evaluator {
                 break;
             }
         }
-        Ok(final_items.unwrap_or_default())
+        let mut items = final_items.unwrap_or_default();
+        relink_functions(&mut items, &marker, kind);
+        Ok(items)
+    }
+}
+
+/// A number naming a listing whose function elements are linked.
+fn next_listing() -> i64 {
+    // A `Mutex` rather than an `AtomicI64`, which 32-bit targets such as
+    // powerpc and mips lack.
+    static LISTINGS: Mutex<i64> = Mutex::new(0);
+    let mut next = LISTINGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *next += 1;
+    *next
+}
+
+/// Makes the functions a replay marked see the final elements, however deep
+/// they call one another: each has read the pass before's.
+fn relink_functions(items: &mut [Value], marker: &Value, kind: ListKind) {
+    let marked = |item: &Value| matches!(item, Value::Lambda(_, _, env) if env.get(LISTING_FUNCTIONS) == Some(marker));
+    let marked = (0..items.len())
+        .filter(|&at| marked(&items[at]))
+        .collect::<Vec<_>>();
+    let Value::List(id) = marker else { return };
+    if marked.is_empty() {
+        return;
+    }
+    let positions = id
+        .iter()
+        .cloned()
+        .chain(marked.iter().map(|&at| Value::Int(at as i64)))
+        .collect::<Vec<_>>();
+    let positions = Value::List(ListValue::new(ListKind::List, positions));
+    for &at in &marked {
+        if let Value::Lambda(_, _, env) = &mut items[at] {
+            record_aliases(Arc::make_mut(env));
+        }
+    }
+    // Twice: the `this` of the second holds ones that carry the positions.
+    for _ in 0..2 {
+        let this = Value::List(ListValue::new(kind, items.to_vec()));
+        for &at in &marked {
+            if let Value::Lambda(_, _, env) = &mut items[at] {
+                let env = Arc::make_mut(env);
+                set_listing_this(env, &this);
+                env.insert(LISTING_FUNCTIONS.into(), positions.clone());
+            }
+        }
     }
 }
 
@@ -657,6 +999,34 @@ fn reject_generated_property(scope: &Scope, body: &[Entry]) -> Result<()> {
 pub(super) const LISTING_ELEM_CLASS: &str = "\0listing_elem_class";
 
 /// An element expression, and the scope to evaluate it in. An untyped
+/// What reading an element not yet evaluated raises.
+const PENDING_ELEMENT: &str = "Listing element read before it was evaluated.";
+
+/// Whether `result` failed on an element still to come. While a generator or
+/// spread `may_add` elements, an index out of range may be one.
+fn is_pending_element(result: &Result<Value>, may_add: bool) -> bool {
+    let pending = |message: &str| {
+        message == PENDING_ELEMENT
+            || (may_add
+                && message.starts_with("Element index `")
+                && message.contains("is out of range"))
+    };
+    match result {
+        Err(Error::Eval(message)) => pending(message),
+        Ok(Value::Failed(message)) => pending(message),
+        _ => false,
+    }
+}
+
+fn entries_may_add(entries: &[Entry]) -> bool {
+    entries.iter().any(|entry| {
+        matches!(
+            entry,
+            Entry::Spread(_) | Entry::ForGenerator(_) | Entry::WhenGenerator(_)
+        )
+    })
+}
+
 /// `new { ... }` of a `Listing<T>` becomes a `T`; any other element is kept.
 /// The class is bound by value: `T` may be visible only where the listing's
 /// type was declared, not in this scope.
@@ -1121,8 +1491,17 @@ impl Evaluator {
                 // A cycle: bind in declaration order.
                 .unwrap_or(0);
             let (prop, expr) = pending.remove(ready);
-            let value = self.eval_expr(expr, scope, depth + 1)?;
-            bind_listing_member(scope, prop, value);
+            match self.eval_expr(expr, scope, depth + 1) {
+                Ok(value) => bind_listing_member(scope, prop, value),
+                // A `local` that fails is a failure only where it is read.
+                Err(Error::Eval(message))
+                    if has_modifier(&prop.modifiers, Modifier::Local)
+                        && super::failed::is_deferrable_member_failure(&message) =>
+                {
+                    scope.poison(prop.name.clone(), message);
+                }
+                Err(error) => return Err(error),
+            }
             unbound.remove(&prop.name);
         }
         Ok(())

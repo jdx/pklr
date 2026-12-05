@@ -239,11 +239,7 @@ pub(super) fn mark_default_type(ty: TypeExpr) -> TypeExpr {
         TypeExpr::Constrained(base, constraint, quoted) => {
             TypeExpr::Constrained(format!("*{base}"), constraint, quoted)
         }
-        TypeExpr::Nullable(inner)
-            if matches!(*inner, TypeExpr::Constrained(..) | TypeExpr::Nullable(_)) =>
-        {
-            TypeExpr::Nullable(Box::new(mark_default_type(*inner)))
-        }
+        TypeExpr::Nullable(inner) => TypeExpr::Nullable(Box::new(mark_default_type(*inner))),
         ty => TypeExpr::Named(format!("*{}", type_expr_runtime_name(&ty))),
     }
 }

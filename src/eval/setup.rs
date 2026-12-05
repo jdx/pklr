@@ -128,11 +128,14 @@ impl Evaluator {
             deferred_const: HashMap::default(),
             leaked_this: None,
             class_template_bodies: Vec::new(),
+            open_bodies: Vec::new(),
+            settled_bodies: Vec::new(),
             failed_seen: false,
             defer_unresolved_names: false,
             unresolved_deferred: 0,
             last_unresolved: String::new(),
             last_coerced: None,
+            parent_null_scopes: Default::default(),
             eager_param_checks: 0,
             placeholder_reads: 0,
             narrowed_import_cache: HashMap::default(),
@@ -421,6 +424,7 @@ impl Evaluator {
         self.mapping_key_values.clear();
         crate::value::clear_compound_keys();
         self.module_names.clear();
+        self.parent_null_scopes.clear();
         if self.grew {
             // Alias targets can nest deeply, so free them on a large stack.
             crate::stack::drop_on_large_stack((
@@ -526,6 +530,7 @@ impl Evaluator {
             std::mem::take(&mut self.refs),
             std::mem::take(&mut self.module_declarations),
             std::mem::take(&mut self.parsed_declarations),
+            std::mem::take(&mut self.parent_null_scopes),
             crate::value::take_compound_keys(),
         );
         crate::stack::drop_on_large_stack(held);

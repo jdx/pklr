@@ -321,6 +321,7 @@ pub(crate) type NameSet = rustc_hash::FxHashSet<Arc<str>>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CapturedScope {
+    pub header: crate::eval::HeaderScope,
     pub values: ScopeMap,
     /// Names in `values` declared in a lexically enclosing body.
     pub declared: NameSet,
@@ -488,6 +489,10 @@ impl ObjectSource {
 
     /// Names in `scope` declared in a lexically enclosing body, which an
     /// inherited member of an inner object must not shadow.
+    pub(crate) fn scope_header(&self) -> &crate::eval::HeaderScope {
+        &self.captured.parts().header
+    }
+
     pub(crate) fn scope_declared(&self) -> &NameSet {
         &self.captured.parts().declared
     }
@@ -609,6 +614,17 @@ impl ListValue {
             bytes: false,
             layers: None,
         }
+    }
+
+    /// Puts in place of the function at `index` the same one with other
+    /// bindings, which changes nothing else about the list.
+    pub(crate) fn replace_function(&mut self, index: usize, function: Value) {
+        Arc::make_mut(&mut self.items)[index] = function;
+    }
+
+    /// Whether `other` holds the very same items, not merely equal ones.
+    pub(crate) fn shares_items(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.items, &other.items)
     }
 
     pub(crate) fn layers(&self) -> Option<&Arc<ListLayers>> {

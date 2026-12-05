@@ -803,7 +803,31 @@ impl Evaluator {
                         .get_or_insert_with(|| restore_scope(&capture_object_source_scope(parent)))
                         .clone(),
                 };
-                let state = self.union_amend_state(ty, &declaring);
+                let mut state = self.union_amend_state(ty, &declaring);
+                // A parent that built an object holds no `Map`, whatever its
+                // type starts from. That value is not in scope here, so the
+                // amendment stays untyped.
+                if state == UnionAmendState::ExternalMap
+                    && matches!(parent.entries.get(index), Some(Entry::Property(parent_prop))
+                        if matches!(parent_prop.value, Some(Expr::New(..) | Expr::InferredNew(..)))
+                            || (parent_prop.body.is_some()
+                                && self.type_takes_dynamic(ty, &declaring, &mut Vec::new())))
+                {
+                    typed.push(entry.clone());
+                    continue;
+                }
+                // A parent that set an explicit `null` is amended from that
+                // `null`, and the declared type judges what the body builds.
+                if state == UnionAmendState::ExternalMap
+                    && matches!(parent.entries.get(index), Some(Entry::Property(parent_prop))
+                        if matches!(parent_prop.value, Some(Expr::Null)))
+                {
+                    state = UnionAmendState::ParentNull;
+                    self.parent_null_scopes.insert(
+                        union_body_identity(body),
+                        (Arc::clone(body), declaring.clone()),
+                    );
+                }
                 if matches!(
                     state,
                     UnionAmendState::NoDefault | UnionAmendState::NullDefault(_)
@@ -1135,11 +1159,13 @@ pub(super) fn encode_union_amend(
     let (kind, union) = match state {
         UnionAmendState::NullDefault(union) => ("null", union.as_str()),
         UnionAmendState::NoDefault => ("none", ""),
+        UnionAmendState::ExternalMap => ("map", ""),
+        UnionAmendState::ParentNull => ("parentnull", ""),
         _ => ("ok", ""),
     };
     format!(
         "{kind}\u{1}{}\u{1}{}\u{1}{union}",
-        body_identity(body),
+        union_body_identity(body),
         display_type_expr(ty)
     )
 }
@@ -1147,7 +1173,7 @@ pub(super) fn encode_union_amend(
 /// Identifies the object body of the amendment that recorded a state. Bodies
 /// are shared (`Arc`) across the clones the evaluator makes of a property, so
 /// this tells apart amendments that merely print the same.
-fn body_identity(body: &Body) -> usize {
+pub(super) fn union_body_identity(body: &Body) -> usize {
     Arc::as_ptr(body) as usize
 }
 
@@ -1168,12 +1194,16 @@ pub(super) fn recorded_union_amend(
     let mut parts = recorded.splitn(4, '\u{1}');
     let (kind, recorded_body, recorded_ty, union) =
         (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
-    if recorded_body != body_identity(body).to_string() || recorded_ty != display_type_expr(ty) {
+    if recorded_body != union_body_identity(body).to_string()
+        || recorded_ty != display_type_expr(ty)
+    {
         return None;
     }
     Some(match kind {
         "null" => UnionAmendState::NullDefault(union.to_string()),
         "none" => UnionAmendState::NoDefault,
+        "map" => UnionAmendState::ExternalMap,
+        "parentnull" => UnionAmendState::ParentNull,
         _ => UnionAmendState::NotUnion,
     })
 }

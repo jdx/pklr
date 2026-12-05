@@ -114,14 +114,7 @@ impl Evaluator {
                 // object built in the body sees its enclosing bindings through
                 // `outer`, so a body that mentions `outer` keeps everything, as
                 // does a body that names a type (see `NAMES_A_TYPE`).
-                let captured_body = refs
-                    .iter()
-                    .filter(|name| scope.get(name).is_none())
-                    .find_map(|name| scope.poison_of(name))
-                    .map(|message| {
-                        Arc::new(Expr::Throw(Box::new(Expr::String(message.clone().into()))))
-                    })
-                    .unwrap_or(body);
+                let captured_body = throw_failed_reads(body, &refs, scope);
                 // `ModuleOutput.text` is the only consumer of this hidden
                 // binding, reached through `super.text`. In particular, a
                 // renderer converter that merely constructs a typed value
@@ -159,6 +152,51 @@ impl Evaluator {
                 }
                 if names.contains(NAMES_A_TYPE) || names.contains("module") {
                     scope.capture_identities(&mut captured);
+                }
+                if names.contains(WRITES_A_BODY) {
+                    scope.capture_declared(&mut captured);
+                }
+                // The captured `this` lacks its failed members, whose errors
+                // the scope holds.
+                // A function element reaches the listing again when called,
+                // also through a name it captured it under.
+                if let Some(positions) = scope.get(LISTING_FUNCTIONS)
+                    && (names.contains("this") || captures_this_under_a_name(&captured))
+                {
+                    captured.insert(nm(LISTING_FUNCTIONS), positions.clone());
+                }
+                if names.contains("this") {
+                    // A `this` that is a value under a constraint stays complete.
+                    if let Some(value) = scope.get(CONSTRAINED_VALUE) {
+                        captured.insert(nm(CONSTRAINED_VALUE), value.clone());
+                    }
+                    let failures = scope.this_failures();
+                    if !failures.is_empty() {
+                        captured.insert(nm(THIS_FAILURES), Value::Object(Arc::new(failures), None));
+                    }
+                }
+                // So does an object captured through a `local` naming `this`.
+                let mut by_alias = ObjectMap::default();
+                for name in refs.iter().filter(|_| scope.has_this_aliases()) {
+                    if shadows.contains(name) {
+                        continue;
+                    }
+                    let (mut failures, captured_before) = match scope.this_alias(name) {
+                        Some(ThisAlias::Local(level)) => (level.this_failures(), false),
+                        Some(ThisAlias::Captured(failures)) => (failures.clone(), true),
+                        None => continue,
+                    };
+                    if scope.alias_is_this(name) {
+                        failures.extend(scope.this_failures());
+                    }
+                    // An alias of the captured `this` stays one in the
+                    // lambda, even with no failed member.
+                    if captured_before || !failures.is_empty() || scope.alias_is_this(name) {
+                        by_alias.insert(name.clone(), Value::Object(Arc::new(failures), None));
+                    }
+                }
+                if !by_alias.is_empty() {
+                    captured.insert(nm(ALIAS_FAILURES), Value::Object(Arc::new(by_alias), None));
                 }
                 let captured = Arc::new(captured);
                 self.register_lambda_guard(&captured);
@@ -214,7 +252,10 @@ impl Evaluator {
                     ))),
                     _ if has_elements => {
                         let object = self.eval_entries(entries, scope, depth + 1)?;
-                        if matches!(&object, Value::Object(map, _) if map.is_empty()) {
+                        if matches!(&object, Value::Object(map, source)
+                            if map.is_empty()
+                                && source.as_ref().is_none_or(|s| s.poisoned_members.is_none()))
+                        {
                             let items = eval_elements(self)?;
                             if !items.is_empty() {
                                 return Ok(Value::List(ListValue::new(element_kind, items)));
@@ -290,10 +331,14 @@ impl Evaluator {
                         let source_body_members =
                             src_entries.iter().filter_map(entry_member_name).collect();
                         let deprecated = collect_deprecated(&src_entries);
+                        // An amendment replays the entry headers where they
+                        // were written.
+                        let mut body_scope = scope.open_body();
+                        body_scope.keeps_header = super::entries::headers_name_a_member(entries);
                         let source = ObjectSource {
                             entries: src_entries.into(),
                             captured: SourceScope::lazy(
-                                scope,
+                                &body_scope,
                                 vec![name_of("outer"), name_of("this")],
                                 vec!["outer", "this"],
                             ),
@@ -490,7 +535,7 @@ impl Evaluator {
                                     }
                                 }
                             }
-                            let src = ObjectSource {
+                            let mut src = ObjectSource {
                                 entries: Vec::new().into(),
                                 captured: SourceScope::default(),
                                 body_members: HashSet::default(),
@@ -513,6 +558,14 @@ impl Evaluator {
                                 is_module: false,
                                 prototype: None,
                             };
+                            if let Value::Object(overlay_map, overlay_src) = &overlay {
+                                src.poisoned_members = merge_failed_members(
+                                    &mut merged,
+                                    base_src.as_deref(),
+                                    overlay_map,
+                                    overlay_src.as_deref(),
+                                );
+                            }
                             Ok(Value::Object(Arc::new(merged), Some(Arc::new(src))))
                         } else {
                             self.eval_entries(entries, scope, depth + 1)
@@ -525,7 +578,7 @@ impl Evaluator {
                 body_scope.set("super", Value::Object(Arc::default(), None));
                 self.eval_entries(entries, &body_scope, depth + 1)
             }
-            Expr::Field(obj_expr, field) => {
+            Expr::Field(obj_expr, field) | Expr::NullSafeField(obj_expr, field) => {
                 if matches!(obj_expr.as_ref(), Expr::Ident(name) if name == "super") {
                     let value = self.eval_super_member(field, scope, depth + 1, true)?;
                     if let Some(Value::Object(_, source)) = scope.get("super") {
@@ -534,6 +587,10 @@ impl Evaluator {
                     return Ok(value);
                 }
                 let obj = self.eval_field_base(obj_expr, field, scope, depth)?;
+                // `?.` differs from `.` only in skipping a null receiver.
+                if matches!(expr, Expr::NullSafeField(..)) && is_null_value(&obj) {
+                    return Ok(Value::Null);
+                }
                 self.raise_failed_members(&obj, field)?;
                 // Not behind `failed_seen`: a hidden member sets no flag.
                 if let Some(message) = failed_this_member(obj_expr, &obj, field, scope) {
@@ -564,8 +621,31 @@ impl Evaluator {
                 {
                     return result;
                 }
+                // An object that is still being built has no source yet; it is
+                // not a `Map`, and its members may still be coming.
+                let pending = matches!(&obj, Value::Object(members, None)
+                    if !matches!(scope.get(CONSTRAINED_VALUE),
+                        Some(Value::Object(checked, None)) if Arc::ptr_eq(checked, members)))
+                    && (is_this_expr(obj_expr, scope)
+                        || matches!(obj_expr.as_ref(), Expr::Ident(name)
+                            if name == "module" || name == "outer"));
+                // The keys of a `Mapping` are not properties.
+                if let Value::Object(_, Some(source)) = &obj
+                    && source.kind == ObjectKind::Mapping
+                    && let Some(message) = mapping_property_error(field)
+                {
+                    return Err(Error::Eval(message));
+                }
                 // Built-in properties
                 match (&obj, field.as_str()) {
+                    // Only a `Map` and a `Mapping` are collections. Every other
+                    // object, and one still being built, has its own members.
+                    (
+                        Value::Object(_, source),
+                        "length" | "isEmpty" | "isNotEmpty" | "keys" | "values" | "entries",
+                    ) if !source
+                        .as_deref()
+                        .map_or(!pending, |source| source.kind == ObjectKind::Mapping) => {}
                     (Value::Object(..), "simpleName") if class_simple_name(&obj).is_some() => {
                         return Ok(class_simple_name(&obj).unwrap());
                     }
@@ -584,7 +664,7 @@ impl Evaluator {
                     }
                     (Value::Object(map, _), "length") => return Ok(Value::Int(map.len() as i64)),
                     (Value::Object(map, _), "isEmpty") => return Ok(Value::Bool(map.is_empty())),
-                    (Value::Object(map, None), "isNotEmpty") => {
+                    (Value::Object(map, _), "isNotEmpty") => {
                         return Ok(Value::Bool(!map.is_empty()));
                     }
                     (Value::Object(map, _), "keys") => {
@@ -664,57 +744,6 @@ impl Evaluator {
                                 )
                             })?;
                         self.warn_if_deprecated_access(source, field);
-                        Ok(val)
-                    }
-                    _ => Err(Error::Eval(format!(
-                        "cannot access field '{field}' on {}",
-                        value_type_name(&obj)
-                    ))),
-                }
-            }
-            Expr::NullSafeField(obj_expr, field) => {
-                let obj = self.eval_field_base(obj_expr, field, scope, depth)?;
-                self.raise_failed_members(&obj, field)?;
-                match &obj {
-                    Value::Null => Ok(Value::Null),
-                    Value::Object(_, Some(source)) if source.kind == ObjectKind::Reference => {
-                        self.reference_member(&obj, field, scope)
-                    }
-                    Value::Object(..)
-                        if field == "simpleName" && class_simple_name(&obj).is_some() =>
-                    {
-                        Ok(class_simple_name(&obj).unwrap())
-                    }
-                    _ if self.stdlib_property(&obj, field).is_some() => {
-                        self.stdlib_property(&obj, field).unwrap()
-                    }
-                    Value::Object(map, Some(source))
-                        if source.type_identity.as_deref() == Some("pkl:base#Resource")
-                            && matches!(
-                                field.as_str(),
-                                "bytes" | "md5" | "sha1" | "sha256" | "sha256Int"
-                            ) =>
-                    {
-                        match stdlib::resource_property(map, field) {
-                            Some(result) => result,
-                            None => Ok(Value::Null),
-                        }
-                    }
-                    Value::List(items) => null_safe_list_member(&obj, items, field),
-                    Value::Object(map, source) => {
-                        if let Some(message) = member_read_error(source.as_deref(), field) {
-                            return Err(Error::Eval(message));
-                        }
-                        if !map.contains_key(field.as_str())
-                            && let Some(message) =
-                                missing_member_error(source, obj_expr, field, scope)
-                        {
-                            return Err(Error::Eval(message));
-                        }
-                        let val = map.get(field.as_str()).cloned().unwrap_or(Value::Null);
-                        if !is_null_value(&val) {
-                            self.warn_if_deprecated_access(source, field);
-                        }
                         Ok(val)
                     }
                     _ => Err(Error::Eval(format!(
@@ -836,13 +865,34 @@ impl Evaluator {
                 }
             }
             Expr::Let(name, val_expr, body_expr) => {
+                if let Some(local) = deferred_local(val_expr) {
+                    let mut child = scope.child();
+                    match self.eval_expr(local, scope, depth + 1) {
+                        Ok(val) => {
+                            child.declare(name, val);
+                            if is_this_expr(local, scope) {
+                                child.mark_this_alias(name.as_str());
+                            }
+                        }
+                        // A read of the local raises the error, so a member
+                        // reading one that may yet be bound still waits for it.
+                        Err(Error::Eval(message))
+                            if super::failed::is_member_failure(&Error::Eval(message.clone()))
+                                && !super::failed::is_unresolved_name(&message) =>
+                        {
+                            child.declare_poisoned(name.as_str(), message);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                    return self.eval_expr(body_expr, &child, depth + 1);
+                }
                 let val = self.eval_expr(val_expr, scope, depth + 1)?;
                 // `_` binds nothing: the value is only checked.
                 if name == "_" {
                     return self.eval_expr(body_expr, scope, depth + 1);
                 }
                 let mut child = scope.child();
-                child.set(name, val);
+                child.declare(name, val);
                 self.eval_expr(body_expr, &child, depth + 1)
             }
             Expr::Binop(op, left, right) => self.eval_binop(*op, left, right, scope, depth),
@@ -1473,20 +1523,14 @@ fn alias_over_class(name: &str, value: &Value, scope: &Scope) -> Option<Value> {
         .flatten()
 }
 
-/// `list?.name` on a non-null list, set or listing.
-#[inline(never)]
-fn null_safe_list_member(list: &Value, items: &ListValue, name: &str) -> Result<Value> {
-    if items.kind() == ListKind::Dynamic {
-        return Err(Error::Eval(format!(
-            "Cannot find property `{name}` in object of type `Dynamic`."
-        )));
-    }
-    list_property(list, items, name).unwrap_or_else(|| {
-        Err(Error::Eval(format!(
-            "cannot access field '{name}' on {}",
-            value_type_name(list)
-        )))
-    })
+/// The failure of reading `field` as a property of a `Mapping`, unless it is
+/// one a `Mapping` has.
+fn mapping_property_error(field: &str) -> Option<String> {
+    let known = matches!(
+        field,
+        "length" | "isEmpty" | "isNotEmpty" | "keys" | "default"
+    );
+    (!known).then(|| format!("Cannot find property `{field}` in object of type `Mapping`."))
 }
 
 /// A built-in property of a list, set or listing, or `None` when `name` is not
@@ -1575,19 +1619,96 @@ fn class_property_error(source: Option<&ObjectSource>, field: &str) -> Option<St
     ))
 }
 
-/// The failure of `this.field` inside the body that declares `field`: a member
-/// that failed is not yet in `this`, but is poisoned in the scope.
+/// The branch local a `let` binds, where it was made from one.
+fn deferred_local_value(value: Expr) -> Expr {
+    Expr::Call(
+        Box::new(Expr::Ident(super::amend::DEFERRED_LOCAL.into())),
+        vec![value],
+    )
+}
+
+/// The body of a function that mentions bindings which failed: each read of
+/// one raises its error, and a call that skips them all succeeds. A name that
+/// does not resolve fails the whole call.
+fn throw_failed_reads(body: Arc<Expr>, refs: &HashSet<Name>, scope: &Scope) -> Arc<Expr> {
+    let mut failed = refs
+        .iter()
+        .filter(|name| scope.get(name).is_none())
+        .filter_map(|name| Some((name, scope.poison_of(name)?)))
+        .collect::<Vec<_>>();
+    if failed.is_empty() {
+        return body;
+    }
+    let throw = |message: &str| Expr::Throw(Box::new(Expr::String(message.into())));
+    if let Some((_, message)) = failed.iter().find(|(_, message)| {
+        !super::failed::is_deferrable_member_failure(message)
+            || super::failed::is_unresolved_name(message)
+    }) {
+        return Arc::new(throw(message));
+    }
+    failed.sort_by(|a, b| a.0.cmp(b.0));
+    Arc::new(
+        failed
+            .into_iter()
+            .fold(Arc::unwrap_or_clone(body), |body, (name, message)| {
+                Expr::Let(
+                    name.to_string(),
+                    Box::new(deferred_local_value(throw(message))),
+                    Box::new(body),
+                )
+            }),
+    )
+}
+
+fn deferred_local(value: &Expr) -> Option<&Expr> {
+    match value {
+        Expr::Call(callee, args) if matches!(&**callee, Expr::Ident(name) if name == super::amend::DEFERRED_LOCAL) => {
+            args.first()
+        }
+        _ => None,
+    }
+}
+
+fn is_this_expr(expr: &Expr, scope: &Scope) -> bool {
+    matches!(expr, Expr::Ident(name)
+        if name == "this"
+            || scope.visible_this_aliases().iter().any(|alias| **alias == **name)
+            || scope.this_alias(name).is_some())
+}
+
+/// The failure of `this.field`, or of `field` read through a local alias of
+/// `this`, inside the body that declares `field`: a member that failed is not
+/// in the object, but its failure is kept in the scope. A failed `local` of
+/// that name is not a member.
 #[inline(never)]
-fn failed_this_member(base: &Expr, this: &Value, field: &str, scope: &Scope) -> Option<String> {
-    if !matches!(base, Expr::Ident(name) if name == "this")
-        || !matches!(this, Value::Object(members, _) if !members.contains_key(field))
-    {
+fn failed_this_member(base: &Expr, object: &Value, field: &str, scope: &Scope) -> Option<String> {
+    let Expr::Ident(name) = base else {
+        return None;
+    };
+    let Value::Object(members, _) = object else {
+        return None;
+    };
+    if members.contains_key(field) {
         return None;
     }
-    scope
-        .this_member_poison(field)
-        .filter(|message| !message.starts_with("undefined variable"))
-        .cloned()
+    let of = |level: &Scope| level.this_failure(field).map(str::to_string);
+    let message = if &**name == "this" {
+        of(scope)
+    } else {
+        let alias = scope.this_alias(name)?;
+        // An alias of the object `this` names here sees what this body knows;
+        // one of an enclosing object, only what is known of that object.
+        let own = scope.alias_is_this(name)
+            || matches!(scope.get("this"), Some(Value::Object(this, _)) if Arc::ptr_eq(this, members));
+        own.then(|| of(scope)).flatten().or_else(|| match alias {
+            ThisAlias::Local(level) => of(level),
+            ThisAlias::Captured(failures) => match failures.get(field) {
+                Some(Value::String(message)) => Some(message.to_string()),
+                _ => None,
+            },
+        })
+    };
+    message.filter(|message| !message.starts_with("undefined variable"))
 }
 
 /// The error a read of `field` on an object with this source raises before the
@@ -1595,4 +1716,14 @@ fn failed_this_member(base: &Expr, this: &Value, field: &str, scope: &Scope) -> 
 #[inline(never)]
 fn member_read_error(source: Option<&ObjectSource>, field: &str) -> Option<String> {
     poisoned_member_error(source, field).or_else(|| class_property_error(source, field))
+}
+
+/// Whether `captured` binds the listing it holds as `this` under another name.
+fn captures_this_under_a_name(captured: &ScopeMap) -> bool {
+    let Some(Value::List(this)) = captured.get("this") else {
+        return false;
+    };
+    captured.iter().any(|(name, value)| {
+        &**name != "this" && matches!(value, Value::List(list) if list.shares_items(this))
+    })
 }

@@ -113,7 +113,14 @@ impl Evaluator {
                 let [wanted] = args else {
                     return Err(arity_error(1, args));
                 };
-                Value::Bool(map.values().any(|value| values_eq(value, wanted)))
+                let mut found = false;
+                for value in map.values() {
+                    if self.raise_compared_failures(value, wanted)? && values_eq(value, wanted) {
+                        found = true;
+                        break;
+                    }
+                }
+                Value::Bool(found)
             }
             "fold" => {
                 let [initial, operator] = args else {
@@ -128,6 +135,9 @@ impl Evaluator {
                 }
                 let mut acc = initial.clone();
                 for (key, value) in map {
+                    if let Value::Failed(message) = value {
+                        return Err(Error::Eval(message.to_string()));
+                    }
                     let key = entry_key(self, key);
                     acc = self.invoke_lambda(operator, &[acc, key, value.clone()], depth)?;
                 }

@@ -514,6 +514,7 @@ impl Evaluator {
         args: &[Value],
         depth: usize,
     ) -> Result<Option<Value>> {
+        self.raise_failed_conversion(obj, method)?;
         self.raise_failed_members(obj, method)?;
         if let Some(result) = self.stdlib_method(obj, method, args, depth) {
             return result.map(Some);
@@ -941,6 +942,12 @@ impl Evaluator {
             (Value::List(items), _) => self
                 .collection_method(items, method, args, depth)
                 .transpose(),
+            // The lookups a `Mapping` shares with `Map`, also as `this`.
+            (Value::Object(map, Some(source)), "getOrNull" | "containsValue" | "fold")
+                if source.kind == ObjectKind::Mapping =>
+            {
+                self.map_method(map, method, args, depth).transpose()
+            }
             // A module or object that defines a function of that name is not a `Map`.
             (Value::Object(map, None), _)
                 if !matches!(map.get(method), Some(Value::Lambda(..))) =>

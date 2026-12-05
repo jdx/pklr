@@ -13,7 +13,7 @@ use super::*;
 /// only when the member is read. The others belong to evaluation as a whole:
 /// a name that a retry may bind later, the recursion limit that moves
 /// evaluation to a larger stack, and cancellation.
-fn is_member_failure(error: &Error) -> bool {
+pub(super) fn is_member_failure(error: &Error) -> bool {
     match error {
         Error::Eval(message) => {
             !message.starts_with("undefined variable")
@@ -25,8 +25,8 @@ fn is_member_failure(error: &Error) -> bool {
     }
 }
 
-/// Whether `message` is a failure that a member of a class instance can keep
-/// until it is read. A name or property that was not found may be declared by
+/// Whether `message` is a failure that a member of an object can keep until it
+/// is read. A name or property that was not found may be declared by
 /// the time the body around it is evaluated again, so it propagates.
 pub(super) fn is_deferrable_member_failure(message: &str) -> bool {
     is_member_failure(&Error::Eval(message.to_string())) && !message.starts_with("Cannot find ")
@@ -71,25 +71,66 @@ impl Evaluator {
         }
     }
 
+    /// The error spreading `value` raises: a spread reads every member, entry
+    /// and element.
+    pub(super) fn raise_failed_spread(&self, value: &Value) -> Result<()> {
+        if self.failed_seen
+            && let Some(message) = failed_member(value).or_else(|| failed_in_dynamic(value))
+        {
+            return Err(Error::Eval(message.to_string()));
+        }
+        Ok(())
+    }
+
+    /// The error converting a `Dynamic` raises: `toList()` and `toMap()` read
+    /// every member and element, which a property read of one does not.
+    pub(super) fn raise_failed_conversion(&self, value: &Value, method: &str) -> Result<()> {
+        if self.failed_seen
+            && matches!(method, "toList" | "toMap")
+            && let Some(message) = failed_in_dynamic(value)
+        {
+            return Err(Error::Eval(message.to_string()));
+        }
+        Ok(())
+    }
+
     /// The error a failed member of `value` raises, for an operation that
-    /// reads every member. `length`, `isEmpty` and the keys of a mapping read
-    /// none.
+    /// reads every member. `length`, `isEmpty`, `isNotEmpty` and the keys of a
+    /// mapping read none.
     pub(super) fn raise_failed_members(&self, value: &Value, member: &str) -> Result<()> {
-        if !self.failed_seen
-            || matches!(
+        if !self.failed_seen {
+            return Ok(());
+        }
+        // These stop at the entry that answers, so they check each as it comes.
+        if matches!(member, "containsValue" | "fold")
+            && matches!(value, Value::Object(_, Some(source)) if source.kind == ObjectKind::Mapping)
+        {
+            return Ok(());
+        }
+        // These ask a `Dynamic` about its properties, which its elements are
+        // not, so they read none.
+        if matches!(value, Value::List(items) if items.kind() == ListKind::Dynamic)
+            && matches!(
                 member,
-                "length"
-                    | "isEmpty"
-                    | "keys"
-                    | "containsKey"
-                    | "getOrNull"
-                    | "first"
-                    | "firstOrNull"
-                    | "last"
-                    | "lastOrNull"
-                    | "getOrDefault"
+                "hasProperty" | "getPropertyOrNull" | "getProperty" | "getClass"
             )
         {
+            return Ok(());
+        }
+        if matches!(
+            member,
+            "length"
+                | "isEmpty"
+                | "isNotEmpty"
+                | "keys"
+                | "containsKey"
+                | "getOrNull"
+                | "first"
+                | "firstOrNull"
+                | "last"
+                | "lastOrNull"
+                | "getOrDefault"
+        ) {
             return Ok(());
         }
         match failed_member(value) {
@@ -97,6 +138,24 @@ impl Evaluator {
             None => Ok(()),
         }
     }
+}
+
+/// The first failed member or element of a `Dynamic`, or of an object whose
+/// body is not yet known to make one. A class instance keeps its failed
+/// properties beside the map.
+fn failed_in_dynamic(value: &Value) -> Option<&Arc<str>> {
+    let Value::Object(map, Some(source)) = value else {
+        return None;
+    };
+    if !matches!(source.kind, ObjectKind::Object | ObjectKind::Dynamic) {
+        return None;
+    }
+    map.values()
+        .chain(&source.elements)
+        .find_map(|member| match member {
+            Value::Failed(message) => Some(message),
+            _ => None,
+        })
 }
 
 pub(super) fn type_holds_lazy(ty: &crate::parser::TypeExpr) -> bool {
@@ -356,9 +415,13 @@ impl Evaluator {
             {
                 return Ok(false);
             }
-            // The elements of a `Dynamic` are all read, like its members.
+            // The elements of a `Listing` or `Dynamic` are all read, like the
+            // members of an object.
             (Value::List(a_items), Value::List(b_items))
-                if !matches!(a_items.kind(), ListKind::Set | ListKind::Dynamic) =>
+                if !matches!(
+                    a_items.kind(),
+                    ListKind::Listing | ListKind::Set | ListKind::Dynamic
+                ) =>
             {
                 // The walk ends at a difference, so a pair met before was equal.
                 if !seen.insert((a_items.storage_addr(), b_items.storage_addr())) {
@@ -685,7 +748,7 @@ pub(super) fn display_forced(value: &Value) -> String {
 /// resolve once a sibling or an enclosing local is declared, so it
 /// propagates to the retries of its body until the last one, which makes it a
 /// failed member.
-fn is_unresolved_name(message: &str) -> bool {
+pub(super) fn is_unresolved_name(message: &str) -> bool {
     message
         .strip_prefix("Cannot find property `")
         .and_then(|rest| rest.strip_suffix("`."))

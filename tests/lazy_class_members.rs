@@ -19,6 +19,20 @@ fn eval(src: &str) -> pklr::Result<serde_json::Value> {
     result
 }
 
+fn eval_text(src: &str) -> pklr::Result<String> {
+    let dir = std::env::temp_dir().join(format!(
+        "pklr_lazy_class_members_text_{}_{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("test.pkl");
+    std::fs::write(&path, src).unwrap();
+    let result = pklr::EvaluatorBuilder::new().eval_to_text(&path);
+    std::fs::remove_dir_all(&dir).unwrap();
+    result
+}
+
 #[track_caller]
 fn assert_fails(src: &str, message: &str) {
     match eval(src) {
@@ -531,4 +545,290 @@ fn a_module_differs_from_a_map_or_object_with_other_members_without_reading_it()
     let result = pklr::eval_to_json(&path);
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(result.unwrap(), json!({"a": true, "b": false, "c": false}));
+}
+
+#[test]
+fn members_written_in_a_body_fail_only_when_read() {
+    const CLASS: &str = "class S { check = \"base\"; n = 1 }\n";
+    for src in [
+        "local x = new S { check = throw(\"boom\") }\ny = x.n",
+        "local x: S = new { check = throw(\"boom\") }\ny = x.n",
+        "local x = (new S {}) { check = throw(\"boom\") }\ny = x.n",
+        "local x = new Dynamic { n = 1; check = throw(\"boom\") }\ny = x.n",
+        "local x = (new Dynamic { n = 1 }) { check = throw(\"boom\") }\ny = x.n",
+        "local x: Dynamic = new { n = 1; check = throw(\"boom\") }\ny = x.n",
+        "local x = new { n = 1; check = throw(\"boom\") }\ny = x.n",
+        "local x = new { n = 1; inner { check = throw(\"boom\") } }\ny = x.n",
+        "local x = new Dynamic { inner { check = throw(\"boom\"); n = 1 } }\ny = x.inner.n",
+        "local x = new Dynamic { when (true) { check = throw(\"boom\") }; n = 1 }\ny = x.n",
+        "local x = new Dynamic { 1; n = 1; check = throw(\"boom\") }\ny = x.n",
+    ] {
+        let value = eval(&format!("{CLASS}{src}\n")).unwrap_or_else(|e| panic!("{e}\n{src}"));
+        assert_eq!(value, json!({"y": 1}), "{src}");
+    }
+}
+
+#[test]
+fn a_failed_member_written_in_a_body_fails_when_read() {
+    const CLASS: &str = "class S { check = \"base\"; n = 1 }\n";
+    for body in [
+        "new S { check = throw(\"boom\") }",
+        "(new S {}) { check = throw(\"boom\") }",
+        "new Dynamic { check = throw(\"boom\") }",
+        "new Dynamic { 1; check = throw(\"boom\") }",
+        "new Dynamic { when (true) { check = throw(\"boom\") } }",
+    ] {
+        for read in ["local x = {}\ny = x.check", "y = {}", "y = {}.toMap()"] {
+            let src = if read.starts_with("local") {
+                format!("{CLASS}local x = {body}\ny = x.check\n")
+            } else {
+                format!("{CLASS}{}\n", read.replace("{}", body))
+            };
+            assert_fails(&src, "boom");
+        }
+    }
+}
+
+#[test]
+fn an_untyped_member_that_throws_can_be_amended() {
+    const BASE: &str =
+        "local d = new Dynamic { n = 0; check = if (n == 0) throw(\"x\") else \"ok\" }\n";
+    let value = eval(&format!("{BASE}y = (d) {{ n = 1 }}\n")).unwrap();
+    assert_eq!(value, json!({"y": {"n": 1, "check": "ok"}}));
+    let value = eval(&format!("{BASE}y = (d) {{ check = \"set\" }}\n")).unwrap();
+    assert_eq!(value, json!({"y": {"n": 0, "check": "set"}}));
+    assert_fails(&format!("{BASE}y = (d) {{ other = 1 }}\n"), "x");
+}
+
+#[test]
+fn a_failed_member_read_through_this_in_a_lambda_reports_itself() {
+    const CLASS: &str = "class S { hidden a = throw(\"mine\"); ";
+    assert_fails(
+        &format!("{CLASS}b = List(1).map((_) -> this.a) }}\ny = new S {{}}.b\n"),
+        "mine",
+    );
+    for member in [
+        "hidden b = List(1).map((_) -> this.a)",
+        "hidden b = List(1).map((_) -> List(2).map((_) -> this.a))",
+        "b = (_) -> this.a; hidden z = 1",
+    ] {
+        let value = eval(&format!("{CLASS}{member}; c = 1 }}\ny = new S {{}}.c\n"))
+            .unwrap_or_else(|e| panic!("{e}\n{member}"));
+        assert_eq!(value, json!({"y": 1}), "{member}");
+    }
+}
+
+#[test]
+fn an_unset_hidden_property_read_through_this_is_undefined() {
+    const UNSET: &str = "Tried to read property `m` but its value is undefined.";
+    for member in ["check = this.m", "check = List(1).map((_) -> this.m)"] {
+        assert_fails(
+            &format!("class S {{ hidden m: String; {member} }}\ny = new S {{}}\n"),
+            UNSET,
+        );
+        let value = eval(&format!(
+            "class S {{ hidden m: String; c = 1; hidden {member} }}\ny = new S {{}}.c\n"
+        ))
+        .unwrap_or_else(|e| panic!("{e}\n{member}"));
+        assert_eq!(value, json!({"y": 1}), "{member}");
+    }
+    let value =
+        eval("class S { hidden m: String; check = this.m }\ny = new S { m = \"a\" }\n").unwrap();
+    assert_eq!(value, json!({"y": {"check": "a"}}));
+}
+
+#[test]
+fn amending_a_property_with_no_default_is_an_error() {
+    const CLASS: &str =
+        "class E {\n  aa: Listing<String> | String\n  bb: Listing<String> = aa\n}\n";
+    for src in ["res = new E {}", "local r = new E { bb {} }\nres = r.bb"] {
+        assert_fails(
+            &format!("{CLASS}{src}\n"),
+            "Tried to read property `aa` but its value is undefined.",
+        );
+    }
+    assert_fails(
+        "class Example {\n  aa: Listing<String> | String\n  bb: Listing<String> = aa\n}\nres: Example = new {\n  bb {}\n}\n",
+        "Tried to read property `aa` but its value is undefined.",
+    );
+}
+
+#[test]
+fn output_members_that_fail_are_reported() {
+    for output in ["value = throw(\"boom\")", "renderer = throw(\"boom\")"] {
+        assert_fails(&format!("n = 1\noutput {{ {output} }}\n"), "boom");
+    }
+}
+
+#[test]
+fn a_failed_renderer_or_parser_setting_is_reported() {
+    for src in [
+        "y = new JsonRenderer { indent = throw(\"boom\") }.renderValue(1)",
+        "y = new PcfRenderer { indent = throw(\"boom\") }.renderValue(1)",
+        "y = new YamlRenderer { mode = throw(\"boom\") }.renderValue(1)",
+        "n = 1\noutput { renderer { converters = throw(\"boom\") } }",
+        "n = 1\noutput { renderer = new JsonRenderer { omitNullProperties = throw(\"boom\") } }",
+        "import \"pkl:json\"\ny = new json.Parser { useMapping = throw(\"boom\") }.parse(\"{}\")",
+        "import \"pkl:json\"\ny = new json.Parser { converters = throw(\"boom\") }.parse(\"{}\")",
+        "import \"pkl:yaml\"\ny = new yaml.Parser { mode = throw(\"boom\") }.parse(\"a: 1\")",
+    ] {
+        assert_fails(&format!("{src}\n"), "boom");
+    }
+}
+
+#[test]
+fn output_text_does_not_read_the_value_or_renderer() {
+    for output in [
+        "text = \"ok\"; value = throw(\"unused\")",
+        "text = \"ok\"; renderer = throw(\"unused\")",
+    ] {
+        let text = eval_text(&format!("n = 1\noutput {{ {output} }}\n")).unwrap();
+        assert_eq!(text, "ok", "{output}");
+    }
+    for output in [
+        "value = throw(\"boom\")",
+        "renderer = throw(\"boom\")",
+        "text = throw(\"boom\")",
+    ] {
+        let error = eval_text(&format!("n = 1\noutput {{ {output} }}\n")).unwrap_err();
+        assert!(error.to_string().contains("boom"), "{error}\n{output}");
+    }
+}
+
+#[test]
+fn a_failed_generated_member_is_still_checked() {
+    for (src, message) in [
+        (
+            "y = new Dynamic { n = 1; when (true) { a = throw(\"boom\") }; when (true) { a = 1 } }.n",
+            "Duplicate definition of member `a`.",
+        ),
+        (
+            "y = new Dynamic { n = 1; a = 2; when (true) { a = throw(\"boom\") } }.n",
+            "Duplicate definition of member `a`.",
+        ),
+        (
+            "class C { n = 1 }\ny = new C { when (true) { zzz = throw(\"boom\") } }.n",
+            "cannot add property 'zzz' to non-open class C",
+        ),
+        (
+            "class C { n = 1; fixed f = 2 }\ny = new C { when (true) { f = throw(\"boom\") } }.n",
+            "Cannot assign to fixed property `f`.",
+        ),
+    ] {
+        assert_fails(&format!("{src}\n"), message);
+    }
+}
+
+#[test]
+fn a_generated_failure_replaces_the_inherited_value() {
+    const BASE: &str = "local base = new Dynamic { a = 2 }\n";
+    assert_fails(
+        &format!("{BASE}y = ((base) {{ when (true) {{ a = throw(\"boom\") }}; c = this.a }}).c\n"),
+        "boom",
+    );
+    let value = eval(&format!(
+        "{BASE}local m = (base) {{ when (true) {{ a = throw(\"boom\") }} }}\ny = (m) {{ a = 7 }}\n"
+    ))
+    .unwrap();
+    assert_eq!(value, json!({"y": {"a": 7}}));
+    // The base body, and its failing generator, is evaluated again.
+    let value = eval(
+        "local m = new Dynamic { b = 1; when (true) { a = throw(\"boom\") } }\ny = (m) { a = 7; c = this.a }\n",
+    )
+    .unwrap();
+    assert_eq!(value, json!({"y": {"a": 7, "b": 1, "c": 7}}));
+}
+
+#[test]
+fn a_starred_literal_union_has_its_default() {
+    for ty in ["*\"a\" | String", "*\"a\" | \"b\""] {
+        let value = eval(&format!("class C {{ x: {ty} }}\ny = new C {{}}\n")).unwrap();
+        assert_eq!(value, json!({"y": {"x": "a"}}), "{ty}");
+    }
+}
+
+#[test]
+fn super_text_reports_a_failed_inherited_value() {
+    let dir = std::env::temp_dir().join(format!(
+        "pklr_lazy_class_members_super_{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("base.pkl"),
+        "open module base\nn = 1\noutput { value = throw(\"boom\") }\n",
+    )
+    .unwrap();
+    let path = dir.join("child.pkl");
+    std::fs::write(&path, "amends \"base.pkl\"\noutput { text = super.text }\n").unwrap();
+    let result = pklr::EvaluatorBuilder::new().eval_to_text(&path);
+    std::fs::remove_dir_all(&dir).unwrap();
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("boom"), "{error}");
+}
+
+#[test]
+fn interpolating_an_object_reports_a_nested_failed_member() {
+    const BAD: &str = "new Dynamic { bad = throw(\"boom\") }";
+    for src in [
+        format!("local d = new Dynamic {{ child = {BAD} }}\ny = \"\\(d)\""),
+        format!("local d = new Dynamic {{ child = new Listing {{ {BAD} }} }}\ny = d.toString()"),
+        format!("y = \"\\(List({BAD}))\""),
+    ] {
+        assert_fails(&format!("{src}\n"), "boom");
+    }
+}
+
+#[test]
+fn a_null_safe_read_of_this_reports_a_failed_member() {
+    const FAILED: &str = "a = throw(\"boom\")";
+    for body in [
+        "b = this?.a",
+        "f = () -> this?.a; b = f.apply()",
+        "local t = this; b = t?.a",
+    ] {
+        assert_fails(
+            &format!("local d = new Dynamic {{ {FAILED}; {body} }}\ny = d.b\n"),
+            "boom",
+        );
+    }
+    assert_fails(
+        "local d = new Dynamic { when (true) { a = throw(\"boom\") }; b = this?.a }\ny = d.b\n",
+        "boom",
+    );
+    assert_fails(
+        "class C { m: Int; b = this?.m }\ny = new C {}.b\n",
+        "Tried to read property `m` but its value is undefined.",
+    );
+    let value = eval(&format!(
+        "local d = new Dynamic {{ {FAILED}; b = this?.a; c = 1 }}\ny = d.c\nz = (d) {{ a = 3 }}.b\n"
+    ))
+    .unwrap();
+    assert_eq!(value, json!({"y": 1, "z": 3}));
+}
+
+#[test]
+fn printing_reports_failed_elements() {
+    for object in [
+        "new Dynamic { n = 1; new Dynamic { bad = throw(\"boom\") } }",
+        "new Dynamic { c = new Listing { throw(\"boom\") } }",
+        "new Dynamic { c = new Mapping { [\"k\"] = throw(\"boom\") } }",
+        "new Dynamic { c = new Dynamic { n = 1; new Listing { throw(\"boom\") } } }",
+        "new Listing { throw(\"boom\") }",
+    ] {
+        assert_fails(&format!("local d = {object}\ny = d.toString()\n"), "boom");
+    }
+}
+
+#[test]
+fn a_failed_generated_member_leaves_no_inherited_value_in_this() {
+    assert_fails(
+        "local base = new Dynamic { a = 2 }\nlocal m = (base) { when (true) { local q = 1; a = throw(\"boom\") }; c = this.a }\ny = m.c\n",
+        "boom",
+    );
+    let value = eval(
+        "local base = new Dynamic { a = 2; b = 1 }\nlocal m = (base) { when (true) { local q = 1; a = throw(\"boom\") }; c = this.b }\ny = m.c\n",
+    )
+    .unwrap();
+    assert_eq!(value, json!({"y": 1}));
 }

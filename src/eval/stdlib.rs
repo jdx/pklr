@@ -319,6 +319,39 @@ pub(super) fn get_class(value: &Value) -> Result<Value> {
     ))
 }
 
+/// The error printing `value` raises. Pkl evaluates every member, however
+/// deeply nested, to print a value; one that has no value is shown as
+/// undefined, and any other failure is raised. A class or reference prints
+/// without reading its members.
+fn unprintable_member(value: &Value) -> Option<String> {
+    match value {
+        Value::Object(members, source) => {
+            if source.as_deref().is_some_and(|source| {
+                matches!(source.kind, ObjectKind::Class | ObjectKind::Reference)
+            }) {
+                return None;
+            }
+            // An object with members keeps its elements beside them.
+            let elements = source.iter().flat_map(|source| source.elements.iter());
+            super::members::rendered_poisoned_members(source.as_deref())
+                .find(|(_, member)| !member.message.ends_with(super::amend::UNDEFINED_SUFFIX))
+                .map(|(_, member)| member.message.clone())
+                .or_else(|| {
+                    members
+                        .values()
+                        .chain(elements)
+                        .find_map(unprintable_member)
+                })
+        }
+        Value::List(items) => items.iter().find_map(unprintable_member),
+        // A `Listing` element or `Mapping` value that failed.
+        Value::Failed(message) if !message.ends_with(super::amend::UNDEFINED_SUFFIX) => {
+            Some(message.to_string())
+        }
+        _ => None,
+    }
+}
+
 fn is_builtin_regex_match(value: &Value) -> bool {
     matches!(value, Value::Object(_, Some(source)) if source.type_identity.as_deref() == Some("pkl:base#RegexMatch"))
 }
@@ -450,17 +483,9 @@ impl Evaluator {
             {
                 return Ok(to_pkl_string(&result));
             }
-            // Pkl evaluates every member to print an object; one that has no
-            // value is shown as undefined, and any other failure is raised.
-            // A class declaration prints its name, and reads no member.
-            let instance = source
-                .as_deref()
-                .filter(|source| source.kind != ObjectKind::Class);
-            if let Some((_, member)) = super::members::rendered_poisoned_members(instance)
-                .find(|(_, member)| !member.message.ends_with(super::amend::UNDEFINED_SUFFIX))
-            {
-                return Err(Error::Eval(member.message.clone()));
-            }
+        }
+        if let Some(message) = unprintable_member(value) {
+            return Err(Error::Eval(message));
         }
         Ok(to_pkl_string(value))
     }

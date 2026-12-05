@@ -970,6 +970,7 @@ impl Evaluator {
             inherited_default,
             &mut HashSet::default(),
             true,
+            None,
         )
     }
 
@@ -989,30 +990,74 @@ impl Evaluator {
         inherited_default: MappingInheritedDefault,
         defined_keys: &mut HashSet<Arc<str>>,
         bind_mapping_this: bool,
+        // For a generator body, the enclosing one, and which of its late
+        // locals no generator variable hides.
+        enclosing: Option<(&LateLocals<'_>, Vec<Name>)>,
     ) -> Result<()> {
-        let mut entry_scope = scope.child();
+        let (outer, mut visible) = match enclosing {
+            Some((outer, visible)) => (Some(outer), visible),
+            None => (None, Vec::new()),
+        };
+        visible.retain(|name| {
+            !entries.iter().any(|entry| {
+                matches!(entry, Entry::Property(prop)
+                    if has_modifier(&prop.modifiers, Modifier::Local) && prop.name == *name)
+            })
+        });
+        let mut entry_scope = scope.open_body();
+        entry_scope.keeps_header |= super::entries::headers_name_a_member(entries);
         let mut deferred_lambdas: Vec<(Name, &crate::parser::Expr)> = Vec::new();
-        for entry in entries {
+        // Locals reading a key not written yet, and functions reading `this`
+        // or one of those, which each entry reading one evaluates again.
+        let mut late_locals: Vec<(Name, Expr)> = Vec::new();
+        for entry in in_local_order(entries) {
             match entry {
                 Entry::Property(prop)
                     if has_modifier(&prop.modifiers, Modifier::Local) && prop.value.is_some() =>
                 {
                     let expr = prop.value.as_ref().unwrap();
-                    // Bind every local in declaration order so later locals and
-                    // entries can reference it (e.g. a non-lambda local that
-                    // calls a lambda local defined just above it).
+                    // Bind every local after the locals it reads, so later
+                    // locals and entries can reference it (e.g. a non-lambda
+                    // local that calls a lambda local).
                     let mixin = prop
                         .type_ann
                         .as_ref()
                         .and_then(|ty| crate::parser::mixin_typed_new(expr, ty));
+                    let value = mixin.as_ref().unwrap_or(expr);
+                    // Lambda evaluation only captures the current scope; it
+                    // does not run the body.
+                    let lambda = matches!(expr, crate::parser::Expr::Lambda(..));
+                    let late = bind_mapping_this && reads_late(value, &late_locals, &visible);
+                    // A local reading the `Mapping` reads it as its `this`.
+                    let this_scope = (late && !lambda)
+                        .then(|| {
+                            let late = LateLocals {
+                                scope: &entry_scope,
+                                visible: &visible,
+                                locals: &late_locals,
+                                outer,
+                            };
+                            self.mapping_this_scope(&late, map, depth)
+                        })
+                        .transpose()?;
                     let val =
-                        self.eval_expr(mixin.as_ref().unwrap_or(expr), &entry_scope, depth)?;
-                    entry_scope.declare(&prop.name, val);
-                    if matches!(expr, crate::parser::Expr::Lambda(..)) {
-                        // Lambda evaluation only captures the current scope; it
-                        // does not run the body. Bind once for declaration-order
-                        // visibility, then re-bind after properties for late
-                        // binding of overrides.
+                        self.eval_expr(value, this_scope.as_ref().unwrap_or(&entry_scope), depth);
+                    if late {
+                        late_locals.push((prop.name.clone(), value.clone()));
+                    }
+                    match val {
+                        // Only reading it raises: it is evaluated again for each
+                        // reader. A name not bound yet is retried with the body.
+                        Err(Error::Eval(message))
+                            if late && !message.starts_with("undefined variable") =>
+                        {
+                            entry_scope.poison(prop.name.clone(), message);
+                        }
+                        val => entry_scope.declare(&prop.name, val?),
+                    }
+                    if lambda {
+                        // Bound once for its own readers, then again after the
+                        // loop for late binding of overrides.
                         deferred_lambdas.push((prop.name.clone(), expr));
                     }
                 }
@@ -1040,6 +1085,21 @@ impl Evaluator {
                 _ => {}
             }
         }
+        // A function may also read a local declared after it.
+        loop {
+            let found = late_locals.len();
+            for (name, expr) in &deferred_lambdas {
+                if bind_mapping_this
+                    && !late_locals.iter().any(|(late, _)| late == name)
+                    && reads_late(expr, &late_locals, &visible)
+                {
+                    late_locals.push((name.clone(), (*expr).clone()));
+                }
+            }
+            if late_locals.len() == found {
+                break;
+            }
+        }
         for (name, expr) in deferred_lambdas {
             let val = self.eval_expr(expr, &entry_scope, depth)?;
             entry_scope.set(name, val);
@@ -1051,7 +1111,17 @@ impl Evaluator {
         let explicit_default_entries =
             find_default_body_entries(entries).or(inherited_default.entries);
 
-        for entry in entries {
+        let late = LateLocals {
+            scope: &entry_scope,
+            visible: &visible,
+            locals: &late_locals,
+            outer,
+        };
+        let eval_entry = |ev: &mut Self,
+                          entry: &crate::parser::Entry,
+                          map: &mut ObjectMap,
+                          defined_keys: &mut HashSet<Arc<str>>|
+         -> Result<()> {
             match entry {
                 Entry::Predicate(..) => return Err(member_predicates_unsupported()),
                 Entry::DynProperty(key_expr, val_expr) => {
@@ -1060,18 +1130,16 @@ impl Evaluator {
                     // their lexical `this`, and the cheap single-name probe
                     // keeps ordinary Mapping evaluation on its fast path.
                     let mapping_scope = (bind_mapping_this
-                        && (mapping_entry_mentions_this(key_expr)
-                            || mapping_entry_mentions_this(val_expr)))
-                    .then(|| {
-                        let mut scope = entry_scope.clone();
-                        scope.set("this", Value::Object(Arc::new(map.clone()), None));
-                        scope
-                    });
+                        && (reads_late(key_expr, &late_locals, &visible)
+                            || reads_late(val_expr, &late_locals, &visible)))
+                    .then(|| ev.mapping_this_scope(&late, map, depth))
+                    .transpose()?;
                     let entry_scope = mapping_scope.as_ref().unwrap_or(&entry_scope);
-                    let class_key = self.class_key_of(key_expr, entry_scope);
+                    let key_scope = &entry_scope.header_for(key_expr);
+                    let class_key = ev.class_key_of(key_expr, key_scope);
                     let key = class_key
                         .is_none()
-                        .then(|| self.eval_expr(key_expr, entry_scope, depth + 1))
+                        .then(|| ev.eval_expr(key_expr, key_scope, depth + 1))
                         .transpose()?;
                     let key_str = match class_key {
                         Some(key) => key,
@@ -1086,8 +1154,27 @@ impl Evaluator {
                     let storage_key =
                         equivalent_mapping_key(map, &key_str).unwrap_or_else(|| key_str.clone());
                     if let Some(key) = key.as_ref() {
-                        self.remember_mapping_key(storage_key.clone(), key);
+                        ev.remember_mapping_key(storage_key.clone(), key);
                     }
+                    // A value replacing an inherited entry cannot read what it
+                    // replaces: its own key through `this` is itself.
+                    let replacing = (bind_mapping_this
+                        && !matches!(val_expr, Expr::ObjectBody(_))
+                        && map.contains_key(&storage_key)
+                        && !defined_keys.contains(&key_str)
+                        && reads_late(val_expr, &late_locals, &visible))
+                    .then(|| {
+                        let mut masked = map.clone();
+                        masked.insert(
+                            storage_key.clone(),
+                            Value::Failed("A stack overflow occurred.".into()),
+                        );
+                        ev.failed_seen = true;
+                        // The locals it reads see the entry masked too.
+                        ev.mapping_this_scope(&late, &masked, depth)
+                    })
+                    .transpose()?;
+                    let entry_scope = replacing.as_ref().unwrap_or(entry_scope);
                     // A function `default` builds each entry's template from the
                     // entry's key.
                     let applied_default;
@@ -1104,7 +1191,7 @@ impl Evaluator {
                             .clone()
                             .unwrap_or_else(|| Value::String(key_str.clone()));
                         applied_default =
-                            Some(self.apply_function(function, &[arg], entry_scope, depth)?);
+                            Some(ev.apply_function(function, &[arg], entry_scope, depth)?);
                         &applied_default
                     } else {
                         &explicit_default
@@ -1123,7 +1210,7 @@ impl Evaluator {
                         map.get(&storage_key)
                         && let Expr::ObjectBody(body) = val_expr
                     {
-                        let val = self.eval_amended_object(
+                        let val = ev.eval_amended_object(
                             existing_map,
                             existing_src,
                             body,
@@ -1131,7 +1218,7 @@ impl Evaluator {
                             depth,
                         )?;
                         map.insert(storage_key, val.into_entry_value());
-                        continue;
+                        return Ok(());
                     }
                     // An entry body of a `Listing` value amends a listing: an
                     // inherited entry's, else the mapping's `default`, else an
@@ -1154,6 +1241,12 @@ impl Evaluator {
                     let dynamic_value_type = expanded_value_type_names.iter().any(|name| {
                         selected_value_type(name) && mapping_value_type_base(name) == "Dynamic"
                     });
+                    // Amending an inherited entry that failed leaves its failure.
+                    if matches!(val_expr, Expr::ObjectBody(_))
+                        && matches!(map.get(&storage_key), Some(Value::Failed(_)))
+                    {
+                        return Ok(());
+                    }
                     // `["a"] = new { 1 }` for a `Listing` value type builds the
                     // listing like the body `["a"] { 1 }` does.
                     let listing_body;
@@ -1193,9 +1286,10 @@ impl Evaluator {
                         });
                         let mut amend_scope = entry_scope.child();
                         amend_scope.set("#parent:value", base);
-                        let val = self.eval_expr(&amended, &amend_scope, depth + 1)?;
+                        let val = ev.eval_expr(&amended, &amend_scope, depth + 1);
+                        let val = ev.defer_member_error(val)?;
                         map.insert(storage_key, val.into_entry_value());
-                        continue;
+                        return Ok(());
                     }
                     if let Expr::ObjectBody(body) = val_expr
                         && (matches!(map.get(&storage_key), Some(Value::List(_)))
@@ -1237,9 +1331,33 @@ impl Evaluator {
                             }
                             other => other,
                         };
-                        let val = self.eval_value_amendment(base, body, entry_scope, depth)?;
+                        let val = ev.eval_value_amendment(base, body, entry_scope, depth);
+                        let val = ev.defer_member_error(val)?;
                         map.insert(storage_key, val.into_entry_value());
-                        continue;
+                        return Ok(());
+                    }
+                    // A body for a `Mapping` value builds a `Mapping`, with the
+                    // keys and values its type names.
+                    // A bare body amends an inherited entry; `new` starts afresh.
+                    let value_body = match val_expr {
+                        Expr::ObjectBody(body) if !map.contains_key(&storage_key) => Some(body),
+                        Expr::New(None, body, _) => Some(body),
+                        _ => None,
+                    };
+                    if let Some(body) = value_body
+                        && explicit_default.is_none()
+                        // A class value type was resolved where it was written.
+                        && type_defaults.is_empty()
+                        && let [name] = expanded_value_type_names.as_slice()
+                        && mapping_value_type_base(name).split('<').next() == Some("Mapping")
+                        && let Some(mut base) = empty_mapping_or_listing("Mapping")
+                    {
+                        let ty = crate::parser::parse_type_name(name.trim_start_matches('*'))?;
+                        apply_mapping_type_annotation(&mut base, Some(&ty), entry_scope);
+                        let val = ev.eval_value_amendment(base, body, entry_scope, depth);
+                        let val = ev.defer_member_error(val)?;
+                        map.insert(storage_key, val.into_entry_value());
+                        return Ok(());
                     }
                     // An element-only entry body is valid only for an
                     // untyped Mapping or a selected Listing/Dynamic value
@@ -1277,9 +1395,9 @@ impl Evaluator {
                         })
                     {
                         let mixin = Expr::New(Some("Mixin".into()), body.clone(), params);
-                        let val = self.eval_expr(&mixin, entry_scope, depth + 1)?;
+                        let val = ev.eval_expr(&mixin, entry_scope, depth + 1)?;
                         map.insert(storage_key, val.into_entry_value());
-                        continue;
+                        return Ok(());
                     }
                     // `new { ... }` takes its type from the Mapping's value type
                     // and amends its `default`, like a bare `[key] { ... }` body.
@@ -1345,73 +1463,68 @@ impl Evaluator {
                             if let Expr::New(Some(type_name), _, _) = val_expr {
                                 validate_new_object_body(type_name, body, src)?;
                             }
-                            let mut result =
-                                if let Some(default_entries) = explicit_default_entries.as_ref() {
-                                    let mut overlay_entries = default_entries.to_vec();
-                                    overlay_entries.extend(body.iter().cloned());
-                                    self.eval_amended_object(
-                                        template_map,
-                                        src,
-                                        &overlay_entries,
-                                        entry_scope,
-                                        depth,
-                                    )?
-                                } else if !is_typed_new
-                                    && let Some(Value::Object(explicit_map, Some(explicit_src))) =
-                                        explicit_default.as_ref()
-                                    && type_default.is_some()
-                                    && default_type_name.is_some_and(|expected| {
-                                        let chain = explicit_src
-                                            .type_name
-                                            .iter()
-                                            .chain(explicit_src.parent_type_names.iter())
-                                            .cloned()
-                                            .collect::<Vec<_>>();
-                                        let expected = expand_type_alias_names(
-                                            std::slice::from_ref(&expected.to_string()),
-                                            entry_scope,
-                                        );
-                                        expand_type_alias_names(&chain, entry_scope).iter().any(
-                                            |actual| {
-                                                expected.iter().any(|expected| {
-                                                    type_names_match(actual, expected)
-                                                })
-                                            },
-                                        )
-                                    })
-                                {
-                                    // The `default` is itself an instance of the selected
-                                    // value type (for example the synthetic `new Step {}`
-                                    // of a typed mapping literal). Amend its entries so the
-                                    // body's assignments late-bind sibling properties.
-                                    self.eval_amended_object(
-                                        explicit_map,
-                                        explicit_src,
-                                        body,
-                                        entry_scope,
-                                        depth,
-                                    )?
-                                } else if let Some(Value::Object(explicit_map, _)) =
+                            let mut result = if let Some(default_entries) =
+                                explicit_default_entries.as_ref()
+                            {
+                                let mut overlay_entries = default_entries.to_vec();
+                                overlay_entries.extend(body.iter().cloned());
+                                ev.eval_amended_object(
+                                    template_map,
+                                    src,
+                                    &overlay_entries,
+                                    entry_scope,
+                                    depth,
+                                )?
+                            } else if !is_typed_new
+                                && let Some(Value::Object(explicit_map, Some(explicit_src))) =
                                     explicit_default.as_ref()
-                                    && type_default.is_some()
-                                {
-                                    self.eval_object_body_over_template(
-                                        template_map,
-                                        src,
-                                        explicit_map,
-                                        body,
+                                && type_default.is_some()
+                                && default_type_name.is_some_and(|expected| {
+                                    let chain = explicit_src
+                                        .type_name
+                                        .iter()
+                                        .chain(explicit_src.parent_type_names.iter())
+                                        .cloned()
+                                        .collect::<Vec<_>>();
+                                    let expected = expand_type_alias_names(
+                                        std::slice::from_ref(&expected.to_string()),
                                         entry_scope,
-                                        depth,
-                                    )?
-                                } else {
-                                    self.eval_amended_object(
-                                        template_map,
-                                        src,
-                                        body,
-                                        entry_scope,
-                                        depth,
-                                    )?
-                                };
+                                    );
+                                    expand_type_alias_names(&chain, entry_scope).iter().any(
+                                        |actual| {
+                                            expected
+                                                .iter()
+                                                .any(|expected| type_names_match(actual, expected))
+                                        },
+                                    )
+                                })
+                            {
+                                // The `default` is itself an instance of the selected
+                                // value type (for example the synthetic `new Step {}`
+                                // of a typed mapping literal). Amend its entries so the
+                                // body's assignments late-bind sibling properties.
+                                ev.eval_amended_object(
+                                    explicit_map,
+                                    explicit_src,
+                                    body,
+                                    entry_scope,
+                                    depth,
+                                )?
+                            } else if let Some(Value::Object(explicit_map, _)) =
+                                explicit_default.as_ref()
+                                && type_default.is_some()
+                            {
+                                ev.eval_object_body_over_template(
+                                    template_map,
+                                    src,
+                                    explicit_map,
+                                    body,
+                                    entry_scope,
+                                    depth,
+                                )?
+                            } else {
+                                ev.eval_amended_object(template_map, src, body, entry_scope, depth)?
+                            };
                             let type_name = src.type_name.as_deref().or(*default_type_name);
                             if let Some(tn) = type_name
                                 && let Value::Object(_, ref mut result_src) = result
@@ -1450,8 +1563,8 @@ impl Evaluator {
                             }
                             result
                         } else {
-                            let val = self.eval_expr(val_expr, entry_scope, depth + 1);
-                            let val = self.defer_member_error(val)?;
+                            let val = ev.eval_expr(val_expr, entry_scope, depth + 1);
+                            let val = ev.defer_member_error(val)?;
                             apply_mapping_entry_template(
                                 default_template.map(|(_, template)| template),
                                 val,
@@ -1467,8 +1580,9 @@ impl Evaluator {
                     if &*prop.name == "default"
                         && (explicit_default.is_some() || !type_defaults.is_empty()) => {}
                 Entry::Spread(e) => {
-                    let val = self.eval_expr(e, &entry_scope, depth + 1)?;
+                    let val = ev.eval_expr(e, &entry_scope.header_for(e), depth + 1)?;
                     check_iterable(&val)?;
+                    ev.raise_failed_spread(&val)?;
                     if let Value::List(items) = &val
                         && !(items.kind() == ListKind::Dynamic && items.is_empty())
                     {
@@ -1528,14 +1642,29 @@ impl Evaluator {
                     }
                 }
                 Entry::ForGenerator(fgen) => {
-                    let collection = self.eval_expr(&fgen.collection, &entry_scope, depth + 1)?;
+                    let refreshed = (bind_mapping_this && entry_reads_late(entry, &late))
+                        .then(|| ev.mapping_this_scope(&late, map, depth))
+                        .transpose()?;
+                    let entry_scope = refreshed.as_ref().unwrap_or(&entry_scope);
+                    let collection = ev.eval_expr(
+                        &fgen.collection,
+                        &entry_scope.header_for(&fgen.collection),
+                        depth + 1,
+                    )?;
                     for (k, v) in collection_to_items(collection)? {
                         let mut iter_scope = entry_scope.child();
-                        iter_scope.set(&fgen.val_var, v);
+                        iter_scope.set(&fgen.val_var, v.clone());
                         if let Some(kv) = &fgen.key_var {
-                            iter_scope.set(kv, k);
+                            iter_scope.set(kv, k.clone());
                         }
-                        self.eval_mapping_body(
+                        let variables = std::iter::once((fgen.val_var.as_str(), v))
+                            .chain(fgen.key_var.as_deref().map(|name| (name, k)));
+                        entry_scope.open_generator(&mut iter_scope, variables);
+                        let mut passed = late.names();
+                        passed.retain(|name| {
+                            **name != *fgen.val_var && fgen.key_var.as_deref() != Some(&**name)
+                        });
+                        ev.eval_mapping_body(
                             &fgen.body,
                             &iter_scope,
                             depth + 1,
@@ -1547,22 +1676,30 @@ impl Evaluator {
                                 entries: explicit_default_entries.clone(),
                             },
                             defined_keys,
-                            false,
+                            bind_mapping_this,
+                            Some((&late, passed)),
                         )?;
                     }
                 }
                 Entry::WhenGenerator(generator) => {
-                    let condition =
-                        self.eval_expr(&generator.condition, &entry_scope, depth + 1)?;
+                    let refreshed = (bind_mapping_this && entry_reads_late(entry, &late))
+                        .then(|| ev.mapping_this_scope(&late, map, depth))
+                        .transpose()?;
+                    let entry_scope = refreshed.as_ref().unwrap_or(&entry_scope);
+                    let condition = ev.eval_expr(
+                        &generator.condition,
+                        &entry_scope.header_for(&generator.condition),
+                        depth + 1,
+                    )?;
                     let selected = if expect_bool(&condition)? {
                         Some(generator.body.as_slice())
                     } else {
                         generator.else_body.as_deref().map(Vec::as_slice)
                     };
                     if let Some(selected) = selected {
-                        self.eval_mapping_body(
+                        ev.eval_mapping_body(
                             selected,
-                            &entry_scope,
+                            &entry_scope.generator_scope(),
                             depth + 1,
                             map,
                             type_defaults,
@@ -1572,7 +1709,8 @@ impl Evaluator {
                                 entries: explicit_default_entries.clone(),
                             },
                             defined_keys,
-                            false,
+                            bind_mapping_this,
+                            Some((&late, late.names())),
                         )?;
                     }
                 }
@@ -1583,8 +1721,358 @@ impl Evaluator {
                 }
                 _ => {}
             }
+            Ok(())
+        };
+        // A direct entry may read through `this` a key a later entry writes, so
+        // one that does not find it waits for the entries after it, keeping
+        // its place.
+        // Each keeps its keys in the map meanwhile, with the inherited values
+        // it is replacing, if any: until it succeeds those keys are unread, so
+        // their readers wait with it.
+        type Replaced = Vec<(Arc<str>, Option<Value>)>;
+        let mut waiting: Vec<(&crate::parser::Entry, usize, Replaced)> = Vec::new();
+        // Evaluate an entry, undoing it if it did not find a key.
+        let attempt = |ev: &mut Self,
+                       entry: &crate::parser::Entry,
+                       map: &mut ObjectMap,
+                       defined_keys: &mut HashSet<Arc<str>>|
+         -> Result<Option<Replaced>> {
+            let before = (map.clone(), defined_keys.clone());
+            let missed = match eval_entry(ev, entry, map, defined_keys) {
+                Err(Error::Eval(message)) if super::entries::missing_key(&message).is_some() => {
+                    Some(message)
+                }
+                other => {
+                    other?;
+                    // The entry may keep the failure as its value, also in place
+                    // of an inherited one.
+                    map.iter().find_map(|(key, value)| match value {
+                        Value::Failed(message)
+                            if super::entries::missing_key(message).is_some()
+                                && !matches!(before.0.get(key), Some(Value::Failed(old))
+                                    if Arc::ptr_eq(old, message)) =>
+                        {
+                            Some(message.to_string())
+                        }
+                        _ => None,
+                    })
+                }
+            };
+            let Some(message) = missed else {
+                return Ok(None);
+            };
+            let written: Vec<_> = defined_keys.difference(&before.1).cloned().collect();
+            (*map, *defined_keys) = before;
+            let message: Arc<str> = message.into();
+            let replaced: Replaced = written
+                .into_iter()
+                .map(|key| {
+                    let key = equivalent_mapping_key(map, &key).unwrap_or(key);
+                    let inherited = map.insert(key.clone(), Value::Failed(message.clone()));
+                    (key, inherited)
+                })
+                .collect();
+            ev.failed_seen |= !replaced.is_empty();
+            Ok(Some(replaced))
+        };
+        // An inherited entry that a later one replaces is unread by those
+        // before, which wait for the replacement.
+        let mut unreplaced = if bind_mapping_this && !map.is_empty() {
+            self.hide_replaced_entries(entries, &late, map, &entry_scope, depth)
+        } else {
+            Vec::new()
+        };
+        for (index, entry) in entries.iter().enumerate() {
+            if let Some(at) = unreplaced.iter().position(|(entry, ..)| *entry == index) {
+                let (_, key, inherited) = unreplaced.swap_remove(at);
+                map.insert(key, inherited);
+            }
+            // A spread writes keys nothing names, so it cannot wait. A
+            // generator waits as a whole.
+            let may_wait = bind_mapping_this
+                && matches!(
+                    entry,
+                    crate::parser::Entry::DynProperty(..)
+                        | crate::parser::Entry::ForGenerator(..)
+                        | crate::parser::Entry::WhenGenerator(..)
+                )
+                && (index + 1 < entries.len() || !waiting.is_empty())
+                && entry_reads_late(entry, &late);
+            if !may_wait {
+                eval_entry(self, entry, map, defined_keys)?;
+            } else if let Some(replaced) = attempt(self, entry, map, defined_keys)? {
+                waiting.push((entry, map.len(), replaced));
+            }
+        }
+        // Once none recovers, those left keep their failures.
+        let mut retrying = true;
+        while !waiting.is_empty() {
+            let mut recovered = false;
+            let mut at = 0;
+            while at < waiting.len() {
+                let (entry, position, replaced) = &waiting[at];
+                let (entry, position) = (*entry, *position);
+                // A key that only held its place is added again.
+                let mut held = 0;
+                for (key, inherited) in replaced {
+                    match inherited {
+                        Some(inherited) => {
+                            map.insert(key.clone(), inherited.clone());
+                        }
+                        None => held += usize::from(map.shift_remove(key).is_some()),
+                    }
+                }
+                // Where the entry's keys go, once what held their place is gone.
+                let start = position - held;
+                let before = map.len();
+                if !retrying {
+                    eval_entry(self, entry, map, defined_keys)?;
+                } else if let Some(replaced) = attempt(self, entry, map, defined_keys)? {
+                    let again = map.len() - before;
+                    for offset in 0..again {
+                        let from = before + offset;
+                        map.move_index(from, (start + offset).min(from));
+                    }
+                    waiting[at].1 = start + again;
+                    waiting[at].2 = replaced;
+                    for (_, later, _) in &mut waiting[at + 1..] {
+                        *later = *later + again - held;
+                    }
+                    at += 1;
+                    continue;
+                }
+                let added = map.len() - before;
+                for offset in 0..added {
+                    let from = before + offset;
+                    map.move_index(from, (start + offset).min(from));
+                }
+                waiting.remove(at);
+                for (_, later, _) in &mut waiting[at..] {
+                    *later = *later + added - held;
+                }
+                recovered = true;
+            }
+            retrying &= recovered;
         }
         Ok(())
+    }
+}
+
+/// `entries`, with each `local` moved after the locals of this body it reads.
+fn in_local_order(entries: &[Entry]) -> Vec<&Entry> {
+    let locals: HashMap<&str, usize> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| match entry {
+            Entry::Property(prop)
+                if has_modifier(&prop.modifiers, Modifier::Local) && prop.value.is_some() =>
+            {
+                Some((&*prop.name, index))
+            }
+            _ => None,
+        })
+        .collect();
+    if locals.len() < 2 {
+        return entries.iter().collect();
+    }
+    let mut order = Vec::with_capacity(entries.len());
+    let mut seen = vec![false; entries.len()];
+    // A stack rather than recursion: the chain of locals can be long. The flag
+    // marks an entry whose reads are already ahead of it.
+    let mut stack = Vec::new();
+    for start in 0..entries.len() {
+        stack.push((start, false));
+        while let Some((index, ready)) = stack.pop() {
+            if ready {
+                order.push(&entries[index]);
+                continue;
+            }
+            if std::mem::replace(&mut seen[index], true) {
+                continue;
+            }
+            stack.push((index, true));
+            let Entry::Property(prop) = &entries[index] else {
+                continue;
+            };
+            if locals.get(&*prop.name) != Some(&index) {
+                continue;
+            }
+            let mut names = HashSet::default();
+            if let Some(value) = &prop.value {
+                // Not a name the value binds itself, as a parameter or a
+                // `let` or `for` variable.
+                collect_expr_refs(value, &mut names, &HashSet::default());
+            }
+            let mut reads: Vec<usize> = names
+                .iter()
+                .filter_map(|name| locals.get(&**name).copied())
+                .collect();
+            reads.sort_unstable_by(|a, b| b.cmp(a));
+            stack.extend(reads.into_iter().map(|read| (read, false)));
+        }
+    }
+    order
+}
+
+/// The late locals a `Mapping` body's entries see: its own, and those of the
+/// bodies enclosing it that it does not hide.
+pub(super) struct LateLocals<'a> {
+    scope: &'a Scope,
+    visible: &'a [Name],
+    locals: &'a [(Name, Expr)],
+    outer: Option<&'a LateLocals<'a>>,
+}
+
+impl LateLocals<'_> {
+    fn names(&self) -> Vec<Name> {
+        let own = self.locals.iter().map(|(name, _)| name);
+        self.visible.iter().chain(own).cloned().collect()
+    }
+}
+
+/// Whether `expr` reads `this`, or a local waiting on what `this` gets.
+fn reads_late(expr: &Expr, locals: &[(Name, Expr)], visible: &[Name]) -> bool {
+    if mapping_entry_mentions_this(expr) {
+        return true;
+    }
+    if locals.is_empty() && visible.is_empty() {
+        return false;
+    }
+    let mut names = HashSet::default();
+    collect_unshadowed_names(expr, &mut names);
+    locals.iter().any(|(name, _)| names.contains(name))
+        || visible.iter().any(|name| names.contains(name))
+}
+
+/// `reads_late`, of a whole entry.
+fn entry_reads_late(entry: &Entry, late: &LateLocals<'_>) -> bool {
+    super::entries::entry_mentions_this(entry)
+        || late
+            .locals
+            .iter()
+            .map(|(name, _)| name)
+            .chain(late.visible)
+            .any(|name| super::entries_mention(std::slice::from_ref(entry), name))
+}
+
+/// A late local's value, or the error reading it raises.
+type LateValue = (Name, std::result::Result<Value, String>);
+
+fn bind_late(scope: &mut Scope, (name, value): &LateValue) {
+    match value {
+        Ok(value) => scope.declare(name, value.clone()),
+        // The value it had before goes too: a capture of the scope would
+        // otherwise still hold it.
+        Err(message) => scope.fail(name.clone(), message.clone()),
+    }
+}
+
+impl Evaluator {
+    /// The scope of a `Mapping` body entry reading `this`: the entries in
+    /// `map` so far, and each late local evaluated against them.
+    fn mapping_this_scope(
+        &mut self,
+        late: &LateLocals<'_>,
+        map: &ObjectMap,
+        depth: usize,
+    ) -> Result<Scope> {
+        Ok(self.late_scope(late, map, depth)?.0)
+    }
+
+    fn late_scope(
+        &mut self,
+        late: &LateLocals<'_>,
+        map: &ObjectMap,
+        depth: usize,
+    ) -> Result<(Scope, Vec<LateValue>)> {
+        let mut scope = late.scope.clone();
+        scope.set(
+            "this",
+            Value::Object(Arc::new(map.clone()), Some(Arc::new(mapping_source()))),
+        );
+        let mut values = Vec::new();
+        if let Some(outer) = late.outer {
+            values = self.late_scope(outer, map, depth)?.1;
+            values.retain(|(name, _)| late.visible.contains(name));
+            for value in &values {
+                bind_late(&mut scope, value);
+            }
+        }
+        // Functions again at the end: each may read a local declared after it.
+        let functions = late
+            .locals
+            .iter()
+            .filter(|(_, expr)| matches!(expr, Expr::Lambda(..)));
+        for (name, expr) in late.locals.iter().chain(functions) {
+            let value = match self.eval_expr(expr, &scope, depth + 1) {
+                Ok(value) => Ok(value),
+                Err(Error::Eval(message)) => Err(message),
+                Err(error) => return Err(error),
+            };
+            let value = (name.clone(), value);
+            bind_late(&mut scope, &value);
+            values.retain(|(known, _)| known != name);
+            values.push(value);
+        }
+        Ok((scope, values))
+    }
+}
+
+impl Evaluator {
+    /// Replaces each inherited value in `map` that a later entry of `entries`
+    /// replaces by a missing key, if an entry before it reads `this`. Returns
+    /// them, each with the entry replacing it.
+    fn hide_replaced_entries(
+        &mut self,
+        entries: &[Entry],
+        late: &LateLocals<'_>,
+        map: &mut ObjectMap,
+        scope: &Scope,
+        depth: usize,
+    ) -> Vec<(usize, Arc<str>, Value)> {
+        let mut hidden = Vec::new();
+        let mut read = false;
+        for (index, entry) in entries.iter().enumerate() {
+            if read
+                && let Entry::DynProperty(key, value) = entry
+                && !matches!(value, Expr::ObjectBody(_))
+                && let Some(written) = self.replaced_key(key, scope, depth)
+                && let Ok(key) = value_to_key(&written)
+                && let Some(key) = equivalent_mapping_key(map, &key)
+            {
+                let missing = format!(
+                    "Cannot find key `{}`.",
+                    super::stdlib::render_value(&written)
+                );
+                if let Some(inherited) = map.insert(key.clone(), Value::Failed(missing.into())) {
+                    self.failed_seen = true;
+                    hidden.push((index, key, inherited));
+                }
+            }
+            // A spread cannot wait for the replacement, and a local reads nothing
+            // until an entry reads it.
+            if matches!(entry, Entry::Spread(..)) && entry_reads_late(entry, late) {
+                break;
+            }
+            read |= matches!(
+                entry,
+                Entry::DynProperty(..) | Entry::ForGenerator(..) | Entry::WhenGenerator(..)
+            ) && entry_reads_late(entry, late);
+        }
+        hidden
+    }
+
+    /// The key `expr` writes, if finding it out ahead of its entry shows
+    /// nothing. A failure is left for the entry to raise.
+    fn replaced_key(&mut self, expr: &Expr, scope: &Scope, depth: usize) -> Option<Value> {
+        if let Expr::String(written) = expr {
+            return Some(Value::String(written.clone()));
+        }
+        if super::analysis::expr_mentions(expr, "trace") || mapping_entry_mentions_this(expr) {
+            return None;
+        }
+        self.eval_expr(expr, &scope.header_for(expr), depth + 1)
+            .ok()
     }
 }
 
@@ -1665,7 +2153,7 @@ fn reads_mapping_default(expr: &Expr) -> bool {
 
 /// Whether a body declares a non-local property `name`, directly or in a
 /// `when` or `for` generator.
-fn declares_property(entries: &[Entry], name: &str) -> bool {
+pub(super) fn declares_property(entries: &[Entry], name: &str) -> bool {
     entries.iter().any(|entry| match entry {
         Entry::Property(prop) => {
             prop.name.as_ref() == name && !has_modifier(&prop.modifiers, Modifier::Local)

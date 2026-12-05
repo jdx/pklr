@@ -797,6 +797,23 @@ impl Settings {
     /// Read the settings of `renderer`. Members missing from it (such as an
     /// untyped `renderer { ... }` amendment) take `kind`'s defaults.
     pub(crate) fn read(kind: RendererKind, renderer: &Value) -> Result<Self> {
+        super::members::raise_failed_members(
+            renderer,
+            &[
+                "converters",
+                "convertPropertyTransformers",
+                "indent",
+                "omitNullProperties",
+                "indentWidth",
+                "mode",
+                "isStream",
+                "restrictCharset",
+                "useCustomStringDelimiters",
+                "xmlVersion",
+                "rootElementName",
+                "rootElementAttributes",
+            ],
+        )?;
         let members = match renderer {
             Value::Object(map, _) => Some(&**map),
             _ => None,

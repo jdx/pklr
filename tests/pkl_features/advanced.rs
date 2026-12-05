@@ -76,6 +76,7 @@ class Factory {
 }
 
 factory = new Factory { enabled = "yes" }
+y = factory.enabled
 "#,
     );
     assert!(message.contains("enabled"), "{message}");
@@ -1618,8 +1619,9 @@ values {
 }
 
 #[test]
-fn mapping_local_lambda_does_not_capture_later_local_for_early_call() {
-    let msg = eval_fails(
+fn mapping_local_lambda_reads_a_later_local_in_an_early_call() {
+    // Verified against pkl 0.33.1.
+    let json = eval(
         r#"
 values = new Mapping {
     local f = (x) -> x + h
@@ -1629,7 +1631,7 @@ values = new Mapping {
 }
 "#,
     );
-    assert!(msg.contains("Cannot find property `h`."), "{msg}");
+    assert_eq!(json["values"]["out"], 43);
 }
 
 #[test]

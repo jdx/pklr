@@ -4,6 +4,10 @@ use super::listing::bind_listing_member;
 use super::*;
 use crate::parser::TypeExpr;
 
+/// The variable that carries the elements of an element-only `Dynamic` into the
+/// body that adds members to it.
+pub(super) const ELEMENTS: &str = "\0pklr:elements";
+
 /// What every undefined-property message ends with.
 pub(super) const UNDEFINED_SUFFIX: &str = "but its value is undefined.";
 
@@ -128,6 +132,9 @@ impl Evaluator {
         check_stale_class_read(base_map, base_source, overlay_entries, current_scope)?;
         let lifted = lift_when_overrides(&base_source.entries, overlay_entries);
         let overlay_entries = lifted.as_deref().unwrap_or(overlay_entries);
+        // A failing replay starts from here, before the rewrites that need
+        // bindings of their own.
+        let written_overlay = overlay_entries;
         if let Some(value) = self.try_eval_simple_class_amendment(
             base_map,
             base_source,
@@ -381,6 +388,16 @@ impl Evaluator {
                 _ => None,
             })
             .collect();
+        // The base members the overlay assigns a new value.
+        let replaced_properties: HashSet<&str> = overlay_by_name
+            .iter()
+            .filter(|(name, replacement)| {
+                matches!(replacement, Entry::Property(prop)
+                    if prop.value.is_some() && !has_modifier(&prop.modifiers, Modifier::Local))
+                    && last_base_property_index.contains_key(**name)
+            })
+            .map(|(name, _)| *name)
+            .collect();
         for (entry_index, entry) in base_entries.iter().enumerate() {
             let inherited_entry_scope = base_source
                 .entry_scopes
@@ -457,7 +474,11 @@ impl Evaluator {
             {
                 continue;
             }
-            merged.push(shadow_local_reads(entry, &shadowed));
+            merged.push(without_replaced_assignments(
+                shadow_local_reads(entry, &shadowed),
+                &replaced_properties,
+                &overlay_entry_values,
+            ));
             merged_entry_scopes.push(inherited_entry_scope);
         }
 
@@ -485,6 +506,8 @@ impl Evaluator {
         // rather than rebinding each name.
         let mut eval_scope = Scope {
             type_namespace: object_source_type_namespace(base_source),
+            // The base's entries keep the header their body had.
+            generator_header: base_source.scope_header().0.clone(),
             ..Scope::default()
         };
         if !base_scope.is_empty() {
@@ -629,6 +652,8 @@ impl Evaluator {
             })
             .collect::<HashSet<_>>();
         let mut type_failures = IndexMap::new();
+        let mut mistyped_overrides = IndexMap::new();
+        let mut newly_mistyped = IndexMap::new();
         if let Value::Object(map, source) = &result {
             let mut member_scope: Option<Scope> = None;
             for entry in base_entries.iter() {
@@ -654,6 +679,16 @@ impl Evaluator {
                             rendered: true,
                         },
                     );
+                    continue;
+                }
+                // A member that already failed has no value to check; what the
+                // scope holds for it is not its own.
+                if !map.contains_key(prop.name.as_ref())
+                    && source
+                        .as_ref()
+                        .and_then(|source| source.poisoned_members.as_ref())
+                        .is_some_and(|failed| failed.contains_key(&*prop.name))
+                {
                     continue;
                 }
                 // A name the class declares as a listing alias may mean
@@ -700,6 +735,18 @@ impl Evaluator {
                     for (name, value) in map.iter() {
                         members.set_name(Arc::clone(name), value.clone());
                     }
+                    // A failed member has no value; the class default must
+                    // not stand in for it.
+                    if let Some(failed) = source
+                        .as_ref()
+                        .and_then(|source| source.poisoned_members.as_deref())
+                    {
+                        for (name, member) in failed {
+                            if !map.contains_key(&**name) {
+                                members.poison(name.clone(), member.message.clone());
+                            }
+                        }
+                    }
                 };
                 // The declaring scope supplies types and aliases; the final
                 // members of this instance win over its saved values.
@@ -719,13 +766,42 @@ impl Evaluator {
                 } else {
                     &eval_scope
                 };
-                if type_is_runtime_checkable(type_ann, check_scope)
-                    && !self.eval_type_check(value, type_ann, check_scope, depth + 1)?
-                {
-                    let message =
-                        self.type_mismatch_message(type_ann, value, Some(&prop.name), check_scope);
-                    if overlay_assigned_properties.contains(prop.name.as_ref()) {
-                        return Err(Error::Eval(message));
+                if !type_is_runtime_checkable(type_ann, check_scope) {
+                    continue;
+                }
+                let failure = match self.eval_type_check(value, type_ann, check_scope, depth + 1) {
+                    Ok(true) => None,
+                    Ok(false) => Some(self.type_mismatch_message(
+                        type_ann,
+                        value,
+                        Some(&prop.name),
+                        check_scope,
+                    )),
+                    // A constraint that reads a failed member fails with it.
+                    Err(Error::Eval(message))
+                        if super::failed::is_deferrable_member_failure(&message) =>
+                    {
+                        Some(message)
+                    }
+                    Err(error) => return Err(error),
+                };
+                if let Some(message) = failure {
+                    // So does one an earlier amendment assigned, which
+                    // was put back to be evaluated again.
+                    // A value no assignment gives, as from a generator,
+                    // cannot be replayed and only keeps its failure.
+                    let inherited = !overlay_assigned_properties.contains(prop.name.as_ref())
+                        && last_assignment(base_entries, &prop.name).is_some();
+                    let failed_before = base_source
+                        .poisoned_members
+                        .as_deref()
+                        .is_some_and(|failed| failed.contains_key(&*prop.name));
+                    if assigns(written_overlay, &prop.name) || (inherited && failed_before) {
+                        mistyped_overrides.insert(prop.name.clone(), message);
+                        continue;
+                    }
+                    if inherited {
+                        newly_mistyped.insert(prop.name.clone(), message.clone());
                     }
                     type_failures.insert(
                         prop.name.clone(),
@@ -736,6 +812,34 @@ impl Evaluator {
                     );
                 }
             }
+        }
+        // An inherited member that only now fails its check may fail because
+        // of an assignment above: that one is replayed first, which checks it
+        // again.
+        if mistyped_overrides.is_empty() {
+            mistyped_overrides = newly_mistyped;
+        }
+        // Pkl checks an assigned value only when the property is read. Evaluate
+        // again with each mistyped assignment failing, so that the members
+        // reading it fail with it.
+        if !mistyped_overrides.is_empty() {
+            let failing = fail_mistyped_overrides(written_overlay, &mistyped_overrides);
+            // An inherited assignment is replaced where it is, so that it
+            // keeps the scope it was written in.
+            let mut failing_base = Arc::clone(base_source);
+            for (name, message) in &mistyped_overrides {
+                if assigns(written_overlay, name) {
+                    continue;
+                }
+                if let Some((index, prop)) = last_assignment(base_entries, name) {
+                    let source = Arc::make_mut(&mut failing_base);
+                    Arc::make_mut(&mut source.entries)[index] =
+                        Entry::Property(Arc::new(failed_property(prop, message)));
+                }
+            }
+            let replayed =
+                self.eval_amended_object(base_map, &failing_base, &failing, current_scope, depth)?;
+            return Ok(restore_assignments(replayed, &result, &mistyped_overrides));
         }
         // An amendment that now gives a member its value ends its earlier
         // undefined state.
@@ -777,6 +881,8 @@ impl Evaluator {
                 .iter()
                 .filter(|(name, _)| {
                     !map.contains_key(&***name)
+                        // A body evaluated again may now give it a value.
+                        && !source.evaluated_properties.contains(*name)
                         // A `local` of the same name overrides nothing.
                         && !overlay_entries.iter().any(|entry| {
                             matches!(entry, Entry::Property(prop)
@@ -973,10 +1079,25 @@ impl Evaluator {
             if has_modifier(&base_prop.modifiers, Modifier::Hidden) {
                 prop.modifiers.push(Modifier::Hidden);
             }
-            let value = self
-                .eval_property(&prop, current_scope, depth)?
-                .expect("valued overlay properties evaluate to a value");
-            self.check_declared_property_type(&prop, &value, &type_scope, depth)?;
+            let value = match self.eval_property(&prop, current_scope, depth) {
+                Ok(value) => value.expect("valued overlay properties evaluate to a value"),
+                // The full evaluation keeps the failure on the member.
+                Err(Error::Eval(message))
+                    if super::failed::is_deferrable_member_failure(&message) =>
+                {
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            };
+            match self.check_declared_property_type(&prop, &value, &type_scope, depth) {
+                Ok(()) => {}
+                Err(Error::Eval(message))
+                    if super::failed::is_deferrable_member_failure(&message) =>
+                {
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            }
             map.insert(prop.name.clone(), value);
             entries[*index] = Entry::Property(Arc::new(prop));
             entry_scopes[*index] = Some(Arc::clone(&overlay_scope));
@@ -1322,7 +1443,7 @@ impl Evaluator {
                 // amendment path, which preserves Listing-shaped entry bodies.
             } else {
                 let (inherited_scope, mut amendment_scope) =
-                    mapping_amendment_scopes(base_src.scope(), base_src.scope_declared(), scope);
+                    mapping_amendment_scopes(base_src, scope);
                 amendment_scope.set("super", base.clone());
                 let mut receiver_entries = base_map
                     .keys()
@@ -1409,7 +1530,6 @@ impl Evaluator {
             // keeps its elements ahead of the amendment's.
             // The elements enter the body as a spread of a bound variable, so
             // a later amendment, which re-evaluates the body, still has them.
-            const ELEMENTS: &str = "\0pklr:elements";
             let mut body_scope = scope.child();
             body_scope.set("super", base.clone());
             body_scope.set(ELEMENTS, base.clone());
@@ -1457,7 +1577,7 @@ impl Evaluator {
                 || (base_src.kind == ObjectKind::Mapping && has_mapping_default)
             {
                 let (inherited_scope, mut amendment_scope) =
-                    mapping_amendment_scopes(base_src.scope(), base_src.scope_declared(), scope);
+                    mapping_amendment_scopes(base_src, scope);
                 amendment_scope.set("super", base.clone());
                 let mut receiver_entries = base_map
                     .keys()
@@ -2239,24 +2359,7 @@ pub(super) fn amended_function(arity: usize, function: Value, body: &Body, scope
     captured.insert(FUNCTION.into(), function);
     // The body is amended where the function was written, so the bindings
     // that scope declared still win over the base's members.
-    let mut markers = match captured.get(CAPTURED_IDENTITIES) {
-        Some(Value::Object(identities, _)) => (**identities).clone(),
-        _ => ObjectMap::default(),
-    };
-    // A marker from an enclosing capture goes stale when a nested scope
-    // rebinds the name as an inherited member; only the current ones stay.
-    markers.retain(|key, _| !key.starts_with(CAPTURED_DECLARED));
-    for name in scope.flatten_declared() {
-        if captured.contains_key(&*name) {
-            markers.insert(format!("{CAPTURED_DECLARED}{name}").into(), Value::Null);
-        }
-    }
-    if !markers.is_empty() {
-        captured.insert(
-            CAPTURED_IDENTITIES.into(),
-            Value::Object(Arc::new(markers), None),
-        );
-    }
+    scope.capture_declared(&mut captured);
     Value::Lambda(
         params.into(),
         Arc::new(Expr::Binop(
@@ -2445,6 +2548,13 @@ fn class_unresolved(ty: &crate::parser::TypeExpr, declaring: &Scope) -> bool {
 /// `entry` as the base wrote it, reading `shadowed` members as the base held
 /// them even where an amendment declares a `local` of the same name.
 pub(super) fn shadow_local_reads(entry: &Entry, shadowed: &[(Name, Value)]) -> Entry {
+    shadow_entry_reads(entry, shadowed, false)
+}
+
+/// [`shadow_local_reads`] of an entry, whose key, spread, condition or
+/// collection reads the locals too when the body holding it is `nested` in the
+/// base's: those of the base's own body read the scope around it.
+fn shadow_entry_reads(entry: &Entry, shadowed: &[(Name, Value)], nested: bool) -> Entry {
     if shadowed.is_empty() {
         return entry.clone();
     }
@@ -2454,22 +2564,23 @@ pub(super) fn shadow_local_reads(entry: &Entry, shadowed: &[(Name, Value)]) -> E
             Box::new(expr.clone()),
         )
     };
+    let header = |expr: &Expr| if nested { wrap(expr) } else { expr.clone() };
     let prop = match entry {
         Entry::Property(prop) => prop,
         Entry::DynProperty(key, value) => {
             // A body stays visible, so it still amends an inherited entry.
             let value = match value {
-                Expr::ObjectBody(body) => Expr::ObjectBody(shadow_body(body, shadowed)),
+                Expr::ObjectBody(body) => Expr::ObjectBody(shadow_body(body, shadowed, true)),
                 value => wrap(value),
             };
-            return Entry::DynProperty(wrap(key), value);
+            return Entry::DynProperty(header(key), value);
         }
         Entry::Elem(expr) => return Entry::Elem(wrap(expr)),
-        Entry::Spread(expr) => return Entry::Spread(wrap(expr)),
+        Entry::Spread(expr) => return Entry::Spread(header(expr)),
         Entry::Predicate(test, value) => return Entry::Predicate(wrap(test), wrap(value)),
         Entry::ForGenerator(generator) => {
             let mut generator = generator.clone();
-            generator.collection = wrap(&generator.collection);
+            generator.collection = header(&generator.collection);
             // The loop's own variables hide a saved local of the same name.
             let inner: Vec<(Name, Value)> = shadowed
                 .iter()
@@ -2478,17 +2589,17 @@ pub(super) fn shadow_local_reads(entry: &Entry, shadowed: &[(Name, Value)]) -> E
                 })
                 .cloned()
                 .collect();
-            generator.body = shadow_body(&generator.body, &inner);
+            generator.body = shadow_body(&generator.body, &inner, nested);
             return Entry::ForGenerator(generator);
         }
         Entry::WhenGenerator(generator) => {
             let mut generator = generator.clone();
-            generator.condition = wrap(&generator.condition);
-            generator.body = shadow_body(&generator.body, shadowed);
+            generator.condition = header(&generator.condition);
+            generator.body = shadow_body(&generator.body, shadowed, nested);
             generator.else_body = generator
                 .else_body
                 .as_ref()
-                .map(|body| shadow_body(body, shadowed));
+                .map(|body| shadow_body(body, shadowed, nested));
             return Entry::WhenGenerator(generator);
         }
         _ => return entry.clone(),
@@ -2541,7 +2652,7 @@ pub(super) fn shadow_local_reads(entry: &Entry, shadowed: &[(Name, Value)]) -> E
         let inner = without_declared(&seen, &body);
         prop.body = Some(Arc::new(
             body.iter()
-                .map(|entry| shadow_local_reads(entry, &inner))
+                .map(|entry| shadow_entry_reads(entry, &inner, true))
                 .collect(),
         ));
     }
@@ -2619,10 +2730,10 @@ fn shadow_type_list(types: &[TypeExpr], shadowed: &[(Name, Value)]) -> Option<Ve
     )
 }
 
-fn shadow_body(body: &Body, shadowed: &[(Name, Value)]) -> Body {
+fn shadow_body(body: &Body, shadowed: &[(Name, Value)], nested: bool) -> Body {
     let inner = without_declared(shadowed, body);
     body.iter()
-        .map(|entry| shadow_local_reads(entry, &inner))
+        .map(|entry| shadow_entry_reads(entry, &inner, nested))
         .collect::<Vec<_>>()
         .into()
 }
@@ -2645,6 +2756,49 @@ fn without_declared(shadowed: &[(Name, Value)], body: &[Entry]) -> Vec<(Name, Va
 /// The identity of an entry `[key] = value` whose key is a string or integer
 /// literal and whose value is not a body amendment, for matching an overlay
 /// entry to the base entry it replaces.
+/// An inherited generator without its assignments to members and entries the
+/// amendment replaces. The replacement takes the place of the base's member,
+/// ahead of the generator, which would otherwise assign over it.
+fn without_replaced_assignments(
+    entry: Entry,
+    properties: &HashSet<&str>,
+    keys: &FxIndexMap<String, &Entry>,
+) -> Entry {
+    if properties.is_empty() && keys.is_empty() {
+        return entry;
+    }
+    let prune = |body: &Body| -> Body {
+        Arc::new(
+            body.iter()
+                .filter(|entry| match entry {
+                    Entry::Property(prop) => {
+                        has_modifier(&prop.modifiers, Modifier::Local)
+                            || !properties.contains(&*prop.name)
+                    }
+                    // A body amending the replaced entry goes with it.
+                    Entry::DynProperty(key, _) => {
+                        literal_key(key).is_none_or(|key| !keys.contains_key(&key))
+                    }
+                    _ => true,
+                })
+                .map(|entry| without_replaced_assignments(entry.clone(), properties, keys))
+                .collect(),
+        )
+    };
+    match entry {
+        Entry::WhenGenerator(mut generator) => {
+            generator.body = prune(&generator.body);
+            generator.else_body = generator.else_body.as_ref().map(prune);
+            Entry::WhenGenerator(generator)
+        }
+        Entry::ForGenerator(mut generator) => {
+            generator.body = prune(&generator.body);
+            Entry::ForGenerator(generator)
+        }
+        entry => entry,
+    }
+}
+
 fn literal_entry_key(entry: &Entry) -> Option<String> {
     let Entry::DynProperty(key, value) = entry else {
         return None;
@@ -2870,9 +3024,12 @@ fn when_assigns_only(generator: &crate::parser::WhenGenerator, names: &mut Vec<A
 }
 
 fn branch_assigns_only(body: &Body, names: &mut Vec<Arc<str>>) -> bool {
-    body.iter().all(|entry| match entry {
-        Entry::Property(prop) => {
-            prop.modifiers.is_empty()
+    liftable_locals(body)
+        && body.iter().all(|entry| match entry {
+            // A branch's locals go with the values that read them.
+            Entry::Property(prop) if has_modifier(&prop.modifiers, Modifier::Local) => true,
+            Entry::Property(prop) => {
+                prop.modifiers.is_empty()
                 && prop.annotations.is_empty()
                 && prop.type_ann.is_none()
                 && !prop.is_method
@@ -2885,21 +3042,81 @@ fn branch_assigns_only(body: &Body, names: &mut Vec<Arc<str>>) -> bool {
                     names.push(prop.name.clone());
                     true
                 }
-        }
-        Entry::WhenGenerator(nested) => {
-            let mut inner = Vec::new();
-            // A nested generator that assigns nothing would lose its
-            // condition, which must still be a Boolean.
-            when_assigns_only(nested, &mut inner)
-                && !inner.is_empty()
-                && inner.iter().all(|name| !names.contains(name))
-                && {
-                    names.extend(inner);
-                    true
-                }
-        }
-        _ => false,
+            }
+            Entry::WhenGenerator(nested) => {
+                let mut inner = Vec::new();
+                // A nested generator that assigns nothing would lose its
+                // condition, which must still be a Boolean.
+                when_assigns_only(nested, &mut inner)
+                    && !inner.is_empty()
+                    && inner.iter().all(|name| !names.contains(name))
+                    && {
+                        names.extend(inner);
+                        true
+                    }
+            }
+            _ => false,
+        })
+}
+
+/// Whether each `local` of a branch can become a `let` around a value that
+/// reads it: a plain value that reads no local at or after itself, and whose
+/// name the branch does not also assign.
+fn liftable_locals(body: &Body) -> bool {
+    let locals: Vec<&Arc<Property>> = body_locals(body).collect();
+    locals.iter().enumerate().all(|(index, local)| {
+        local.type_ann.is_none()
+            && local.annotations.is_empty()
+            && local.body.is_none()
+            && !local.is_method
+            && local.modifiers.len() == 1
+            && local.value.as_ref().is_some_and(|value| {
+                let mut refs = HashSet::default();
+                collect_expr_refs(value, &mut refs, &HashSet::default());
+                !locals[index..]
+                    .iter()
+                    .any(|later| refs.contains(&later.name))
+            })
+            && !body.iter().any(|entry| {
+                matches!(entry, Entry::Property(prop)
+                    if prop.name == local.name && !has_modifier(&prop.modifiers, Modifier::Local))
+            })
     })
+}
+
+fn body_locals(body: &Body) -> impl Iterator<Item = &Arc<Property>> {
+    body.iter().filter_map(|entry| match entry {
+        Entry::Property(prop) if has_modifier(&prop.modifiers, Modifier::Local) => Some(prop),
+        _ => None,
+    })
+}
+
+/// Marks the value of a `let` made from a branch local: a failure in it is
+/// raised where the local is read, as the local's own would be.
+pub(super) const DEFERRED_LOCAL: &str = "\0local";
+
+/// `value` inside a `let` for each local of `body` it reads, directly or
+/// through another of them.
+fn with_branch_locals(body: &Body, mut value: Expr) -> Expr {
+    let mut refs = HashSet::default();
+    collect_expr_refs(&value, &mut refs, &HashSet::default());
+    let locals: Vec<&Arc<Property>> = body_locals(body).collect();
+    for local in locals.into_iter().rev() {
+        if let Some(bound) = &local.value
+            && refs.contains(&local.name)
+        {
+            collect_expr_refs(bound, &mut refs, &HashSet::default());
+            value = Expr::Let(
+                local.name.to_string(),
+                Box::new(Expr::Call(
+                    Box::new(Expr::Ident(DEFERRED_LOCAL.into())),
+                    vec![bound.clone()],
+                )),
+                Box::new(value),
+            );
+        }
+    }
+    value
 }
 
 /// The value `generator` gives the member `name`: what the branch taken
@@ -2912,13 +3129,20 @@ fn when_value(
 ) -> Option<Expr> {
     let branch = |body: Option<&Body>| -> Option<Expr> {
         let assigned = body.and_then(|body| {
-            body.iter().find_map(|entry| match entry {
-                Entry::Property(prop) if &*prop.name == name => Some(prop.value.clone()),
-                Entry::WhenGenerator(nested) if when_mentions(nested, name) => {
-                    Some(when_value(nested, name, base_has_value))
-                }
-                _ => None,
-            })
+            body.iter()
+                .find_map(|entry| match entry {
+                    Entry::Property(prop)
+                        if &*prop.name == name
+                            && !has_modifier(&prop.modifiers, Modifier::Local) =>
+                    {
+                        Some(prop.value.clone())
+                    }
+                    Entry::WhenGenerator(nested) if when_mentions(nested, name) => {
+                        Some(when_value(nested, name, base_has_value))
+                    }
+                    _ => None,
+                })
+                .map(|value| value.map(|value| with_branch_locals(body, value)))
         });
         match assigned {
             Some(value) => value,
@@ -2932,13 +3156,15 @@ fn when_value(
     ))
 }
 
-fn when_mentions(generator: &crate::parser::WhenGenerator, name: &str) -> bool {
+pub(super) fn when_mentions(generator: &crate::parser::WhenGenerator, name: &str) -> bool {
     [Some(&generator.body), generator.else_body.as_ref()]
         .into_iter()
         .flatten()
         .flat_map(|body| body.iter())
         .any(|entry| match entry {
-            Entry::Property(prop) => &*prop.name == name,
+            Entry::Property(prop) => {
+                &*prop.name == name && !has_modifier(&prop.modifiers, Modifier::Local)
+            }
             Entry::WhenGenerator(nested) => when_mentions(nested, name),
             _ => false,
         })
@@ -2971,4 +3197,120 @@ impl super::analysis::Needle for MemberNames<'_> {
     fn is(&self, ident: &str) -> bool {
         (self.0)(ident)
     }
+}
+
+/// `overlay` with each assignment named in `failures` replaced by one that
+/// raises its failure. A property assigned some other way, such as by a
+/// generator, cannot be replaced, so its failure is raised now.
+fn fail_mistyped_overrides(overlay: &[Entry], failures: &IndexMap<Name, String>) -> Vec<Entry> {
+    overlay
+        .iter()
+        .map(|entry| match entry {
+            Entry::Property(prop)
+                if !has_modifier(&prop.modifiers, Modifier::Local)
+                    && (prop.value.is_some() || prop.body.is_some()) =>
+            {
+                let Some(message) = failures.get(prop.name.as_ref()) else {
+                    return entry.clone();
+                };
+                Entry::Property(Arc::new(failed_property(prop, message)))
+            }
+            _ => entry.clone(),
+        })
+        .collect()
+}
+
+/// The last assignment of `name` in `entries`, where no later `when` may
+/// assign it again.
+fn last_assignment<'a>(entries: &'a [Entry], name: &str) -> Option<(usize, &'a Property)> {
+    for (index, entry) in entries.iter().enumerate().rev() {
+        if let Some(prop) = assignment(entry, name) {
+            return Some((index, prop));
+        }
+        if matches!(entry, Entry::WhenGenerator(generator) if when_mentions(generator, name)) {
+            return None;
+        }
+    }
+    None
+}
+
+/// The property `entry` is, where it gives the member `name` a value.
+fn assignment<'a>(entry: &'a Entry, name: &str) -> Option<&'a Property> {
+    match entry {
+        Entry::Property(prop)
+            if &*prop.name == name
+                && !has_modifier(&prop.modifiers, Modifier::Local)
+                && (prop.value.is_some() || prop.body.is_some()) =>
+        {
+            Some(prop)
+        }
+        _ => None,
+    }
+}
+
+fn assigns(entries: &[Entry], name: &str) -> bool {
+    entries
+        .iter()
+        .any(|entry| assignment(entry, name).is_some())
+}
+
+fn failed_property(prop: &Property, message: &str) -> Property {
+    let mut prop = prop.clone();
+    prop.type_ann = None;
+    prop.body = None;
+    prop.value = Some(Expr::Throw(Box::new(Expr::String(message.into()))));
+    prop
+}
+
+/// Put back into the source of `value` the assignments that `written` records
+/// where `value` has their failures, so that a later amendment evaluates them
+/// again.
+fn restore_assignments(value: Value, written: &Value, failures: &IndexMap<Name, String>) -> Value {
+    let Value::Object(map, Some(mut source)) = value else {
+        return value;
+    };
+    let Value::Object(_, Some(written)) = written else {
+        return Value::Object(map, Some(source));
+    };
+    // Whether `entry` is the failure that replaced an assignment, and of what.
+    let replaced = |entry: &Entry| {
+        let Entry::Property(prop) = entry else {
+            return None;
+        };
+        let failure = failures.get(prop.name.as_ref())?;
+        matches!(&prop.value, Some(Expr::Throw(message))
+            if matches!(&**message, Expr::String(message) if **message == **failure))
+        .then(|| prop.name.clone())
+    };
+    let names: Vec<Name> = source.entries.iter().filter_map(replaced).collect();
+    let restored = Arc::make_mut(&mut source);
+    let mut entries = Vec::new();
+    let mut scopes = Vec::new();
+    for (index, entry) in restored.entries.iter().enumerate() {
+        let scope = restored.entry_scopes.get(index).cloned().flatten();
+        let Some(name) = names.iter().find(|name| assignment(entry, name).is_some()) else {
+            entries.push(entry.clone());
+            scopes.push(scope);
+            continue;
+        };
+        // The chain goes in once, where the last failure stood.
+        if replaced(entry).is_none()
+            || restored.entries[index + 1..]
+                .iter()
+                .any(|later| replaced(later).as_ref() == Some(name))
+        {
+            continue;
+        }
+        // Every assignment as the first pass recorded it: a body amends the
+        // ones before it, each in the scope it was written in.
+        for (at, entry) in written.entries.iter().enumerate() {
+            if assignment(entry, name).is_some() {
+                entries.push(entry.clone());
+                scopes.push(written.entry_scopes.get(at).cloned().flatten());
+            }
+        }
+    }
+    restored.entries = entries.into();
+    restored.entry_scopes = scopes;
+    Value::Object(map, Some(source))
 }

@@ -74,6 +74,7 @@ pub(crate) use remote::{parse_triple_dot_path, resolve_triple_dot};
 pub(crate) use resource::DEFAULT_ALLOWED_RESOURCES;
 pub(crate) use resource::file_uri_path;
 use resource::{absolute_clean, file_uri};
+pub(crate) use scope::HeaderScope;
 pub(crate) use scope::Scope as ListScope;
 pub(crate) use scope::SourceScope;
 use scope::*;
@@ -122,6 +123,11 @@ pub struct Evaluator {
     leaked_this: Option<Value>,
     /// Bodies (by address) being evaluated as a class's property defaults.
     class_template_bodies: Vec<usize>,
+    /// The bodies being evaluated, outermost first.
+    open_bodies: Vec<Body>,
+    /// The `open_bodies` that have run every entry once, so every amendment
+    /// their generators make has run.
+    settled_bodies: Vec<usize>,
     /// Whether any [`Value::Failed`] member was made, so reads that look for
     /// failed members can be skipped until one exists.
     failed_seen: bool,
@@ -136,6 +142,10 @@ pub struct Evaluator {
     /// The last declared property value whose members were coerced, with its
     /// type: the declaration's own check need not walk it again.
     last_coerced: Option<(Value, usize)>,
+    /// For each body amending the `null` a parent class set, the scope that
+    /// class declared the type in, which judges what the body builds. The
+    /// body is held so that its address stays its identity.
+    parent_null_scopes: HashMap<usize, (Body, Scope)>,
     /// Nonzero while a constraint predicate runs: its parameter checks are
     /// eager, as in pkl.
     eager_param_checks: u32,

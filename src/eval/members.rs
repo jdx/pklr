@@ -3,6 +3,38 @@
 use super::*;
 
 impl Evaluator {
+    /// Whether the branch `generator` takes in `scope` assigns the property
+    /// `field`. A condition that cannot be decided here counts as assigning.
+    fn when_assigns(
+        &mut self,
+        generator: &crate::parser::WhenGenerator,
+        field: &str,
+        scope: &Scope,
+        depth: usize,
+    ) -> bool {
+        if !super::amend::when_mentions(generator, field) {
+            return false;
+        }
+        let branch = match self.eval_expr(
+            &generator.condition,
+            &scope.header_for(&generator.condition),
+            depth,
+        ) {
+            Ok(Value::Bool(true)) => Some(&generator.body),
+            Ok(Value::Bool(false)) => generator.else_body.as_ref(),
+            _ => return true,
+        };
+        branch.is_some_and(|body| {
+            body.iter().any(|entry| match entry {
+                Entry::Property(prop) => {
+                    &*prop.name == field && !has_modifier(&prop.modifiers, Modifier::Local)
+                }
+                Entry::WhenGenerator(nested) => self.when_assigns(nested, field, scope, depth + 1),
+                _ => false,
+            })
+        })
+    }
+
     pub(super) fn eval_super_member(
         &mut self,
         field: &str,
@@ -115,27 +147,50 @@ impl Evaluator {
                         }
                     }
                 }
-                let mut active = scope_for_object_entry(
-                    index,
-                    &receiver,
-                    Some(&source.entry_scopes),
-                    &owners,
-                    Some((&definition, &source.body_members)),
-                );
-                // Reconstruct a body amendment from its own parent, rather
-                // than reapplying it to the already-amended cached member.
-                if prop.body.is_some() {
-                    let has_parent_member = matches!(active.get("super"),
-                        Some(Value::Object(parent, _)) if parent.contains_key(field));
-                    let inherited = if has_parent_member {
-                        self.eval_super_member(field, &active, depth + 1, true)?
-                    } else {
-                        Value::Null
-                    };
-                    active.set(field, inherited);
-                }
-                if let Some(value) = self.eval_property(prop, &active, depth + 1)? {
-                    return Ok(value);
+                // A later `when` that assigns the member has the final word,
+                // which only the evaluated object holds.
+                let overridden =
+                    source
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .skip(index + 1)
+                        .any(|(position, entry)| {
+                            let Entry::WhenGenerator(generator) = entry else {
+                                return false;
+                            };
+                            let written = scope_for_object_entry(
+                                position,
+                                &receiver,
+                                Some(&source.entry_scopes),
+                                &owners,
+                                Some((&definition, &source.body_members)),
+                            );
+                            self.when_assigns(generator, field, &written, depth + 1)
+                        });
+                if !overridden {
+                    let mut active = scope_for_object_entry(
+                        index,
+                        &receiver,
+                        Some(&source.entry_scopes),
+                        &owners,
+                        Some((&definition, &source.body_members)),
+                    );
+                    // Reconstruct a body amendment from its own parent, rather
+                    // than reapplying it to the already-amended cached member.
+                    if prop.body.is_some() {
+                        let has_parent_member = matches!(active.get("super"),
+                            Some(Value::Object(parent, _)) if parent.contains_key(field));
+                        let inherited = if has_parent_member {
+                            self.eval_super_member(field, &active, depth + 1, true)?
+                        } else {
+                            Value::Null
+                        };
+                        active.set(field, inherited);
+                    }
+                    if let Some(value) = self.eval_property(prop, &active, depth + 1)? {
+                        return Ok(value);
+                    }
                 }
             }
         }
@@ -206,7 +261,7 @@ impl Evaluator {
             crate::stack::limit_hit();
             return Err(Error::Eval("maximum recursion depth exceeded".into()));
         }
-        let scope = scope.child();
+        let scope = scope.rewalk_body();
         for entry in entries {
             match entry {
                 // Locals are values, not members. Evaluating a local that
@@ -219,36 +274,47 @@ impl Evaluator {
                     keys.insert(prop.name.as_ref().into(), ());
                 }
                 Entry::DynProperty(key, _) => {
-                    let key = self.eval_expr(key, &scope, depth + 1)?;
+                    let key = self.eval_expr(key, &scope.header_for(key), depth + 1)?;
                     keys.insert(value_to_key(&key)?, ());
                 }
                 Entry::Spread(expr) => {
-                    let value = self.eval_expr(expr, &scope, depth + 1)?;
+                    let value = self.eval_expr(expr, &scope.header_for(expr), depth + 1)?;
                     check_iterable(&value)?;
                     if let Value::Object(map, _) = value {
                         keys.extend(map.keys().map(|key| (key.clone(), ())));
                     }
                 }
                 Entry::ForGenerator(generator) => {
-                    let collection = self.eval_expr(&generator.collection, &scope, depth + 1)?;
+                    let collection = self.eval_expr(
+                        &generator.collection,
+                        &scope.header_for(&generator.collection),
+                        depth + 1,
+                    )?;
                     for (key, value) in collection_to_items(collection)? {
                         let mut iter = scope.child();
-                        iter.set(&generator.val_var, value);
+                        iter.set(&generator.val_var, value.clone());
                         if let Some(name) = &generator.key_var {
-                            iter.set(name, key);
+                            iter.set(name, key.clone());
                         }
+                        let variables = std::iter::once((generator.val_var.as_str(), value))
+                            .chain(generator.key_var.as_deref().map(|name| (name, key)));
+                        scope.open_generator(&mut iter, variables);
                         self.eval_receiver_keys(&generator.body, &iter, depth + 1, keys)?;
                     }
                 }
                 Entry::WhenGenerator(generator) => {
-                    let condition = self.eval_expr(&generator.condition, &scope, depth + 1)?;
+                    let condition = self.eval_expr(
+                        &generator.condition,
+                        &scope.header_for(&generator.condition),
+                        depth + 1,
+                    )?;
                     let selected = if expect_bool(&condition)? {
                         Some(generator.body.as_slice())
                     } else {
                         generator.else_body.as_deref().map(Vec::as_slice)
                     };
                     if let Some(body) = selected {
-                        self.eval_receiver_keys(body, &scope, depth + 1, keys)?;
+                        self.eval_receiver_keys(body, &scope.generator_scope(), depth + 1, keys)?;
                     }
                 }
                 _ => {}
@@ -270,12 +336,12 @@ impl Evaluator {
             crate::stack::limit_hit();
             return Err(Error::Eval("maximum recursion depth exceeded".into()));
         }
-        let scope = scope.child();
+        let scope = scope.rewalk_body();
         for entry in entries {
             match entry {
                 Entry::Elem(_) => *length += 1,
                 Entry::DynProperty(index, _) => {
-                    let index = self.eval_expr(index, &scope, depth + 1)?;
+                    let index = self.eval_expr(index, &scope.header_for(index), depth + 1)?;
                     if let Value::Int(index) = index
                         && usize::try_from(index).ok() == Some(*length)
                     {
@@ -286,29 +352,45 @@ impl Evaluator {
                 // reads super.length while counting would re-enter this walk.
                 Entry::Property(prop) if has_modifier(&prop.modifiers, Modifier::Local) => {}
                 Entry::Spread(expr) => {
-                    let value = self.eval_expr(expr, &scope, depth + 1)?;
+                    let value = self.eval_expr(expr, &scope.header_for(expr), depth + 1)?;
                     *length += listing_spread_values(value)?.len();
                 }
                 Entry::ForGenerator(generator) => {
-                    let collection = self.eval_expr(&generator.collection, &scope, depth + 1)?;
+                    let collection = self.eval_expr(
+                        &generator.collection,
+                        &scope.header_for(&generator.collection),
+                        depth + 1,
+                    )?;
                     for (key, value) in collection_to_items(collection)? {
                         let mut iter = scope.child();
-                        iter.set(&generator.val_var, value);
+                        iter.set(&generator.val_var, value.clone());
                         if let Some(name) = &generator.key_var {
-                            iter.set(name, key);
+                            iter.set(name, key.clone());
                         }
+                        let variables = std::iter::once((generator.val_var.as_str(), value))
+                            .chain(generator.key_var.as_deref().map(|name| (name, key)));
+                        scope.open_generator(&mut iter, variables);
                         self.eval_listing_length(&generator.body, &iter, depth + 1, length)?;
                     }
                 }
                 Entry::WhenGenerator(generator) => {
-                    let condition = self.eval_expr(&generator.condition, &scope, depth + 1)?;
+                    let condition = self.eval_expr(
+                        &generator.condition,
+                        &scope.header_for(&generator.condition),
+                        depth + 1,
+                    )?;
                     let selected = if expect_bool(&condition)? {
                         Some(generator.body.as_slice())
                     } else {
                         generator.else_body.as_deref().map(Vec::as_slice)
                     };
                     if let Some(body) = selected {
-                        self.eval_listing_length(body, &scope, depth + 1, length)?;
+                        self.eval_listing_length(
+                            body,
+                            &scope.generator_scope(),
+                            depth + 1,
+                            length,
+                        )?;
                     }
                 }
                 _ => {}
@@ -386,6 +468,22 @@ pub(super) fn rendered_poisoned_members(
         .into_iter()
         .flatten()
         .filter(|(_, member)| member.rendered)
+}
+
+/// Raise the error of the first of `names` that failed on `object`, for
+/// built-in code that reads those members and would take one missing from the
+/// object as unset.
+pub(super) fn raise_failed_members(object: &Value, names: &[&str]) -> Result<()> {
+    let Value::Object(_, source) = object else {
+        return Ok(());
+    };
+    match names
+        .iter()
+        .find_map(|name| poisoned_member_error(source.as_deref(), name))
+    {
+        Some(message) => Err(Error::Eval(message)),
+        None => Ok(()),
+    }
 }
 
 /// Return a deferred member error when that exact member is read.
