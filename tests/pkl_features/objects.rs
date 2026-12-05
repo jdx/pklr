@@ -10266,3 +10266,14 @@ fn an_earlier_mapping_entry_waits_for_a_replacement_however_it_is_found() {
         assert_eq!(eval(&src)["y"]["b"], 2, "{body}");
     }
 }
+
+#[test]
+fn a_listing_element_function_of_another_object_keeps_its_this() {
+    // Verified against pkl 0.33.1.
+    let src = "local l = new Listing { new Dynamic { x = 1; f = () -> this.x }.f; this[2]; 5 }\n\
+               y = l[0].apply()\n\
+               z = l[1]\n";
+    let out = eval(src);
+    assert_eq!(out["y"], 1);
+    assert_eq!(out["z"], 5);
+}
