@@ -2870,39 +2870,46 @@ fn entry_may_write_key(entry: &Entry) -> bool {
     )
 }
 
-/// Whether the entry at `index` reads `this` before the last entry of the body
-/// that may write a key.
 /// Whether `entry` reads one of the members in `awaiting`, by name or through
 /// `this`.
 fn reads_awaiting(entry: &Entry, awaiting: &[Name]) -> bool {
     if awaiting.is_empty() {
         return false;
     }
-    if awaiting
+    awaiting
         .iter()
         .any(|name| entries_mention(std::slice::from_ref(entry), name))
-    {
-        return true;
+        || reads_this_member(entry, &awaiting.iter().cloned().collect())
+}
+
+/// Whether `entry` reads one of `members` as `this.member`, also from within a
+/// generator, whose body has the same `this`.
+fn reads_this_member(entry: &Entry, members: &HashSet<Name>) -> bool {
+    let within = |body: &[Entry]| body.iter().any(|entry| reads_this_member(entry, members));
+    let reads = |expr: &Expr| receiver_reads_non_const(expr, members, false).is_some();
+    match entry {
+        Entry::Elem(expr) | Entry::Spread(expr) => reads(expr),
+        Entry::DynProperty(key, value) => reads(key) || reads(value),
+        Entry::Property(prop) => prop.value.as_ref().is_some_and(reads),
+        Entry::ForGenerator(generator) => reads(&generator.collection) || within(&generator.body),
+        Entry::WhenGenerator(generator) => {
+            reads(&generator.condition)
+                || within(&generator.body)
+                || generator
+                    .else_body
+                    .as_deref()
+                    .is_some_and(|body| within(body))
+        }
+        _ => false,
     }
-    let exprs = match entry {
-        Entry::Elem(expr) | Entry::Spread(expr) => [Some(expr), None],
-        Entry::DynProperty(key, value) => [Some(key), Some(value)],
-        Entry::Property(prop) => [prop.value.as_ref(), None],
-        Entry::ForGenerator(generator) => [Some(&generator.collection), None],
-        Entry::WhenGenerator(generator) => [Some(&generator.condition), None],
-        _ => [None, None],
-    };
-    let awaiting = awaiting.iter().cloned().collect();
-    exprs
-        .into_iter()
-        .flatten()
-        .any(|expr| receiver_reads_non_const(expr, &awaiting, false).is_some())
 }
 
 pub(super) fn entry_mentions_this(entry: &Entry) -> bool {
     entries_mention(std::slice::from_ref(entry), "this")
 }
 
+/// Whether the entry at `index` reads `this` before the last entry of the body
+/// that may write a key.
 fn awaits_later_key(entries: &[Entry], index: usize, last_key: Option<usize>) -> bool {
     last_key.is_some_and(|last| index < last) && entry_mentions_this(&entries[index])
 }

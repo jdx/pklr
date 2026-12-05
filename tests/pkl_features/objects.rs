@@ -10277,3 +10277,24 @@ fn a_listing_element_function_of_another_object_keeps_its_this() {
     assert_eq!(out["y"], 1);
     assert_eq!(out["z"], 5);
 }
+
+#[test]
+fn a_generator_body_waits_for_a_waiting_property_read_through_this() {
+    // Verified against pkl 0.33.1.
+    for (body, read, expected) in [
+        ("when (true) { this.a + 1 }", "o[0]", 2),
+        ("for (i in List(1, 2)) { this.a + i }", "o[1]", 3),
+        ("when (true) { b = this.a + 1 }", "o.b", 2),
+        (
+            "when (true) { when (true) { [\"z\"] = this.a } }",
+            "o[\"z\"]",
+            1,
+        ),
+    ] {
+        let src = format!(
+            "local o = new Dynamic {{ a = this[\"k\"]; [\"k\"] = 1; {body} }}\n\
+             x = {read}\n"
+        );
+        assert_eq!(eval(&src)["x"], expected, "{body}");
+    }
+}
