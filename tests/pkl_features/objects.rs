@@ -9650,3 +9650,28 @@ fn a_nested_element_waits_for_an_enclosing_generator_to_amend() {
         assert_eq!(eval(&src)["y"], 2, "{src}");
     }
 }
+
+#[test]
+fn a_mapping_lookup_reads_only_the_entries_it_reaches() {
+    // Verified against pkl 0.33.1.
+    let src = "local m = new Mapping { [\"a\"] = 1; [\"b\"] = throw(\"entry\") }\n\
+               y = m.containsValue(1)\n";
+    assert_eq!(eval(src)["y"], true);
+    let base = "local m = new Mapping { [\"a\"] = 1; [\"b\"] = throw(\"entry\") }\n";
+    for (read, reported) in [
+        ("m.containsValue(2)", "entry"),
+        ("m.fold(0, (acc, k, v) -> throw(\"operator\"))", "operator"),
+        ("m.fold(0, (acc, k, v) -> acc + v)", "entry"),
+    ] {
+        let message = eval_fails(&format!("{base}y = {read}\n"));
+        assert!(message.contains(reported), "{read}: {message}");
+    }
+}
+
+#[test]
+fn a_marked_quoted_alias_keeps_its_default() {
+    // Verified against pkl 0.33.1.
+    let src =
+        "typealias `Int<X>` = Dynamic\nclass Z { x: *`Int<X>`(true)|String }\ny = new Z {}.x\n";
+    assert_eq!(eval(src)["y"], serde_json::json!({}));
+}
