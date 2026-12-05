@@ -9901,3 +9901,73 @@ fn a_function_element_of_another_listing_keeps_its_own() {
     let result = eval(src);
     assert_eq!((&result["y"], &result["z"]), (&1.into(), &1.into()));
 }
+
+#[test]
+fn a_mapping_function_may_read_a_later_key() {
+    // Verified against pkl 0.33.1.
+    for (body, a) in [
+        (
+            "local q = this[\"k\"]; local f = () -> q; [\"k\"] = 5; [\"a\"] = f.apply()",
+            5,
+        ),
+        (
+            "local q = this[\"k\"]; local f = (x) -> q + x; [\"a\"] = f.apply(1); [\"k\"] = 5",
+            6,
+        ),
+        (
+            "local f = () -> this[\"k\"]; local x = f.apply(); [\"a\"] = x; [\"k\"] = 5",
+            5,
+        ),
+        (
+            "local f = () -> q; local g = () -> f.apply(); local q = this[\"k\"]; \
+             [\"a\"] = g.apply(); [\"k\"] = 5",
+            5,
+        ),
+        (
+            "local q = this[\"k\"]; when (true) { local f = () -> q; [\"a\"] = f.apply() }; \
+             [\"k\"] = 5",
+            5,
+        ),
+    ] {
+        let src = format!("y = new Mapping {{ {body} }}\n");
+        assert_eq!(
+            eval(&src)["y"],
+            serde_json::json!({"a": a, "k": 5}),
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn a_mapping_generator_body_reads_enclosing_late_locals() {
+    // Verified against pkl 0.33.1.
+    for (body, a) in [
+        (
+            "local q = this[\"k\"]; when (true) { [\"k\"] = 5; [\"a\"] = q }",
+            5,
+        ),
+        (
+            "local q = this[\"k\"]; for (i in List(1)) { [\"k\"] = 5; [\"a\"] = q + i }",
+            6,
+        ),
+        (
+            "local q = this[\"k\"]; when (true) { when (true) { [\"k\"] = 5; [\"a\"] = q } }",
+            5,
+        ),
+        (
+            "local q = this[\"k\"]; when (true) { local r = q + 1; [\"k\"] = 5; [\"a\"] = r }",
+            6,
+        ),
+        (
+            "local q = this[\"k\"]; for (q in List(1)) { [\"a\"] = q }; [\"k\"] = 5",
+            1,
+        ),
+    ] {
+        let src = format!("y = new Mapping {{ {body} }}\n");
+        assert_eq!(
+            eval(&src)["y"],
+            serde_json::json!({"a": a, "k": 5}),
+            "{src}"
+        );
+    }
+}

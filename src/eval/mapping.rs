@@ -970,6 +970,7 @@ impl Evaluator {
             inherited_default,
             &mut HashSet::default(),
             true,
+            None,
         )
     }
 
@@ -989,12 +990,25 @@ impl Evaluator {
         inherited_default: MappingInheritedDefault,
         defined_keys: &mut HashSet<Arc<str>>,
         bind_mapping_this: bool,
+        // For a generator body, the enclosing one, and which of its late
+        // locals no generator variable hides.
+        enclosing: Option<(&LateLocals<'_>, Vec<Name>)>,
     ) -> Result<()> {
+        let (outer, mut visible) = match enclosing {
+            Some((outer, visible)) => (Some(outer), visible),
+            None => (None, Vec::new()),
+        };
+        visible.retain(|name| {
+            !entries.iter().any(|entry| {
+                matches!(entry, Entry::Property(prop)
+                    if has_modifier(&prop.modifiers, Modifier::Local) && prop.name == *name)
+            })
+        });
         let mut entry_scope = scope.open_body();
         entry_scope.keeps_header |= super::entries::headers_name_a_member(entries);
         let mut deferred_lambdas: Vec<(Name, &crate::parser::Expr)> = Vec::new();
-        // Locals reading a key not written yet, which each entry reading one
-        // evaluates again.
+        // Locals reading a key not written yet, and functions reading `this`
+        // or one of those, which each entry reading one evaluates again.
         let mut late_locals: Vec<(Name, Expr)> = Vec::new();
         for entry in entries {
             match entry {
@@ -1014,7 +1028,7 @@ impl Evaluator {
                         Err(Error::Eval(message))
                             if bind_mapping_this
                                 && super::entries::missing_key(&message).is_some()
-                                && reads_late(value, &late_locals) =>
+                                && reads_late(value, &late_locals, &visible) =>
                         {
                             entry_scope.poison(prop.name.clone(), message);
                             late_locals.push((prop.name.clone(), value.clone()));
@@ -1029,6 +1043,9 @@ impl Evaluator {
                         // visibility, then re-bind after properties for late
                         // binding of overrides.
                         deferred_lambdas.push((prop.name.clone(), expr));
+                        if bind_mapping_this && reads_late(expr, &late_locals, &visible) {
+                            late_locals.push((prop.name.clone(), expr.clone()));
+                        }
                     }
                 }
                 Entry::Property(prop)
@@ -1055,6 +1072,21 @@ impl Evaluator {
                 _ => {}
             }
         }
+        // A function may also read a local declared after it.
+        loop {
+            let found = late_locals.len();
+            for (name, expr) in &deferred_lambdas {
+                if bind_mapping_this
+                    && !late_locals.iter().any(|(late, _)| late == name)
+                    && reads_late(expr, &late_locals, &visible)
+                {
+                    late_locals.push((name.clone(), (*expr).clone()));
+                }
+            }
+            if late_locals.len() == found {
+                break;
+            }
+        }
         for (name, expr) in deferred_lambdas {
             let val = self.eval_expr(expr, &entry_scope, depth)?;
             entry_scope.set(name, val);
@@ -1066,6 +1098,12 @@ impl Evaluator {
         let explicit_default_entries =
             find_default_body_entries(entries).or(inherited_default.entries);
 
+        let late = LateLocals {
+            scope: &entry_scope,
+            visible: &visible,
+            locals: &late_locals,
+            outer,
+        };
         let eval_entry = |ev: &mut Self,
                           entry: &crate::parser::Entry,
                           map: &mut ObjectMap,
@@ -1079,9 +1117,9 @@ impl Evaluator {
                     // their lexical `this`, and the cheap single-name probe
                     // keeps ordinary Mapping evaluation on its fast path.
                     let mapping_scope = (bind_mapping_this
-                        && (reads_late(key_expr, &late_locals)
-                            || reads_late(val_expr, &late_locals)))
-                    .then(|| ev.mapping_this_scope(&entry_scope, map, &late_locals, depth))
+                        && (reads_late(key_expr, &late_locals, &visible)
+                            || reads_late(val_expr, &late_locals, &visible)))
+                    .then(|| ev.mapping_this_scope(&late, map, depth))
                     .transpose()?;
                     let entry_scope = mapping_scope.as_ref().unwrap_or(&entry_scope);
                     let key_scope = &entry_scope.header_for(key_expr);
@@ -1566,8 +1604,8 @@ impl Evaluator {
                     }
                 }
                 Entry::ForGenerator(fgen) => {
-                    let refreshed = (bind_mapping_this && entry_reads_late(entry, &late_locals))
-                        .then(|| ev.mapping_this_scope(&entry_scope, map, &late_locals, depth))
+                    let refreshed = (bind_mapping_this && entry_reads_late(entry, &late))
+                        .then(|| ev.mapping_this_scope(&late, map, depth))
                         .transpose()?;
                     let entry_scope = refreshed.as_ref().unwrap_or(&entry_scope);
                     let collection = ev.eval_expr(
@@ -1584,6 +1622,10 @@ impl Evaluator {
                         let variables = std::iter::once((fgen.val_var.as_str(), v))
                             .chain(fgen.key_var.as_deref().map(|name| (name, k)));
                         entry_scope.open_generator(&mut iter_scope, variables);
+                        let mut passed = late.names();
+                        passed.retain(|name| {
+                            **name != *fgen.val_var && fgen.key_var.as_deref() != Some(&**name)
+                        });
                         ev.eval_mapping_body(
                             &fgen.body,
                             &iter_scope,
@@ -1597,12 +1639,13 @@ impl Evaluator {
                             },
                             defined_keys,
                             bind_mapping_this,
+                            Some((&late, passed)),
                         )?;
                     }
                 }
                 Entry::WhenGenerator(generator) => {
-                    let refreshed = (bind_mapping_this && entry_reads_late(entry, &late_locals))
-                        .then(|| ev.mapping_this_scope(&entry_scope, map, &late_locals, depth))
+                    let refreshed = (bind_mapping_this && entry_reads_late(entry, &late))
+                        .then(|| ev.mapping_this_scope(&late, map, depth))
                         .transpose()?;
                     let entry_scope = refreshed.as_ref().unwrap_or(&entry_scope);
                     let condition = ev.eval_expr(
@@ -1629,6 +1672,7 @@ impl Evaluator {
                             },
                             defined_keys,
                             bind_mapping_this,
+                            Some((&late, late.names())),
                         )?;
                     }
                 }
@@ -1699,7 +1743,7 @@ impl Evaluator {
                         | crate::parser::Entry::WhenGenerator(..)
                 )
                 && (index + 1 < entries.len() || !waiting.is_empty())
-                && entry_reads_late(entry, &late_locals);
+                && entry_reads_late(entry, &late);
             if !may_wait {
                 eval_entry(self, entry, map, defined_keys)?;
             } else if let Some(replaced) = attempt(self, entry, map, defined_keys)? {
@@ -1742,50 +1786,105 @@ impl Evaluator {
     }
 }
 
+/// The late locals a `Mapping` body's entries see: its own, and those of the
+/// bodies enclosing it that it does not hide.
+pub(super) struct LateLocals<'a> {
+    scope: &'a Scope,
+    visible: &'a [Name],
+    locals: &'a [(Name, Expr)],
+    outer: Option<&'a LateLocals<'a>>,
+}
+
+impl LateLocals<'_> {
+    fn names(&self) -> Vec<Name> {
+        let own = self.locals.iter().map(|(name, _)| name);
+        self.visible.iter().chain(own).cloned().collect()
+    }
+}
+
 /// Whether `expr` reads `this`, or a local waiting on what `this` gets.
-fn reads_late(expr: &Expr, late_locals: &[(Name, Expr)]) -> bool {
+fn reads_late(expr: &Expr, locals: &[(Name, Expr)], visible: &[Name]) -> bool {
     if mapping_entry_mentions_this(expr) {
         return true;
     }
-    if late_locals.is_empty() {
+    if locals.is_empty() && visible.is_empty() {
         return false;
     }
     let mut names = HashSet::default();
     collect_unshadowed_names(expr, &mut names);
-    late_locals.iter().any(|(name, _)| names.contains(name))
+    locals.iter().any(|(name, _)| names.contains(name))
+        || visible.iter().any(|name| names.contains(name))
 }
 
 /// `reads_late`, of a whole entry.
-fn entry_reads_late(entry: &Entry, late_locals: &[(Name, Expr)]) -> bool {
+fn entry_reads_late(entry: &Entry, late: &LateLocals<'_>) -> bool {
     super::entries::entry_mentions_this(entry)
-        || late_locals
+        || late
+            .locals
             .iter()
-            .any(|(name, _)| super::entries_mention(std::slice::from_ref(entry), name))
+            .map(|(name, _)| name)
+            .chain(late.visible)
+            .any(|name| super::entries_mention(std::slice::from_ref(entry), name))
+}
+
+/// A late local's value, or the error reading it raises.
+type LateValue = (Name, std::result::Result<Value, String>);
+
+fn bind_late(scope: &mut Scope, (name, value): &LateValue) {
+    match value {
+        Ok(value) => scope.declare(name, value.clone()),
+        Err(message) => scope.poison(name.clone(), message.clone()),
+    }
 }
 
 impl Evaluator {
     /// The scope of a `Mapping` body entry reading `this`: the entries in
-    /// `map` so far, and each of `late_locals` evaluated against them.
+    /// `map` so far, and each late local evaluated against them.
     fn mapping_this_scope(
         &mut self,
-        entry_scope: &Scope,
+        late: &LateLocals<'_>,
         map: &ObjectMap,
-        late_locals: &[(Name, Expr)],
         depth: usize,
     ) -> Result<Scope> {
-        let mut scope = entry_scope.clone();
+        Ok(self.late_scope(late, map, depth)?.0)
+    }
+
+    fn late_scope(
+        &mut self,
+        late: &LateLocals<'_>,
+        map: &ObjectMap,
+        depth: usize,
+    ) -> Result<(Scope, Vec<LateValue>)> {
+        let mut scope = late.scope.clone();
         scope.set(
             "this",
             Value::Object(Arc::new(map.clone()), Some(Arc::new(mapping_source()))),
         );
-        for (name, expr) in late_locals {
-            match self.eval_expr(expr, &scope, depth + 1) {
-                Ok(value) => scope.declare(name, value),
-                Err(Error::Eval(message)) => scope.poison(name.clone(), message),
-                Err(error) => return Err(error),
+        let mut values = Vec::new();
+        if let Some(outer) = late.outer {
+            values = self.late_scope(outer, map, depth)?.1;
+            values.retain(|(name, _)| late.visible.contains(name));
+            for value in &values {
+                bind_late(&mut scope, value);
             }
         }
-        Ok(scope)
+        // Functions again at the end: each may read a local declared after it.
+        let functions = late
+            .locals
+            .iter()
+            .filter(|(_, expr)| matches!(expr, Expr::Lambda(..)));
+        for (name, expr) in late.locals.iter().chain(functions) {
+            let value = match self.eval_expr(expr, &scope, depth + 1) {
+                Ok(value) => Ok(value),
+                Err(Error::Eval(message)) => Err(message),
+                Err(error) => return Err(error),
+            };
+            let value = (name.clone(), value);
+            bind_late(&mut scope, &value);
+            values.retain(|(known, _)| known != name);
+            values.push(value);
+        }
+        Ok((scope, values))
     }
 }
 
