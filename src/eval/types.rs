@@ -3017,15 +3017,17 @@ fn lacks_default(ty: &crate::parser::TypeExpr, scope: &Scope, seen: &mut Vec<Str
         lacks
     };
     match ty {
-        TypeExpr::Named(name) | TypeExpr::Constrained(name, _, BaseForm::Text) => named(name),
+        TypeExpr::Named(name)
+        | TypeExpr::Constrained(name, _, BaseForm::Text | BaseForm::Quoted) => named(name),
         TypeExpr::Generic(name, _) => named(name),
         // A union without a `*` alternative has no default, and neither has
         // one that marks a type without one.
         TypeExpr::Union(variants) => match variants.iter().find(|variant| is_default_type(variant))
         {
-            Some(TypeExpr::Named(name) | TypeExpr::Constrained(name, _, BaseForm::Text)) => {
-                named(name)
-            }
+            Some(
+                TypeExpr::Named(name)
+                | TypeExpr::Constrained(name, _, BaseForm::Text | BaseForm::Quoted),
+            ) => named(name),
             Some(_) => false,
             None => true,
         },

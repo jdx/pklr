@@ -1443,7 +1443,7 @@ impl Evaluator {
                 // amendment path, which preserves Listing-shaped entry bodies.
             } else {
                 let (inherited_scope, mut amendment_scope) =
-                    mapping_amendment_scopes(base_src.scope(), base_src.scope_declared(), scope);
+                    mapping_amendment_scopes(base_src, scope);
                 amendment_scope.set("super", base.clone());
                 let mut receiver_entries = base_map
                     .keys()
@@ -1577,7 +1577,7 @@ impl Evaluator {
                 || (base_src.kind == ObjectKind::Mapping && has_mapping_default)
             {
                 let (inherited_scope, mut amendment_scope) =
-                    mapping_amendment_scopes(base_src.scope(), base_src.scope_declared(), scope);
+                    mapping_amendment_scopes(base_src, scope);
                 amendment_scope.set("super", base.clone());
                 let mut receiver_entries = base_map
                     .keys()
