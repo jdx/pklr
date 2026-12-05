@@ -10000,3 +10000,23 @@ fn a_mapping_local_reads_the_mapping_as_this() {
     let src = "y = new Mapping { [\"b\"] = 1; local x = this[\"b\"]; [\"a\"] = x }\n";
     assert_eq!(eval(src)["y"], serde_json::json!({"b": 1, "a": 1}));
 }
+
+#[test]
+fn a_waiting_generator_holds_back_every_key_it_replaces() {
+    // Verified against pkl 0.33.1.
+    let src = "local base = new Mapping<String, Int> { [\"a\"] = 10; [\"b\"] = 20 }\n\
+               y = (base) { when (true) { [\"a\"] = this[\"k\"]; [\"b\"] = this[\"k\"] }; \
+               [\"x\"] = this[\"a\"]; [\"z\"] = this[\"b\"]; [\"k\"] = 5 }\n";
+    assert_eq!(
+        eval(src)["y"],
+        serde_json::json!({"a": 5, "b": 5, "x": 5, "z": 5, "k": 5})
+    );
+}
+
+#[test]
+fn an_alias_of_a_mapping_function_reads_a_later_key() {
+    // Verified against pkl 0.33.1.
+    let src = "y = new Mapping { local q = this[\"k\"]; local f = () -> q; local g = f; \
+               [\"a\"] = g.apply(); [\"k\"] = 5 }\n";
+    assert_eq!(eval(src)["y"], serde_json::json!({"a": 5, "k": 5}));
+}
