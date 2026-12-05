@@ -817,7 +817,8 @@ impl Evaluator {
             // rollback arm below cannot be taken.
             let last_key =
                 *last_key.get_or_insert_with(|| entries.iter().rposition(entry_may_write_key));
-            st.awaits_key = awaits_later_key(entries, entry_index, last_key);
+            st.awaits_key = awaits_later_key(entries, entry_index, last_key)
+                || awaits_waiting_key(entries, entry_index, &failed_entries);
             st.awaits_member = reads_awaiting(entry, &st.awaiting);
             let rollback = (!st.failed_locals.is_empty() || st.awaits_key || st.awaits_member)
                 .then(|| st.clone());
@@ -866,7 +867,7 @@ impl Evaluator {
         st.shadow = None;
         // A property and an entry waiting for a member may each need the other,
         // so both are retried until neither recovers.
-        if !st.awaiting.is_empty() && deferred_elements.is_empty() {
+        if !st.awaiting.is_empty() {
             while !st.failed_properties.is_empty() {
                 let properties = self.retry_properties_once(&cx, &mut st)?;
                 let entries = self.retry_entries_once(&cx, &mut st, &mut failed_entries)?;
@@ -2360,11 +2361,11 @@ impl Evaluator {
                 Arc::make_mut(&mut st.child_scope.poisoned).shift_remove(&*prop.name);
             }
             st.awaits_key = !st.retries_done
-                && awaits_later_key(
+                && (awaits_later_key(
                     cx.entries,
                     entry_index,
                     cx.entries.iter().rposition(entry_may_write_key),
-                );
+                ) || awaits_waiting_key(cx.entries, entry_index, failed_entries));
             st.awaits_member = !st.retries_done && reads_awaiting(entry, &st.awaiting);
             let result = self.eval_output_entry(cx, st, entry_index, entry);
             st.awaits_key = false;
@@ -2816,6 +2817,14 @@ pub(super) fn entry_mentions_this(entry: &Entry) -> bool {
 
 fn awaits_later_key(entries: &[Entry], index: usize, last_key: Option<usize>) -> bool {
     last_key.is_some_and(|last| index < last) && entry_mentions_this(&entries[index])
+}
+
+/// Whether the entry at `index` reads through `this` while another that may
+/// write a key is still waiting.
+fn awaits_waiting_key(entries: &[Entry], index: usize, waiting: &[FailedEntry]) -> bool {
+    waiting.iter().any(|other| {
+        !other.done && other.index != index && entry_may_write_key(&entries[other.index])
+    }) && entry_mentions_this(&entries[index])
 }
 
 pub(super) fn missing_key(message: &str) -> Option<&str> {

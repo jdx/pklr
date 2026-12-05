@@ -9878,7 +9878,14 @@ fn a_mapping_value_replacing_an_inherited_entry_cannot_read_it() {
             let src = format!(
                 "local base = new Mapping{ty} {{ [\"a\"] = 10 }}\ny = (base) {{ {amendment} }}\n"
             );
-            eval_fails(&src);
+            // An untyped `Mapping` is amended elsewhere, and reports the key.
+            let reported = if ty.is_empty() {
+                "Cannot find key"
+            } else {
+                "stack overflow"
+            };
+            let message = eval_fails(&src);
+            assert!(message.contains(reported), "{src}: {message}");
         }
     }
 }
@@ -10013,4 +10020,68 @@ fn a_mapping_answers_its_lookups() {
                y = m.fold(0, (n, k, v) -> n + v)\nz = m.containsValue(2)\n";
     let result = eval(src);
     assert_eq!((&result["y"], &result["z"]), (&3.into(), &true.into()));
+}
+
+#[test]
+fn a_dynamic_member_waits_for_an_entry_that_is_still_waiting() {
+    // Verified against pkl 0.33.1.
+    let src =
+        "y = new Dynamic { marker = 0; [\"x\"] = this[\"y\"]; [\"y\"] = 1; z = this[\"x\"] }\n";
+    assert_eq!(
+        eval(src)["y"],
+        serde_json::json!({"marker": 0, "x": 1, "y": 1, "z": 1})
+    );
+    let never = "y = new Dynamic { marker = 0; [\"x\"] = this[\"y\"]; z = this[\"x\"] }\nw = y.z\n";
+    assert!(eval_fails(never).contains("Cannot find key"));
+}
+
+#[test]
+fn waiting_members_and_entries_recover_beside_a_waiting_element() {
+    // Verified against pkl 0.33.1.
+    let src = "local o = new Dynamic { a = this[\"k\"]; b = c; c = a; [\"k\"] = 1; \
+               when (true) { d + 1 }; d = 9 }\ny = List(o.a, o.b, o.c, o[0], o.d)\n";
+    assert_eq!(eval(src)["y"], serde_json::json!([1, 1, 1, 10, 9]));
+}
+
+#[test]
+fn a_listing_body_defines_an_index_once() {
+    // Verified against pkl 0.33.1.
+    for body in [
+        "when (true) { [0] = 1 }; [0] = 2",
+        "for (i in List(1, 2)) { [0] = i }",
+        "for (i in List(0, 1)) { when (i == 0) { [0] = this[1] } else { [0] = 9 } }; 5",
+    ] {
+        let src = format!("local base = new Listing {{ 0 }}\ny = (base) {{ {body} }}\n");
+        assert!(
+            eval_fails(&src).contains("Duplicate definition of member `0`."),
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn a_waiting_mapping_entry_keeps_its_key() {
+    // Verified against pkl 0.33.1.
+    let src =
+        "y = new Mapping { [\"a\"] = this[\"b\"]; [\"empty\"] = this.isEmpty; [\"b\"] = 1 }\n";
+    assert_eq!(
+        eval(src)["y"],
+        serde_json::json!({"a": 1, "empty": false, "b": 1})
+    );
+}
+
+#[test]
+fn an_earlier_entry_reads_the_replacement_of_an_inherited_one() {
+    // Verified against pkl 0.33.1.
+    for ty in ["", "<String, Int>"] {
+        let src = format!(
+            "local base = new Mapping{ty} {{ [\"a\"] = 1 }}\n\
+             y = (base) {{ [\"b\"] = this[\"a\"]; [\"a\"] = 2 }}\n"
+        );
+        assert_eq!(
+            eval(&src)["y"],
+            serde_json::json!({"a": 2, "b": 2}),
+            "{src}"
+        );
+    }
 }
