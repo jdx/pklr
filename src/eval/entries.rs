@@ -838,6 +838,14 @@ impl Evaluator {
                         && (awaited || awaited_member)
                     {
                         st.awaiting.push(prop.name.clone());
+                        // Until it binds, a read of it waits too, instead of
+                        // finding an enclosing or inherited member.
+                        if cx.binds_declared(&prop.name) {
+                            st.child_scope
+                                .declare_poisoned(prop.name.clone(), message.clone());
+                        } else {
+                            st.child_scope.poison(prop.name.clone(), message.clone());
+                        }
                     }
                     failed_entries.push(FailedEntry {
                         index: entry_index,
@@ -855,6 +863,17 @@ impl Evaluator {
             }
         }
         st.shadow = None;
+        // A property and an entry waiting for a member may each need the other,
+        // so both are retried until neither recovers.
+        if !st.awaiting.is_empty() && deferred_elements.is_empty() {
+            while !st.failed_properties.is_empty() {
+                let properties = self.retry_properties_once(&cx, &mut st)?;
+                let entries = self.retry_entries_once(&cx, &mut st, &mut failed_entries)?;
+                if !(properties || entries) {
+                    break;
+                }
+            }
+        }
         // Revisit only the ordinary value properties deferred because they
         // read a still-pending local. Once no deferred property recovers, the
         // first current error is the one Pkl surfaces.
@@ -2077,54 +2096,53 @@ impl Evaluator {
     /// Evaluate again the value properties deferred because they read a
     /// still-pending local. Once no deferred property recovers, the first
     /// current error is the one Pkl surfaces.
+    /// Evaluate each deferred property again. Returns whether any bound.
+    fn retry_properties_once(&mut self, cx: &BodyContext, st: &mut BodyState) -> Result<bool> {
+        let mut retrying = std::mem::take(&mut st.failed_properties);
+        let mut recovered_property = false;
+        for (entry_index, _) in retrying.drain(..) {
+            let Entry::Property(prop) = &cx.entries[entry_index] else {
+                unreachable!("only properties are deferred");
+            };
+            let active_scope = scope_for_object_entry(
+                entry_index,
+                &st.child_scope,
+                cx.entry_scopes,
+                &cx.entry_owners,
+                cx.own_body_scope(),
+            );
+            let deferred_before = self.unresolved_deferred;
+            let evaluated = self.eval_property(prop, &active_scope, cx.depth);
+            let evaluated = match evaluated {
+                Ok(_)
+                    if !self.defer_unresolved_names
+                        && self.unresolved_deferred != deferred_before =>
+                {
+                    Err(Error::Eval(self.last_unresolved.clone()))
+                }
+                other => other,
+            };
+            match evaluated {
+                Ok(value) => {
+                    drop(active_scope);
+                    if let Some(value) = value {
+                        self.bind_object_property_value(cx, st, prop, value, entry_index, true)?;
+                    }
+                    recovered_property = true;
+                }
+                Err(Error::Eval(message)) => {
+                    drop(active_scope);
+                    st.failed_properties.push((entry_index, message));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(recovered_property)
+    }
+
     fn retry_failed_properties(&mut self, cx: &BodyContext, st: &mut BodyState) -> Result<()> {
         while !st.failed_properties.is_empty() {
-            let mut retrying = std::mem::take(&mut st.failed_properties);
-            let mut recovered_property = false;
-            for (entry_index, _) in retrying.drain(..) {
-                let Entry::Property(prop) = &cx.entries[entry_index] else {
-                    unreachable!("only properties are deferred");
-                };
-                let active_scope = scope_for_object_entry(
-                    entry_index,
-                    &st.child_scope,
-                    cx.entry_scopes,
-                    &cx.entry_owners,
-                    cx.own_body_scope(),
-                );
-                let deferred_before = self.unresolved_deferred;
-                let evaluated = self.eval_property(prop, &active_scope, cx.depth);
-                let evaluated = match evaluated {
-                    Ok(_)
-                        if !self.defer_unresolved_names
-                            && self.unresolved_deferred != deferred_before =>
-                    {
-                        Err(Error::Eval(self.last_unresolved.clone()))
-                    }
-                    other => other,
-                };
-                match evaluated {
-                    Ok(value) => {
-                        drop(active_scope);
-                        if let Some(value) = value {
-                            self.bind_object_property_value(
-                                cx,
-                                st,
-                                prop,
-                                value,
-                                entry_index,
-                                true,
-                            )?;
-                        }
-                        recovered_property = true;
-                    }
-                    Err(Error::Eval(message)) => {
-                        drop(active_scope);
-                        st.failed_properties.push((entry_index, message));
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
+            let recovered_property = self.retry_properties_once(cx, st)?;
             if !recovered_property {
                 // A bare name that still does not resolve is a failed member
                 // once the retries have run out.
@@ -2315,6 +2333,54 @@ impl Evaluator {
             .insert(prop.name.clone(), PoisonedMember { message, rendered });
     }
 
+    /// Evaluate each failed entry again, dropping those that recover. Returns
+    /// whether any did.
+    fn retry_entries_once<'a>(
+        &mut self,
+        cx: &BodyContext<'a, '_>,
+        st: &mut BodyState<'a>,
+        failed_entries: &mut Vec<FailedEntry>,
+    ) -> Result<bool> {
+        let mut recovered_entry = false;
+        for at in 0..failed_entries.len() {
+            let entry_index = failed_entries[at].index;
+            let entry = &cx.entries[entry_index];
+            let before = st.clone();
+            // Its own member is not poisoned while it is evaluated.
+            if let Entry::Property(prop) = entry
+                && st.awaiting.contains(&prop.name)
+                && st.child_scope.poisoned.contains_key(&*prop.name)
+            {
+                Arc::make_mut(&mut st.child_scope.poisoned).shift_remove(&*prop.name);
+            }
+            st.awaits_key = !st.retries_done
+                && awaits_later_key(
+                    cx.entries,
+                    entry_index,
+                    cx.entries.iter().rposition(entry_may_write_key),
+                );
+            st.awaits_member = !st.retries_done && reads_awaiting(entry, &st.awaiting);
+            let result = self.eval_output_entry(cx, st, entry_index, entry);
+            st.awaits_key = false;
+            st.awaits_member = false;
+            match result {
+                Ok(()) => {
+                    recovered_entry = true;
+                    failed_entries[at].done = true;
+                    restore_places(cx.entries, st, &before, failed_entries, at);
+                    restore_this_order(cx, st, &before);
+                }
+                Err(Error::Eval(message)) => {
+                    *st = before;
+                    failed_entries[at].message = message;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        failed_entries.retain(|failed| !failed.done);
+        Ok(recovered_entry)
+    }
+
     /// Evaluate again the non-property output entries that failed while a
     /// local was pending, restoring the body's state after each that fails
     /// again. Once none recovers, the first current error is the one Pkl
@@ -2326,36 +2392,7 @@ impl Evaluator {
         mut failed_entries: Vec<FailedEntry>,
     ) -> Result<()> {
         while !failed_entries.is_empty() {
-            let mut recovered_entry = false;
-            for at in 0..failed_entries.len() {
-                let entry_index = failed_entries[at].index;
-                let entry = &cx.entries[entry_index];
-                let before = st.clone();
-                st.awaits_key = !st.retries_done
-                    && awaits_later_key(
-                        cx.entries,
-                        entry_index,
-                        cx.entries.iter().rposition(entry_may_write_key),
-                    );
-                st.awaits_member = !st.retries_done && reads_awaiting(entry, &st.awaiting);
-                let result = self.eval_output_entry(cx, st, entry_index, entry);
-                st.awaits_key = false;
-                st.awaits_member = false;
-                match result {
-                    Ok(()) => {
-                        recovered_entry = true;
-                        failed_entries[at].done = true;
-                        restore_places(cx.entries, st, &before, &mut failed_entries, at);
-                        restore_this_order(cx, st, &before);
-                    }
-                    Err(Error::Eval(message)) => {
-                        *st = before;
-                        failed_entries[at].message = message;
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            failed_entries.retain(|failed| !failed.done);
+            let recovered_entry = self.retry_entries_once(cx, st, &mut failed_entries)?;
             if !recovered_entry {
                 // What still waits for a `local` never gets it, so an element
                 // or entry keeps its failure.

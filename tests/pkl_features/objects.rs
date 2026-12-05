@@ -9682,14 +9682,13 @@ fn emptiness_checks_read_no_values() {
 #[test]
 fn a_waiting_generated_element_waits_with_the_enclosing_body() {
     // Verified against pkl 0.33.1.
-    for body in [
-        "this[2]; when (true) { this[0] }; 5",
-        "this[2]; for (i in List(0)) { this[i] }; 5",
-        "when (true) { this[1] }; 5",
+    for (body, length) in [
+        ("this[2]; when (true) { this[0] }; 5", 3),
+        ("this[2]; for (i in List(0)) { this[i] }; 5", 3),
+        ("when (true) { this[1] }; 5", 2),
     ] {
         let src = format!("y = new Listing {{ {body} }}\n");
-        let y = eval(&src)["y"].clone();
-        assert!(y.as_array().unwrap().iter().all(|v| v == 5), "{src}: {y}");
+        assert_eq!(eval(&src)["y"], serde_json::json!(vec![5; length]), "{src}");
     }
 }
 
@@ -9714,16 +9713,15 @@ fn a_skipped_branch_local_does_not_fail_on_a_missing_property() {
 #[test]
 fn a_generated_element_reads_what_a_later_entry_replaces() {
     // Verified against pkl 0.33.1.
-    for body in [
-        "when (true) { this[0] }; [0] = 9",
-        "when (true) { this[0] }; [0] = 9; this[0]",
-        "for (i in List(0)) { this[i] }; [0] = 9",
-        "when (true) { this[0] }; when (true) { [0] = 9 }",
-        "this[0]; for (i in List(0)) { [i] = 9 }",
+    for (body, length) in [
+        ("when (true) { this[0] }; [0] = 9", 2),
+        ("when (true) { this[0] }; [0] = 9; this[0]", 3),
+        ("for (i in List(0)) { this[i] }; [0] = 9", 2),
+        ("when (true) { this[0] }; when (true) { [0] = 9 }", 2),
+        ("this[0]; for (i in List(0)) { [i] = 9 }", 2),
     ] {
         let src = format!("local base = new Listing {{ 0 }}\ny = (base) {{ {body} }}\n");
-        let y = eval(&src)["y"].clone();
-        assert!(y.as_array().unwrap().iter().all(|v| v == 9), "{src}: {y}");
+        assert_eq!(eval(&src)["y"], serde_json::json!(vec![9; length]), "{src}");
     }
 }
 
@@ -9839,4 +9837,48 @@ fn a_function_element_of_another_listing_keeps_its_own() {
                y = b[0].apply()\nz = b[1].apply()\n";
     let result = eval(src);
     assert_eq!((&result["y"], &result["z"]), (&1.into(), &1.into()));
+}
+
+#[test]
+fn a_reader_of_a_waiting_member_waits_with_it() {
+    // Verified against pkl 0.33.1.
+    for (body, b) in [
+        ("a = this[\"k\"]; b = a + 1; [\"k\"] = 1", 2),
+        ("a = this[\"k\"]; b = this.a + 1; [\"k\"] = 1", 2),
+        ("a = this[\"k\"]; b = c; c = a; [\"k\"] = 1", 1),
+        ("a = this[\"k\"]; b = c; c = d; d = a; [\"k\"] = 1", 1),
+    ] {
+        let src = format!("local a = 10\ny = new Dynamic {{ {body} }}\n");
+        let y = eval(&src)["y"].clone();
+        assert_eq!((&y["a"], &y["b"]), (&1.into(), &b.into()), "{src}");
+    }
+}
+
+#[test]
+fn an_amended_listing_function_recurses_through_the_final_elements() {
+    // Verified against pkl 0.33.1.
+    let src = "local base = new Listing {\n  (n) -> if (n == 0) this[1] else this[0].apply(n - 1)\n  5\n}\n\
+               local l = (base) { [1] = 9 }\nlocal m = (l) { [1] = 7; 3 }\n\
+               y = m[0].apply(30)\nz = l[0].apply(30)\nu = base[0].apply(30)\n";
+    let result = eval(src);
+    assert_eq!(
+        (&result["y"], &result["z"], &result["u"]),
+        (&7.into(), &9.into(), &5.into())
+    );
+}
+
+#[test]
+fn a_mapping_value_replacing_an_inherited_entry_cannot_read_it() {
+    // Verified against pkl 0.33.1.
+    for amendment in [
+        "[\"a\"] = this[\"a\"] + 1",
+        "[\"a\"] = this[\"b\"] + this[\"a\"]; [\"b\"] = 2",
+    ] {
+        for ty in ["", "<String, Int>"] {
+            let src = format!(
+                "local base = new Mapping{ty} {{ [\"a\"] = 10 }}\ny = (base) {{ {amendment} }}\n"
+            );
+            eval_fails(&src);
+        }
+    }
 }

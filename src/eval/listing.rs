@@ -207,6 +207,10 @@ impl Evaluator {
         };
         if let Some(this) = final_this {
             listing_scope.set("this", this);
+            // Marks the functions a replay makes (see `relink_functions`).
+            if let Some(marker @ Value::List(_)) = scope.get(LISTING_REPLAY) {
+                listing_scope.set(LISTING_FUNCTIONS, marker.clone());
+            }
         }
         // `this` has the kind of the body being built (a Dynamic's `super`
         // is a Dynamic list).
@@ -482,8 +486,7 @@ impl Evaluator {
         if functions.is_empty() {
             return Ok(());
         }
-        static LISTINGS: AtomicI64 = AtomicI64::new(0);
-        let listing = LISTINGS.fetch_add(1, Ordering::Relaxed);
+        let listing = next_listing();
         let positions = std::iter::once(listing)
             .chain(functions.iter().map(|(position, ..)| *position as i64))
             .map(Value::Int)
@@ -782,6 +785,10 @@ impl Evaluator {
         depth: usize,
     ) -> Result<Vec<Value>> {
         let mut final_items: Option<Vec<Value>> = None;
+        let marker = Value::List(ListValue::new(
+            ListKind::List,
+            vec![Value::Int(next_listing())],
+        ));
         // Elements that read `this` read the previous pass's result, so
         // repeat until they settle (each pass fixes at least one more).
         // A chain of `this[i]` reads is at most as long as the final list, so
@@ -807,7 +814,7 @@ impl Evaluator {
                     .with_elem_class(elem_class.cloned())
                     .with_layers(parent_layers);
                 scope.set("super", Value::List(super_list));
-                scope.set(LISTING_REPLAY, Value::Null);
+                scope.set(LISTING_REPLAY, marker.clone());
                 scope.receiver_entries = Some(layer.entries.clone());
                 scope.receiver_list_base = Some(items.len());
                 scope.set(
@@ -857,7 +864,45 @@ impl Evaluator {
                 break;
             }
         }
-        Ok(final_items.unwrap_or_default())
+        let mut items = final_items.unwrap_or_default();
+        relink_functions(&mut items, &marker, kind);
+        Ok(items)
+    }
+}
+
+/// A number naming a listing whose function elements are linked.
+fn next_listing() -> i64 {
+    static LISTINGS: AtomicI64 = AtomicI64::new(0);
+    LISTINGS.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Makes the functions a replay marked see the final elements, however deep
+/// they call one another: each has read the pass before's.
+fn relink_functions(items: &mut [Value], marker: &Value, kind: ListKind) {
+    let marked = |item: &Value| matches!(item, Value::Lambda(_, _, env) if env.get(LISTING_FUNCTIONS) == Some(marker));
+    let marked = (0..items.len())
+        .filter(|&at| marked(&items[at]))
+        .collect::<Vec<_>>();
+    let Value::List(id) = marker else { return };
+    if marked.is_empty() {
+        return;
+    }
+    let positions = id
+        .iter()
+        .cloned()
+        .chain(marked.iter().map(|&at| Value::Int(at as i64)))
+        .collect::<Vec<_>>();
+    let positions = Value::List(ListValue::new(ListKind::List, positions));
+    // Twice: the `this` of the second holds ones that carry the positions.
+    for _ in 0..2 {
+        let this = Value::List(ListValue::new(kind, items.to_vec()));
+        for &at in &marked {
+            if let Value::Lambda(_, _, env) = &mut items[at] {
+                let env = Arc::make_mut(env);
+                env.insert("this".into(), this.clone());
+                env.insert(LISTING_FUNCTIONS.into(), positions.clone());
+            }
+        }
     }
 }
 
