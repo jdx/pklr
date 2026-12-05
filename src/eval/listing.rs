@@ -241,7 +241,7 @@ impl Evaluator {
         // A generator body's enclosing one may still add what an element reads.
         let may_add = enclosing.is_some() || entries_may_add(entries);
         // Elements that are functions reading `this`.
-        let mut functions: Vec<ThisFunction> = Vec::new();
+        let mut functions: Vec<usize> = Vec::new();
         let outer_replaced = enclosing.as_ref().map_or(&[][..], |outer| outer.replaced);
         // The elements this body replaces, by the entry that does: until it
         // has, `this` does not have them.
@@ -329,9 +329,8 @@ impl Evaluator {
                         ));
                         items.push(Value::Failed(PENDING_ELEMENT.into()));
                     } else {
-                        if reads_this && let Some(aliases) = function_of_this(&element, &elem_scope)
-                        {
-                            functions.push((items.len(), aliases));
+                        if reads_this && is_function_of_this(&element, &elem_scope) {
+                            functions.push(items.len());
                         }
                         items.push(self.defer_listing_element(element)?)
                     }
@@ -392,9 +391,8 @@ impl Evaluator {
                             items[index] = Value::Failed(PENDING_ELEMENT.into());
                             continue;
                         }
-                        if reads_this && let Some(aliases) = function_of_this(&element, &elem_scope)
-                        {
-                            functions.push((index, aliases));
+                        if reads_this && is_function_of_this(&element, &elem_scope) {
+                            functions.push(index);
                         }
                         element
                     };
@@ -495,8 +493,8 @@ impl Evaluator {
                 if is_pending_element(&element, false) {
                     waiting.push((position, expr, forget_this(elem_scope)));
                 } else {
-                    if let Some(aliases) = function_of_this(&element, &elem_scope) {
-                        functions.push((position, aliases));
+                    if is_function_of_this(&element, &elem_scope) {
+                        functions.push(position);
                     }
                     items[position] = self.defer_listing_element(element)?;
                     recovered = true;
@@ -511,7 +509,7 @@ impl Evaluator {
 /// Makes the function elements at `functions` see `this` as `items` now are.
 /// Only what they captured changes: the expressions that made them do not run
 /// again.
-fn bind_functions(functions: &[ThisFunction], items: &mut [Value], this_kind: ListKind) {
+fn bind_functions(functions: &[usize], items: &mut [Value], this_kind: ListKind) {
     if functions.is_empty() {
         return;
     }
@@ -521,12 +519,12 @@ fn bind_functions(functions: &[ThisFunction], items: &mut [Value], this_kind: Li
         ListKind::List,
         vec![Value::Int(next_listing())],
     ));
-    for &(position, _) in functions {
+    for &position in functions {
         if let Value::Lambda(_, _, env) = &mut items[position] {
             Arc::make_mut(env).insert(LISTING_FUNCTIONS.into(), marker.clone());
         }
     }
-    relink_functions(items, &marker, this_kind, functions);
+    relink_functions(items, &marker, this_kind);
 }
 
 /// The scope binding of a listing's `default`: a `Lambda`, or `Null`.
@@ -563,7 +561,7 @@ struct Enclosing<'a> {
     /// Elements that wait, which the outermost body evaluates.
     waiting: &'a mut Vec<(usize, Expr, Scope)>,
     /// Functions reading `this`, which the outermost body makes again.
-    functions: &'a mut Vec<ThisFunction>,
+    functions: &'a mut Vec<usize>,
     /// The indexes that entries after the generator replace.
     replaced: &'a [usize],
     /// The indexes the whole body has defined so far.
@@ -603,27 +601,33 @@ fn generates_replacement(entry: &Entry) -> bool {
     }
 }
 
-/// A function element that captured the listing being built: its position, and
-/// the names besides `this` that it captured the listing under.
-type ThisFunction = (usize, Vec<Name>);
-
-/// If `element`, made in `scope`, is a function that captured the `this` the
-/// scope holds (the listing being built, not another object), the other names
-/// it captured that listing under.
-fn function_of_this(element: &Result<Value>, scope: &Scope) -> Option<Vec<Name>> {
+/// Whether `element`, made in `scope`, is a function that captured the `this`
+/// the scope holds: the listing being built, not another object.
+fn is_function_of_this(element: &Result<Value>, scope: &Scope) -> bool {
     let (Ok(Value::Lambda(_, _, env)), Some(Value::List(this))) = (element, scope.get("this"))
     else {
-        return None;
+        return false;
     };
-    let shares = |value: &Value| matches!(value, Value::List(list) if list.shares_items(this));
-    if !env.get("this").is_some_and(shares) {
-        return None;
-    }
-    let aliases = env
+    matches!(env.get("this"), Some(Value::List(captured)) if captured.shares_items(this))
+}
+
+/// Records in `captured` the names besides `this` that it binds that listing
+/// under, such as `t` of `let (t = this)`, before `this` is given a new one.
+fn record_aliases(captured: &mut ScopeMap) {
+    let Some(Value::List(this)) = captured.get("this") else {
+        return;
+    };
+    let aliases = captured
         .iter()
-        .filter(|(name, value)| &***name != "this" && shares(value))
-        .map(|(name, _)| name.clone());
-    Some(aliases.collect())
+        .filter(|(name, value)| {
+            &***name != "this" && matches!(value, Value::List(list) if list.shares_items(this))
+        })
+        .map(|(name, _)| Value::String((&**name).into()))
+        .collect::<Vec<_>>();
+    if !aliases.is_empty() {
+        let aliases = Value::List(ListValue::new(ListKind::List, aliases));
+        captured.insert(LISTING_ALIASES.into(), aliases);
+    }
 }
 
 /// The scope element `expr` of a body in `listing_scope` is tried again in. It
@@ -921,7 +925,7 @@ impl Evaluator {
             }
         }
         let mut items = final_items.unwrap_or_default();
-        relink_functions(&mut items, &marker, kind, &[]);
+        relink_functions(&mut items, &marker, kind);
         Ok(items)
     }
 }
@@ -940,7 +944,7 @@ fn next_listing() -> i64 {
 
 /// Makes the functions a replay marked see the final elements, however deep
 /// they call one another: each has read the pass before's.
-fn relink_functions(items: &mut [Value], marker: &Value, kind: ListKind, aliased: &[ThisFunction]) {
+fn relink_functions(items: &mut [Value], marker: &Value, kind: ListKind) {
     let marked = |item: &Value| matches!(item, Value::Lambda(_, _, env) if env.get(LISTING_FUNCTIONS) == Some(marker));
     let marked = (0..items.len())
         .filter(|&at| marked(&items[at]))
@@ -955,18 +959,18 @@ fn relink_functions(items: &mut [Value], marker: &Value, kind: ListKind, aliased
         .chain(marked.iter().map(|&at| Value::Int(at as i64)))
         .collect::<Vec<_>>();
     let positions = Value::List(ListValue::new(ListKind::List, positions));
+    for &at in &marked {
+        if let Value::Lambda(_, _, env) = &mut items[at] {
+            record_aliases(Arc::make_mut(env));
+        }
+    }
     // Twice: the `this` of the second holds ones that carry the positions.
     for _ in 0..2 {
         let this = Value::List(ListValue::new(kind, items.to_vec()));
         for &at in &marked {
             if let Value::Lambda(_, _, env) = &mut items[at] {
                 let env = Arc::make_mut(env);
-                env.insert("this".into(), this.clone());
-                for (_, aliases) in aliased.iter().filter(|(position, _)| *position == at) {
-                    for alias in aliases {
-                        env.insert(alias.clone(), this.clone());
-                    }
-                }
+                set_listing_this(env, &this);
                 env.insert(LISTING_FUNCTIONS.into(), positions.clone());
             }
         }
