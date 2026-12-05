@@ -115,8 +115,7 @@ impl Evaluator {
                 };
                 let mut found = false;
                 for value in map.values() {
-                    self.raise_deep_failed(value)?;
-                    if values_eq(value, wanted) {
+                    if self.raise_compared_failures(value, wanted)? && values_eq(value, wanted) {
                         found = true;
                         break;
                     }
