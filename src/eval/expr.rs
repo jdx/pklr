@@ -155,11 +155,14 @@ impl Evaluator {
                 }
                 // The captured `this` lacks its failed members, whose errors
                 // the scope holds.
+                // A function element reaches the listing again when called,
+                // also through a name it captured it under.
+                if let Some(positions) = scope.get(LISTING_FUNCTIONS)
+                    && (names.contains("this") || captures_this_under_a_name(&captured))
+                {
+                    captured.insert(nm(LISTING_FUNCTIONS), positions.clone());
+                }
                 if names.contains("this") {
-                    // A function element reaches the listing again when called.
-                    if let Some(positions) = scope.get(LISTING_FUNCTIONS) {
-                        captured.insert(nm(LISTING_FUNCTIONS), positions.clone());
-                    }
                     // A `this` that is a value under a constraint stays complete.
                     if let Some(value) = scope.get(CONSTRAINED_VALUE) {
                         captured.insert(nm(CONSTRAINED_VALUE), value.clone());
@@ -1710,4 +1713,14 @@ fn failed_this_member(base: &Expr, object: &Value, field: &str, scope: &Scope) -
 #[inline(never)]
 fn member_read_error(source: Option<&ObjectSource>, field: &str) -> Option<String> {
     poisoned_member_error(source, field).or_else(|| class_property_error(source, field))
+}
+
+/// Whether `captured` binds the listing it holds as `this` under another name.
+fn captures_this_under_a_name(captured: &ScopeMap) -> bool {
+    let Some(Value::List(this)) = captured.get("this") else {
+        return false;
+    };
+    captured.iter().any(|(name, value)| {
+        &**name != "this" && matches!(value, Value::List(list) if list.shares_items(this))
+    })
 }

@@ -10316,3 +10316,15 @@ fn a_listing_element_function_sees_later_elements_through_a_name_for_this() {
                y = l[0].apply()\n";
     assert_eq!(eval(src)["y"], 11);
 }
+
+#[test]
+fn a_recursive_listing_function_sees_the_final_listing_through_a_name_for_this() {
+    // Verified against pkl 0.33.1.
+    let src = "local base = new Listing { let (t = this) (n) -> if (n == 0) t[1] else t[0].apply(n - 1); 5 }\n\
+               local y = (base) { [1] = 7 }\n\
+               z = y[0].apply(10)\n\
+               w = base[0].apply(10)\n";
+    let out = eval(src);
+    assert_eq!(out["z"], 7);
+    assert_eq!(out["w"], 5);
+}
