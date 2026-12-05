@@ -9376,3 +9376,31 @@ fn an_element_waits_for_what_a_later_body_adds_to_a_member() {
     assert_eq!(eval(&src)["y"], serde_json::json!(2));
     assert!(eval_fails(&format!("{src}z = d[0]\n")).contains("Cannot find property `z`"));
 }
+
+#[test]
+fn a_nested_element_waits_for_an_enclosing_generator_to_amend() {
+    // Verified against pkl 0.33.1.
+    for (element, amendment, read) in [
+        ("n = new Dynamic { m.z }", "m { z = 1 }", "d.n[0]"),
+        (
+            "n = new Dynamic { m[\"k\"] }",
+            "m { [\"k\"] = 1 }",
+            "d.n[0]",
+        ),
+        ("n = new Listing { m.z }", "m { z = 1 }", "d.n[0]"),
+        ("n { m.z }", "m { z = 1 }", "d.n[0]"),
+    ] {
+        let src = format!(
+            "local base = new Dynamic {{ m = new Dynamic {{}} }}\n\
+             local d = (base) {{ {element}; when (true) {{ {amendment} }} }}\ny = {read}\n"
+        );
+        assert_eq!(eval(&src)["y"], 1, "{src}");
+        // Left unamended, only reading the element fails.
+        let src = format!(
+            "local base = new Dynamic {{ m = new Dynamic {{}} }}\n\
+             local d = (base) {{ {element}; when (false) {{ {amendment} }}; other = 2 }}\n\
+             y = d.other\n"
+        );
+        assert_eq!(eval(&src)["y"], 2, "{src}");
+    }
+}
