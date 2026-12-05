@@ -10397,3 +10397,46 @@ fn a_waiting_mapping_entry_keeps_its_place_among_the_keys() {
     assert_eq!(out["y"], "a,b,c,k");
     assert_eq!(out["w"], "z,a,b,d,c,k");
 }
+
+#[test]
+fn a_local_reading_a_replaced_key_waits_for_the_replacement() {
+    // Verified against pkl 0.33.1.
+    for body in [
+        "local q = this[\"a\"]; [\"b\"] = q; [\"a\"] = 2",
+        "local q = this[\"a\"]; local f = () -> q; [\"b\"] = f.apply(); [\"a\"] = 2",
+        "local n = this.length; [\"b\"] = this[\"a\"]; [\"a\"] = 2",
+    ] {
+        let src = format!(
+            "local base = new Mapping<String, Int> {{ [\"a\"] = 10 }}\n\
+             y = (base) {{ {body} }}\n"
+        );
+        assert_eq!(eval(&src)["y"]["b"], 2, "{body}");
+    }
+}
+
+#[test]
+fn an_entry_cannot_read_what_it_replaces_through_a_local() {
+    // Verified against pkl 0.33.1.
+    for body in [
+        "local q = this[\"a\"]; [\"a\"] = q + 1",
+        "local f = () -> this[\"a\"]; [\"a\"] = f.apply() + 1",
+    ] {
+        let src = format!(
+            "local base = new Mapping<String, Int> {{ [\"a\"] = 10 }}\n\
+             y = (base) {{ {body} }}\n"
+        );
+        assert!(
+            eval_fails(&src).contains("A stack overflow occurred."),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn an_unread_local_of_a_mapping_does_not_fail_it() {
+    // Verified against pkl 0.33.1.
+    let out = eval("y = new Mapping { local q = this.keys.first; [\"a\"] = 1 }\n");
+    assert_eq!(out["y"]["a"], 1);
+    let out = eval("y = new Mapping { local q = this.keys.first; [\"a\"] = 1; [\"b\"] = q }\n");
+    assert_eq!(out["y"]["b"], "a");
+}

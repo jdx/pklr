@@ -1046,8 +1046,10 @@ impl Evaluator {
                         late_locals.push((prop.name.clone(), value.clone()));
                     }
                     match val {
+                        // Only reading it raises: it is evaluated again for each
+                        // reader. A name not bound yet is retried with the body.
                         Err(Error::Eval(message))
-                            if late && super::entries::missing_key(&message).is_some() =>
+                            if late && !message.starts_with("undefined variable") =>
                         {
                             entry_scope.poison(prop.name.clone(), message);
                         }
@@ -1160,7 +1162,7 @@ impl Evaluator {
                         && !matches!(val_expr, Expr::ObjectBody(_))
                         && map.contains_key(&storage_key)
                         && !defined_keys.contains(&key_str)
-                        && mapping_entry_mentions_this(val_expr))
+                        && reads_late(val_expr, &late_locals, &visible))
                     .then(|| {
                         let mut masked = map.clone();
                         masked.insert(
@@ -1168,13 +1170,10 @@ impl Evaluator {
                             Value::Failed("A stack overflow occurred.".into()),
                         );
                         ev.failed_seen = true;
-                        let mut scope = entry_scope.clone();
-                        scope.set(
-                            "this",
-                            Value::Object(Arc::new(masked), Some(Arc::new(mapping_source()))),
-                        );
-                        scope
-                    });
+                        // The locals it reads see the entry masked too.
+                        ev.mapping_this_scope(&late, &masked, depth)
+                    })
+                    .transpose()?;
                     let entry_scope = replacing.as_ref().unwrap_or(entry_scope);
                     // A function `default` builds each entry's template from the
                     // entry's key.
@@ -2044,7 +2043,10 @@ impl Evaluator {
                     hidden.push((index, key, inherited));
                 }
             }
-            if entry_reads_late(entry, late) {
+            // A local reads nothing until an entry reads it.
+            let local = matches!(entry, Entry::Property(prop)
+                if has_modifier(&prop.modifiers, Modifier::Local));
+            if !local && entry_reads_late(entry, late) {
                 // A spread cannot wait for the replacement.
                 if !matches!(
                     entry,
