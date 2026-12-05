@@ -1154,6 +1154,28 @@ impl Evaluator {
                     if let Some(key) = key.as_ref() {
                         ev.remember_mapping_key(storage_key.clone(), key);
                     }
+                    // A value replacing an inherited entry cannot read what it
+                    // replaces: its own key through `this` is itself.
+                    let replacing = (bind_mapping_this
+                        && !matches!(val_expr, Expr::ObjectBody(_))
+                        && map.contains_key(&storage_key)
+                        && !defined_keys.contains(&key_str)
+                        && mapping_entry_mentions_this(val_expr))
+                    .then(|| {
+                        let mut masked = map.clone();
+                        masked.insert(
+                            storage_key.clone(),
+                            Value::Failed("A stack overflow occurred.".into()),
+                        );
+                        ev.failed_seen = true;
+                        let mut scope = entry_scope.clone();
+                        scope.set(
+                            "this",
+                            Value::Object(Arc::new(masked), Some(Arc::new(mapping_source()))),
+                        );
+                        scope
+                    });
+                    let entry_scope = replacing.as_ref().unwrap_or(entry_scope);
                     // A function `default` builds each entry's template from the
                     // entry's key.
                     let applied_default;
@@ -1220,6 +1242,12 @@ impl Evaluator {
                     let dynamic_value_type = expanded_value_type_names.iter().any(|name| {
                         selected_value_type(name) && mapping_value_type_base(name) == "Dynamic"
                     });
+                    // Amending an inherited entry that failed leaves its failure.
+                    if matches!(val_expr, Expr::ObjectBody(_))
+                        && matches!(map.get(&storage_key), Some(Value::Failed(_)))
+                    {
+                        return Ok(());
+                    }
                     // `["a"] = new { 1 }` for a `Listing` value type builds the
                     // listing like the body `["a"] { 1 }` does.
                     let listing_body;
