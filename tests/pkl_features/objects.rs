@@ -9574,3 +9574,27 @@ fn a_quoted_constrained_abstract_type_has_no_default() {
         assert!(error.contains("value is undefined"), "{src}: {error}");
     }
 }
+
+#[test]
+fn an_element_waits_for_what_a_later_body_adds_to_a_member() {
+    // Verified against pkl 0.33.1.
+    let head = "local base = new Dynamic { m = new Dynamic {} }\n";
+    for (body, y) in [
+        ("this.m.z; when (true) { m { z = 1 } }", 1),
+        ("m.z; when (true) { m { z = 1 } }", 1),
+        ("this.m.z + 1; when (true) { m { z = 1 } }", 2),
+    ] {
+        let src = format!("{head}local d = (base) {{ {body} }}\ny = d[0]\n");
+        assert_eq!(eval(&src)["y"], serde_json::json!(y), "{src}");
+    }
+    let nested = "local base = new Dynamic { m = new Dynamic { n = new Dynamic {} } }\n\
+                  local d = (base) { this.m.n.z; when (true) { m { n { z = 1 } } } }\n\
+                  y = d[0]\n";
+    assert_eq!(eval(nested)["y"], serde_json::json!(1));
+    // An amendment that never runs leaves the failure on the element alone.
+    let src = format!(
+        "{head}local d = (base) {{ this.m.z; when (false) {{ m {{ z = 1 }} }}; w = 2 }}\ny = d.w\n"
+    );
+    assert_eq!(eval(&src)["y"], serde_json::json!(2));
+    assert!(eval_fails(&format!("{src}z = d[0]\n")).contains("Cannot find property `z`"));
+}
