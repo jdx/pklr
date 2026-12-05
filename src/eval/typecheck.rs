@@ -1782,10 +1782,9 @@ pub(super) enum UnionAmendState {
     NullDefault(String),
     /// The type starts from the built-in `Map`, which no body amends.
     ExternalMap,
-    /// A `Map` type a parent class set to an explicit `null`: a body amends
-    /// the null into a Dynamic, which the type rejects. Holds the type
-    /// without its `?`, for the error message.
-    NullMap(String),
+    /// A `Map` type that a parent class set to an explicit `null`, which a
+    /// body then amends.
+    ParentNull,
 }
 
 /// The type `Int` when `name` is `base.Int` and `base` is the import of

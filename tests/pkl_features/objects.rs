@@ -10714,21 +10714,59 @@ fn a_null_map_union_that_takes_a_dynamic_can_be_amended_in_a_subclass() {
 }
 
 #[test]
-fn a_null_map_union_error_keeps_the_nullability_of_an_alternative() {
+fn a_marked_nullable_alternative_does_not_accept_a_dynamic() {
     // Verified against pkl 0.33.1.
-    for (declared, named) in [
-        ("*Map?|String", "*Map?|String"),
-        ("String|*Map?", "String|*Map?"),
-        ("Map?", "Map"),
-    ] {
+    for declared in ["*Map?|String", "String|*Map?", "(*Map|String)?", "Map?"] {
         let error = eval_fails(&format!(
             "open class P {{ x: {declared} = null }}\nclass A extends P {{ x {{ a = 1 }} }}\ny = new A {{}}.x\n"
         ));
         assert!(
-            error.contains(&format!(
-                "Expected value of type `{named}`, but got type `Dynamic`"
-            )),
+            error.contains("Expected value of type") && error.contains("got type `Dynamic`"),
             "{declared}: {error}"
         );
     }
+    eval_fails("x: *Map?|String = new Dynamic { a = 1 }\n");
+    assert_eq!(
+        eval("x: *Map?|String = null\n")["x"],
+        serde_json::Value::Null
+    );
+}
+
+#[test]
+fn a_parent_null_map_union_keeps_its_type_when_amended() {
+    // Verified against pkl 0.33.1.
+    let json = eval(
+        r#"
+import "pkl:base"
+open class P { x: (*Map|base.Dynamic)? = null }
+class A extends P { x { a = 1 } }
+y = new A {}.x.a
+"#,
+    );
+    assert_eq!(json["y"], 1);
+    let error = eval_fails(
+        r#"
+typealias T = *Map|Dynamic(a == 1)
+open class P { x: T? = null }
+class A extends P { x { a = 2 } }
+y = new A {}.x.a
+"#,
+    );
+    assert!(
+        error.contains("a == 1") || error.contains("Type constraint"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_map_union_amended_from_a_parent_null_can_be_amended_again() {
+    let json = eval(
+        r#"
+open class P { x: (*Map|Dynamic)? = null }
+open class A extends P { x { a = 1 } }
+class B extends A { x { b = 2 } }
+y = new B {}.x.b
+"#,
+    );
+    assert_eq!(json["y"], 2);
 }

@@ -74,6 +74,15 @@ impl Evaluator {
         require_union_default: bool,
     ) -> Result<Option<Value>> {
         let result = self.eval_property_unchecked(prop, scope, depth, require_union_default)?;
+        // What a body builds from the `null` a parent set must still be of the
+        // declared type.
+        if prop.value.is_none()
+            && let (Some(ty), Some(body), Some(value)) = (&prop.type_ann, &prop.body, &result)
+            && recorded_union_amend(scope, &prop.name, ty, body)
+                == Some(UnionAmendState::ParentNull)
+        {
+            self.check_declared_value(value, ty, scope, depth)?;
+        }
         // The members of a declared `Listing` or `Mapping` that an amendment
         // body makes are checked as they are read too. Only a type of built-in
         // names is read here: the amending module may not see the others as
@@ -225,11 +234,18 @@ impl Evaluator {
                 .type_ann
                 .as_ref()
                 .and_then(|ty| recorded_union_amend(scope, &prop.name, ty, body));
-            let declared_map = scoped.is_none_or(is_null_value)
-                && matches!(
-                    recorded,
-                    Some(UnionAmendState::ExternalMap | UnionAmendState::NullMap(_))
-                );
+            let unheld = scoped.is_none_or(is_null_value);
+            let declared_map = unheld && matches!(recorded, Some(UnionAmendState::ExternalMap));
+            // The `null` a parent set is not in scope here, and the type's own
+            // default must not stand in for it. Amending `null` amends an empty
+            // `Dynamic`.
+            let from_null = if unheld && matches!(recorded, Some(UnionAmendState::ParentNull)) {
+                let empty = Expr::New(Some("Dynamic".to_string()), Vec::new().into(), Vec::new());
+                Some(self.eval_expr(&empty, scope, depth)?)
+            } else {
+                None
+            };
+            let amendment_base = from_null.as_ref().or(amendment_base);
             if let Some(ty) = &prop.type_ann
                 && (declared_map
                     || matches!(
@@ -240,11 +256,6 @@ impl Evaluator {
                 let empty = amendment_base.is_none_or(is_null_value);
                 let state = recorded.unwrap_or_else(|| self.union_amend_state(ty, scope));
                 match state {
-                    UnionAmendState::NullMap(declared) => {
-                        return Err(Error::Eval(format!(
-                            "Expected value of type `{declared}`, but got type `Dynamic`."
-                        )));
-                    }
                     UnionAmendState::NoDefault if amendment_base.is_none() => {
                         return Err(Error::Eval(format!(
                             "Tried to read property `{}` but its value is undefined.",
