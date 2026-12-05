@@ -9537,3 +9537,40 @@ fn a_function_in_a_constraint_reads_the_complete_map() {
         assert_eq!(eval(&src)["y"], true, "{src}");
     }
 }
+
+#[test]
+fn amending_a_failed_inherited_mapping_entry_keeps_its_failure() {
+    // Verified against pkl 0.33.1.
+    for (ty, entry) in [
+        (
+            "<String, Listing<Int>>",
+            "[\"bad\"] { when (throw(\"boom\")) { 1 } }",
+        ),
+        ("<String, Listing<Int>>", "[\"bad\"] = throw(\"boom\")"),
+        ("<String, Dynamic>", "[\"bad\"] = throw(\"boom\")"),
+    ] {
+        let head = format!(
+            "local base = new Mapping{ty} {{ {entry} }}\n\
+             local m = (base) {{ [\"bad\"] {{ 2 }} }}\n"
+        );
+        assert_eq!(
+            eval(&format!("{head}y = m.length\n"))["y"],
+            serde_json::json!(1)
+        );
+        let error = eval_fails(&format!("{head}y = m[\"bad\"]\n"));
+        assert!(error.contains("boom"), "{head}: {error}");
+    }
+    let replaced = "local base = new Mapping<String, Listing<Int>> { [\"bad\"] = throw(\"boom\") }\n\
+                    y = ((base) { [\"bad\"] = new { 2 } })[\"bad\"]\n";
+    assert_eq!(eval(replaced)["y"], serde_json::json!([2]));
+}
+
+#[test]
+fn a_quoted_constrained_abstract_type_has_no_default() {
+    // Verified against pkl 0.33.1.
+    for ty in ["`Abs`(true)", "*`Abs`(true)|Int"] {
+        let src = format!("abstract class Abs {{}}\nclass Z {{ x: {ty} }}\ny = new Z {{}}.x\n");
+        let error = eval_fails(&src);
+        assert!(error.contains("value is undefined"), "{src}: {error}");
+    }
+}
