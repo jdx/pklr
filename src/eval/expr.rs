@@ -880,7 +880,7 @@ impl Evaluator {
                             if super::failed::is_member_failure(&Error::Eval(message.clone()))
                                 && !super::failed::is_unresolved_name(&message) =>
                         {
-                            child.poison(name.as_str(), message);
+                            child.declare_poisoned(name.as_str(), message);
                         }
                         Err(error) => return Err(error),
                     }

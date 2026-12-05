@@ -10629,3 +10629,17 @@ fn a_module_held_in_a_member_can_still_be_amended() {
         assert_eq!(eval(&src)["result"], 2, "{held}");
     }
 }
+
+#[test]
+fn a_failed_local_keeps_its_priority_over_an_inherited_member() {
+    // Verified against pkl 0.33.1.
+    for src in [
+        "local base = new Dynamic { x = 1 }\nlocal x = throw(\"bad\")\n\
+         local f = () -> (base) { y = x }\ny = f.apply().y\n",
+        "local base = new Dynamic { x = 1 }\nlocal x = throw(\"bad\")\n\
+         local f = () -> (base) { g = () -> x }\ny = f.apply().g.apply()\n",
+    ] {
+        let error = eval_fails(src);
+        assert!(error.contains("bad"), "{src}: {error}");
+    }
+}

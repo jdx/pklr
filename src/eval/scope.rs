@@ -332,7 +332,10 @@ impl Scope {
                 markers.insert(format!("{CAPTURED_DECLARED}{name}").into(), Value::Null);
             }
         }
-        if !markers.is_empty() {
+        if markers.is_empty() {
+            // Nor do the stale ones stay when nothing replaces them.
+            captured.shift_remove(CAPTURED_IDENTITIES);
+        } else {
             captured.insert(
                 CAPTURED_IDENTITIES.into(),
                 Value::Object(Arc::new(markers), None),
