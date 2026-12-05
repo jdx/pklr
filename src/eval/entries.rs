@@ -736,6 +736,7 @@ impl Evaluator {
             generated: HashSet::default(),
             defined_by_layer: None,
             retries_done: false,
+            amendments_done: false,
         };
         self.record_unset_members(&cx, &mut st);
         // First pass: collect locals, class definitions, and type aliases in
@@ -839,6 +840,7 @@ impl Evaluator {
         // Elements that read a later member are evaluated now that it is
         // bound, and keep their place among the elements.
         let mut inserted = 0;
+        st.amendments_done = failed_entries.is_empty();
         for (entry_index, position, resume) in deferred_elements {
             let before = st.elements.len();
             st.resume_from = resume;
@@ -1721,10 +1723,14 @@ impl Evaluator {
                         || (missing_key(&message).is_some_and(|key| {
                             self.open_bodies.iter().all(|body| never_writes(body, key))
                         }))
-                        // A member this body declares may only be waiting.
+                        // A member this body declares may only be waiting, as
+                        // may one it adds to a member it amends.
                         || (self.never_binds(cx, &message)
-                            && !missing_name(&message)
-                                .is_some_and(|name| declares(cx.entries, name)))) =>
+                            && !missing_name(&message).is_some_and(|name| {
+                                declares(cx.entries, name)
+                                    || (!(st.retries_done || st.amendments_done)
+                                        && amendment_declares(cx.entries, name))
+                            }))) =>
             {
                 Err(Error::Eval(message))
             }
@@ -2590,6 +2596,9 @@ struct BodyState<'a> {
     /// Set once no retry can recover another entry: a failure while a `local`
     /// still waits is then final.
     retries_done: bool,
+    /// Set for the elements revisited once no entry still waits: every
+    /// amendment of a member has run.
+    amendments_done: bool,
 }
 
 /// Whether a body needs its dynamic member names tracked for duplicates: it
@@ -2711,6 +2720,25 @@ fn never_writes(entries: &[Entry], key: &str) -> bool {
             super::stdlib::render_value(&Value::String(written.clone())) != key
         }
         Entry::Property(_) | Entry::Elem(_) | Entry::ClassDef(..) | Entry::TypeAlias(..) => true,
+        _ => false,
+    })
+}
+
+/// Whether a body these entries amend a member with, at any depth, declares
+/// `name`.
+fn amendment_declares(entries: &[Entry], name: &str) -> bool {
+    let within = |body: &[Entry]| declares(body, name) || amendment_declares(body, name);
+    entries.iter().any(|entry| match entry {
+        Entry::Property(prop) => prop.body.as_ref().is_some_and(|body| within(body)),
+        Entry::DynProperty(_, Expr::ObjectBody(body)) => within(body),
+        Entry::ForGenerator(generator) => amendment_declares(&generator.body, name),
+        Entry::WhenGenerator(generator) => {
+            amendment_declares(&generator.body, name)
+                || generator
+                    .else_body
+                    .as_ref()
+                    .is_some_and(|body| amendment_declares(body, name))
+        }
         _ => false,
     })
 }

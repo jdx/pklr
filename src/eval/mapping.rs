@@ -1159,6 +1159,12 @@ impl Evaluator {
                     let dynamic_value_type = expanded_value_type_names.iter().any(|name| {
                         selected_value_type(name) && mapping_value_type_base(name) == "Dynamic"
                     });
+                    // Amending an inherited entry that failed leaves its failure.
+                    if matches!(val_expr, Expr::ObjectBody(_))
+                        && matches!(map.get(&storage_key), Some(Value::Failed(_)))
+                    {
+                        continue;
+                    }
                     // `["a"] = new { 1 }` for a `Listing` value type builds the
                     // listing like the body `["a"] { 1 }` does.
                     let listing_body;
