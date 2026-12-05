@@ -135,6 +135,7 @@ impl Evaluator {
             unresolved_deferred: 0,
             last_unresolved: String::new(),
             last_coerced: None,
+            parent_null_scopes: Default::default(),
             eager_param_checks: 0,
             placeholder_reads: 0,
             narrowed_import_cache: HashMap::default(),

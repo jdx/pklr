@@ -823,6 +823,10 @@ impl Evaluator {
                         if matches!(parent_prop.value, Some(Expr::Null)))
                 {
                     state = UnionAmendState::ParentNull;
+                    self.parent_null_scopes.insert(
+                        union_body_identity(body),
+                        (Arc::clone(body), declaring.clone()),
+                    );
                 }
                 if matches!(
                     state,
@@ -1161,7 +1165,7 @@ pub(super) fn encode_union_amend(
     };
     format!(
         "{kind}\u{1}{}\u{1}{}\u{1}{union}",
-        body_identity(body),
+        union_body_identity(body),
         display_type_expr(ty)
     )
 }
@@ -1169,7 +1173,7 @@ pub(super) fn encode_union_amend(
 /// Identifies the object body of the amendment that recorded a state. Bodies
 /// are shared (`Arc`) across the clones the evaluator makes of a property, so
 /// this tells apart amendments that merely print the same.
-fn body_identity(body: &Body) -> usize {
+pub(super) fn union_body_identity(body: &Body) -> usize {
     Arc::as_ptr(body) as usize
 }
 
@@ -1190,7 +1194,9 @@ pub(super) fn recorded_union_amend(
     let mut parts = recorded.splitn(4, '\u{1}');
     let (kind, recorded_body, recorded_ty, union) =
         (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
-    if recorded_body != body_identity(body).to_string() || recorded_ty != display_type_expr(ty) {
+    if recorded_body != union_body_identity(body).to_string()
+        || recorded_ty != display_type_expr(ty)
+    {
         return None;
     }
     Some(match kind {

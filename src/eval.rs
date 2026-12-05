@@ -142,6 +142,10 @@ pub struct Evaluator {
     /// The last declared property value whose members were coerced, with its
     /// type: the declaration's own check need not walk it again.
     last_coerced: Option<(Value, usize)>,
+    /// For each body amending the `null` a parent class set, the scope that
+    /// class declared the type in, which judges what the body builds. The
+    /// body is held so that its address stays its identity.
+    parent_null_scopes: HashMap<usize, (Body, Scope)>,
     /// Nonzero while a constraint predicate runs: its parameter checks are
     /// eager, as in pkl.
     eager_param_checks: u32,

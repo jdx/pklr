@@ -81,7 +81,9 @@ impl Evaluator {
             && recorded_union_amend(scope, &prop.name, ty, body)
                 == Some(UnionAmendState::ParentNull)
         {
-            self.check_declared_value(value, ty, scope, depth)?;
+            let declaring = self.parent_null_scopes.get(&union_body_identity(body));
+            let declaring = declaring.map(|(_, declaring)| declaring.clone());
+            self.check_declared_value(value, ty, declaring.as_ref().unwrap_or(scope), depth)?;
         }
         // The members of a declared `Listing` or `Mapping` that an amendment
         // body makes are checked as they are read too. Only a type of built-in
