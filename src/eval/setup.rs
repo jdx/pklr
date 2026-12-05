@@ -424,6 +424,7 @@ impl Evaluator {
         self.mapping_key_values.clear();
         crate::value::clear_compound_keys();
         self.module_names.clear();
+        self.parent_null_scopes.clear();
         if self.grew {
             // Alias targets can nest deeply, so free them on a large stack.
             crate::stack::drop_on_large_stack((
@@ -529,6 +530,7 @@ impl Evaluator {
             std::mem::take(&mut self.refs),
             std::mem::take(&mut self.module_declarations),
             std::mem::take(&mut self.parsed_declarations),
+            std::mem::take(&mut self.parent_null_scopes),
             crate::value::take_compound_keys(),
         );
         crate::stack::drop_on_large_stack(held);

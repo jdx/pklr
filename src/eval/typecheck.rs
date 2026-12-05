@@ -924,7 +924,7 @@ impl Evaluator {
         use crate::parser::TypeExpr;
         match ty {
             TypeExpr::Named(name) => {
-                if let Some(unmarked) = unmarked_generic(name, scope) {
+                if let Some(unmarked) = unmarked_generic(name) {
                     return self.eval_type_check_in(val, &unmarked, scope, depth, resolving);
                 }
                 if let Some(expected) = string_literal_type_value(name) {
