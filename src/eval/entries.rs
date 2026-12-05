@@ -218,16 +218,33 @@ impl Evaluator {
             // declared type tells one apart: a module, or a computed `Dynamic`,
             // is held the same way. The state was recorded where the type was
             // declared, whose aliases and classes may not be visible here.
-            if let Some(ty) = &prop.type_ann
+            // A member that holds no value starts from its declared type, and
+            // a default read from that type here is not the one the declaration
+            // gives when its names mean something else in this scope.
+            let recorded = prop
+                .type_ann
+                .as_ref()
+                .and_then(|ty| recorded_union_amend(scope, &prop.name, ty, body));
+            let declared_map = scoped.is_none_or(is_null_value)
                 && matches!(
-                    amendment_base,
-                    None | Some(Value::Object(_, None) | Value::Null)
-                )
+                    recorded,
+                    Some(UnionAmendState::ExternalMap | UnionAmendState::NullMap(_))
+                );
+            if let Some(ty) = &prop.type_ann
+                && (declared_map
+                    || matches!(
+                        amendment_base,
+                        None | Some(Value::Object(_, None) | Value::Null)
+                    ))
             {
                 let empty = amendment_base.is_none_or(is_null_value);
-                let state = recorded_union_amend(scope, &prop.name, ty, body)
-                    .unwrap_or_else(|| self.union_amend_state(ty, scope));
+                let state = recorded.unwrap_or_else(|| self.union_amend_state(ty, scope));
                 match state {
+                    UnionAmendState::NullMap(declared) => {
+                        return Err(Error::Eval(format!(
+                            "Expected value of type `{declared}`, but got type `Dynamic`."
+                        )));
+                    }
                     UnionAmendState::NoDefault if amendment_base.is_none() => {
                         return Err(Error::Eval(format!(
                             "Tried to read property `{}` but its value is undefined.",

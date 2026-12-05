@@ -803,7 +803,24 @@ impl Evaluator {
                         .get_or_insert_with(|| restore_scope(&capture_object_source_scope(parent)))
                         .clone(),
                 };
-                let state = self.union_amend_state(ty, &declaring);
+                let mut state = self.union_amend_state(ty, &declaring);
+                // A parent that built an object holds no `Map`, whatever its
+                // type starts from. That value is not in scope here, so the
+                // amendment stays untyped.
+                if state == UnionAmendState::ExternalMap
+                    && matches!(parent.entries.get(index), Some(Entry::Property(parent_prop))
+                        if matches!(parent_prop.value, Some(Expr::New(..) | Expr::InferredNew(..))))
+                {
+                    typed.push(entry.clone());
+                    continue;
+                }
+                if state == UnionAmendState::ExternalMap
+                    && matches!(parent.entries.get(index), Some(Entry::Property(parent_prop))
+                        if matches!(parent_prop.value, Some(Expr::Null)))
+                {
+                    let declared = display_type_expr(ty);
+                    state = UnionAmendState::NullMap(declared.trim_end_matches('?').to_string());
+                }
                 if matches!(
                     state,
                     UnionAmendState::NoDefault | UnionAmendState::NullDefault(_)
@@ -1136,6 +1153,7 @@ pub(super) fn encode_union_amend(
         UnionAmendState::NullDefault(union) => ("null", union.as_str()),
         UnionAmendState::NoDefault => ("none", ""),
         UnionAmendState::ExternalMap => ("map", ""),
+        UnionAmendState::NullMap(ty) => ("nullmap", ty.as_str()),
         _ => ("ok", ""),
     };
     format!(
@@ -1176,6 +1194,7 @@ pub(super) fn recorded_union_amend(
         "null" => UnionAmendState::NullDefault(union.to_string()),
         "none" => UnionAmendState::NoDefault,
         "map" => UnionAmendState::ExternalMap,
+        "nullmap" => UnionAmendState::NullMap(union.to_string()),
         _ => UnionAmendState::NotUnion,
     })
 }
