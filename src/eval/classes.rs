@@ -818,6 +818,12 @@ impl Evaluator {
                     && matches!(parent.entries.get(index), Some(Entry::Property(parent_prop))
                         if matches!(parent_prop.value, Some(Expr::Null)))
                 {
+                    // Amending null builds a Dynamic, which another
+                    // alternative of the type may accept.
+                    if self.type_takes_dynamic(ty, &declaring, &mut Vec::new()) {
+                        typed.push(entry.clone());
+                        continue;
+                    }
                     let declared = display_type_expr(ty);
                     state = UnionAmendState::NullMap(declared.trim_end_matches('?').to_string());
                 }

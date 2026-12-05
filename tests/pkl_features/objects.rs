@@ -10701,3 +10701,14 @@ y = new A {}.x.a
     );
     assert_eq!(json["y"], 1);
 }
+
+#[test]
+fn a_null_map_union_that_takes_a_dynamic_can_be_amended_in_a_subclass() {
+    // Verified against pkl 0.33.1.
+    for declared in ["T?", "(*Map|Any)?"] {
+        let json = eval(&format!(
+            "typealias T = *Map|Dynamic\nopen class P {{ x: {declared} = null }}\nclass A extends P {{ x {{ a = 1 }} }}\ny = new A {{}}.x.a\n"
+        ));
+        assert_eq!(json["y"], 1, "{declared}");
+    }
+}
