@@ -290,6 +290,29 @@ impl Scope {
         }
     }
 
+    /// Record in `captured` which of its names a body declared, so one still
+    /// wins over an inherited member of an object the function writes.
+    pub(super) fn capture_declared(&self, captured: &mut ScopeMap) {
+        let mut markers = match captured.get(CAPTURED_IDENTITIES) {
+            Some(Value::Object(identities, _)) => (**identities).clone(),
+            _ => ObjectMap::default(),
+        };
+        // A marker from an enclosing capture goes stale when a nested scope
+        // rebinds the name as an inherited member; only the current ones stay.
+        markers.retain(|key, _| !key.starts_with(CAPTURED_DECLARED));
+        for name in captured.keys() {
+            if self.is_declared(name) {
+                markers.insert(format!("{CAPTURED_DECLARED}{name}").into(), Value::Null);
+            }
+        }
+        if !markers.is_empty() {
+            captured.insert(
+                CAPTURED_IDENTITIES.into(),
+                Value::Object(Arc::new(markers), None),
+            );
+        }
+    }
+
     /// The scope of a body opened at this one.
     pub(super) fn open_body(&self) -> Self {
         let mut body = self.child();

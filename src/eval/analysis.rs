@@ -2763,6 +2763,7 @@ pub(super) fn collect_unshadowed_names(expr: &Expr, names: &mut HashSet<Name>) {
             if type_name.is_some() || !generic_params.is_empty() {
                 mark_type_use(names);
             }
+            insert_name!(names, WRITES_A_BODY);
             collect_unshadowed_entry_names(entries, names);
         }
         Expr::Field(base, _) | Expr::NullSafeField(base, _) => {
@@ -2802,9 +2803,13 @@ pub(super) fn collect_unshadowed_names(expr: &Expr, names: &mut HashSet<Name>) {
         | Expr::ReadGlob(value, _) => collect_unshadowed_names(value, names),
         Expr::InferredNew(ty, entries) => {
             collect_unshadowed_type_names(ty, names);
+            insert_name!(names, WRITES_A_BODY);
             collect_unshadowed_entry_names(entries, names);
         }
-        Expr::ObjectBody(entries) => collect_unshadowed_entry_names(entries, names),
+        Expr::ObjectBody(entries) => {
+            insert_name!(names, WRITES_A_BODY);
+            collect_unshadowed_entry_names(entries, names);
+        }
         Expr::StringInterpolation(parts) => {
             for part in parts {
                 if let StringInterpPart::Expr(expr) = part {
@@ -2887,6 +2892,10 @@ fn collect_unshadowed_type_names(ty: &crate::parser::TypeExpr, names: &mut HashS
 /// a name list cannot capture reliably, so callers that see this capture the
 /// whole scope.
 pub(super) const NAMES_A_TYPE: &str = "\0type";
+
+/// Marks, among the names an expression mentions, that it writes an object
+/// body, whose members may share a name with an enclosing binding.
+pub(super) const WRITES_A_BODY: &str = "\0body";
 
 fn mark_type_use(names: &mut HashSet<Name>) {
     insert_name!(names, NAMES_A_TYPE);

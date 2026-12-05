@@ -9983,3 +9983,26 @@ fn a_mapping_generator_body_reads_enclosing_late_locals() {
         );
     }
 }
+
+#[test]
+fn a_lexical_binding_wins_over_an_inherited_member_inside_a_function() {
+    // Verified against pkl 0.33.1.
+    let head = "local base = new Dynamic { x = 1 }\nclass C { x = 1; y = 0 }\nlocal x = 7\n";
+    for (body, y) in [
+        ("local f = () -> (base) { y = x }\ny = f.apply().y\n", 7),
+        ("local f = () -> new C { y = x }\ny = f.apply().y\n", 7),
+        ("local function f() = (base) { y = x }\ny = f().y\n", 7),
+        (
+            "local f = () -> () -> (base) { y = x }\ny = f.apply().apply().y\n",
+            7,
+        ),
+        (
+            "local f = (a) -> new Listing { (base) { y = x + a } }\ny = f.apply(1)[0].y\n",
+            8,
+        ),
+        ("y = let (x = 5) (base) { y = x }.y\n", 5),
+    ] {
+        let src = format!("{head}{body}");
+        assert_eq!(eval(&src)["y"], serde_json::json!(y), "{src}");
+    }
+}

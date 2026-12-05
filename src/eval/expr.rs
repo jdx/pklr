@@ -153,6 +153,9 @@ impl Evaluator {
                 if names.contains(NAMES_A_TYPE) || names.contains("module") {
                     scope.capture_identities(&mut captured);
                 }
+                if names.contains(WRITES_A_BODY) {
+                    scope.capture_declared(&mut captured);
+                }
                 // The captured `this` lacks its failed members, whose errors
                 // the scope holds.
                 if names.contains("this") {
@@ -859,7 +862,7 @@ impl Evaluator {
                     let mut child = scope.child();
                     match self.eval_expr(local, scope, depth + 1) {
                         Ok(val) => {
-                            child.set(name, val);
+                            child.declare(name, val);
                             if is_this_expr(local, scope) {
                                 child.mark_this_alias(name.as_str());
                             }
@@ -882,7 +885,7 @@ impl Evaluator {
                     return self.eval_expr(body_expr, scope, depth + 1);
                 }
                 let mut child = scope.child();
-                child.set(name, val);
+                child.declare(name, val);
                 self.eval_expr(body_expr, &child, depth + 1)
             }
             Expr::Binop(op, left, right) => self.eval_binop(*op, left, right, scope, depth),
