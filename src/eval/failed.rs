@@ -415,9 +415,13 @@ impl Evaluator {
             {
                 return Ok(false);
             }
-            // The elements of a `Dynamic` are all read, like its members.
+            // The elements of a `Listing` or `Dynamic` are all read, like the
+            // members of an object.
             (Value::List(a_items), Value::List(b_items))
-                if !matches!(a_items.kind(), ListKind::Set | ListKind::Dynamic) =>
+                if !matches!(
+                    a_items.kind(),
+                    ListKind::Listing | ListKind::Set | ListKind::Dynamic
+                ) =>
             {
                 // The walk ends at a difference, so a pair met before was equal.
                 if !seen.insert((a_items.storage_addr(), b_items.storage_addr())) {
