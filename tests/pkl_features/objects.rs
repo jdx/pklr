@@ -10643,3 +10643,23 @@ fn a_failed_local_keeps_its_priority_over_an_inherited_member() {
         assert!(error.contains("bad"), "{src}: {error}");
     }
 }
+
+#[test]
+fn a_map_alias_of_the_declaring_module_cannot_be_amended() {
+    // Verified against pkl 0.33.1.
+    let temp = TestTempDir::new("pklr_test_map_alias_of_declaring_module");
+    let dir = temp.path();
+    std::fs::write(
+        dir.join("lib.pkl"),
+        "typealias M = Map\nopen class A { x: M }\n",
+    )
+    .unwrap();
+    let main = dir.join("main.pkl");
+    std::fs::write(
+        &main,
+        "import \"lib.pkl\"\ny = new lib.A { x { [\"a\"] = 1 } }.x\n",
+    )
+    .unwrap();
+    let error = pklr::eval_to_json(&main).unwrap_err().to_string();
+    assert!(error.contains("external class `Map`"), "{error}");
+}

@@ -312,6 +312,9 @@ impl Evaluator {
     /// from, and that module's own imports through theirs; one that cannot be
     /// resolved is not a union here, so it is never rejected.
     pub(super) fn union_amend_state(&mut self, ty: &TypeExpr, scope: &Scope) -> UnionAmendState {
+        if self.selects_external_map(ty, scope, &mut Vec::new()) {
+            return UnionAmendState::ExternalMap;
+        }
         self.union_amend_state_in(ty, scope, false, &mut Vec::new())
     }
 
@@ -1775,6 +1778,8 @@ pub(super) enum UnionAmendState {
     /// A nullable union with no `*` alternative: the property is null. Holds
     /// the union as written, for the error message.
     NullDefault(String),
+    /// The type starts from the built-in `Map`, which no body amends.
+    ExternalMap,
 }
 
 /// The type `Int` when `name` is `base.Int` and `base` is the import of

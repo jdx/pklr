@@ -214,9 +214,17 @@ impl Evaluator {
             // nothing for the body to amend. A nullable one defaults to null,
             // and the Dynamic that amending null builds must itself satisfy
             // the union.
+            // Nor is there anything to amend in a `Map`, which is a value. The
+            // declared type tells one apart: a module, or a computed `Dynamic`,
+            // is held the same way. The state was recorded where the type was
+            // declared, whose aliases and classes may not be visible here.
             if let Some(ty) = &prop.type_ann
-                && (amendment_base.is_none() || amendment_base.is_some_and(is_null_value))
+                && matches!(
+                    amendment_base,
+                    None | Some(Value::Object(_, None) | Value::Null)
+                )
             {
+                let empty = amendment_base.is_none_or(is_null_value);
                 let state = recorded_union_amend(scope, &prop.name, ty, body)
                     .unwrap_or_else(|| self.union_amend_state(ty, scope));
                 match state {
@@ -226,27 +234,19 @@ impl Evaluator {
                             prop.name
                         )));
                     }
-                    UnionAmendState::NullDefault(union) => {
+                    UnionAmendState::NullDefault(union) if empty => {
                         return Err(Error::Eval(format!(
                             "Expected value of type `{union}`, but got type `Dynamic`."
                         )));
                     }
+                    UnionAmendState::ExternalMap => {
+                        return Err(Error::Eval(
+                            "Cannot instantiate, or amend an instance of, external class `Map`."
+                                .into(),
+                        ));
+                    }
                     _ => {}
                 }
-            }
-            // A `Map` is a value, which no body amends. The declared type tells
-            // one apart: a module, or a computed `Dynamic`, is held the same way.
-            if matches!(
-                amendment_base,
-                None | Some(Value::Object(_, None) | Value::Null)
-            ) && prop
-                .type_ann
-                .as_ref()
-                .is_some_and(|ty| self.selects_external_map(ty, scope, &mut Vec::new()))
-            {
-                return Err(Error::Eval(
-                    "Cannot instantiate, or amend an instance of, external class `Map`.".into(),
-                ));
             }
             if let Some(Value::List(items)) = amendment_base
                 && matches!(items.kind(), ListKind::List | ListKind::Set)
