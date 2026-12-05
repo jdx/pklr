@@ -9697,3 +9697,23 @@ fn comparing_listings_of_one_length_reads_every_element() {
         assert!(message.contains("element"), "{read}: {message}");
     }
 }
+
+#[test]
+fn a_listing_local_keeps_an_element_no_generator_amends() {
+    // Verified against pkl 0.33.1.
+    for (generator, read, expected) in [
+        ("when (false) { m { z = 1 } }", "n[1]", 2),
+        ("when (true) { m { z = 1 } }", "n[0]", 1),
+    ] {
+        let src = format!(
+            "local base = new Dynamic {{ m = new Dynamic {{}} }}\n\
+             local d = (base) {{\n\
+             local n = new Listing {{ m.z; 2 }}\n\
+             {generator}\n\
+             result = {read}\n\
+             }}\n\
+             y = d.result\n"
+        );
+        assert_eq!(eval(&src)["y"], expected, "{generator}");
+    }
+}
