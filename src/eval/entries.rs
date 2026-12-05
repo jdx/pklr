@@ -2870,7 +2870,7 @@ pub(super) fn const_local_reads_non_const(
         .into_iter()
         .find(|name| non_const_members.contains(name))
         .map(|name| name.to_string())
-        .or_else(|| this_member_reads_non_const(expr, non_const_members))?;
+        .or_else(|| receiver_reads_non_const(expr, non_const_members, true))?;
     Some(format!(
         "Cannot reference property `{name}` from here because it is not `const`."
     ))
@@ -2878,42 +2878,43 @@ pub(super) fn const_local_reads_non_const(
 
 /// Return the first non-const member read through a direct `this.member` or
 /// `super.member` expression. Nested object bodies have their own receiver,
-/// so this deliberately does not descend into them.
-pub(super) fn this_member_reads_non_const(
+/// so only their headers are walked, where `this` is still this one and
+/// `super` is not.
+fn receiver_reads_non_const(
     expr: &Expr,
     non_const_members: &HashSet<Name>,
+    supers: bool,
 ) -> Option<String> {
     match expr {
         Expr::Field(base, name) | Expr::NullSafeField(base, name)
-            if matches!(base.as_ref(), Expr::Ident(root) if root == "this" || root == "super")
+            if matches!(base.as_ref(), Expr::Ident(root) if root == "this" || supers && root == "super")
                 && non_const_members.contains(name.as_str()) =>
         {
             Some(name.clone())
         }
         Expr::Field(base, _) | Expr::NullSafeField(base, _) => {
-            this_member_reads_non_const(base, non_const_members)
+            receiver_reads_non_const(base, non_const_members, supers)
         }
         Expr::Index(base, index) | Expr::Binop(_, base, index) => {
-            this_member_reads_non_const(base, non_const_members)
-                .or_else(|| this_member_reads_non_const(index, non_const_members))
+            receiver_reads_non_const(base, non_const_members, supers)
+                .or_else(|| receiver_reads_non_const(index, non_const_members, supers))
         }
-        Expr::Call(callee, args) => {
-            this_member_reads_non_const(callee, non_const_members).or_else(|| {
+        Expr::Call(callee, args) => receiver_reads_non_const(callee, non_const_members, supers)
+            .or_else(|| {
                 args.iter()
-                    .find_map(|arg| this_member_reads_non_const(arg, non_const_members))
-            })
-        }
+                    .find_map(|arg| receiver_reads_non_const(arg, non_const_members, supers))
+            }),
         Expr::If(condition, then_expr, else_expr) => {
-            this_member_reads_non_const(condition, non_const_members)
-                .or_else(|| this_member_reads_non_const(then_expr, non_const_members))
-                .or_else(|| this_member_reads_non_const(else_expr, non_const_members))
+            receiver_reads_non_const(condition, non_const_members, supers)
+                .or_else(|| receiver_reads_non_const(then_expr, non_const_members, supers))
+                .or_else(|| receiver_reads_non_const(else_expr, non_const_members, supers))
         }
-        Expr::Let(_, value, body) => this_member_reads_non_const(value, non_const_members)
-            .or_else(|| this_member_reads_non_const(body, non_const_members)),
+        Expr::Let(_, value, body) => receiver_reads_non_const(value, non_const_members, supers)
+            .or_else(|| receiver_reads_non_const(body, non_const_members, supers)),
         Expr::Is(value, _) | Expr::As(value, _) | Expr::Checked(value, _) => {
-            this_member_reads_non_const(value, non_const_members)
+            receiver_reads_non_const(value, non_const_members, supers)
         }
-        Expr::Lambda(_, value) => this_member_reads_non_const(value, non_const_members),
+        Expr::Lambda(_, value) => receiver_reads_non_const(value, non_const_members, supers),
         Expr::Unop(_, value)
         | Expr::Throw(value)
         | Expr::TemplateLocals(_, value)
@@ -2921,9 +2922,11 @@ pub(super) fn this_member_reads_non_const(
         | Expr::Constraint(value, _)
         | Expr::Read(value, _)
         | Expr::ReadOrNull(value, _)
-        | Expr::ReadGlob(value, _) => this_member_reads_non_const(value, non_const_members),
+        | Expr::ReadGlob(value, _) => receiver_reads_non_const(value, non_const_members, supers),
         Expr::StringInterpolation(parts) => parts.iter().find_map(|part| match part {
-            StringInterpPart::Expr(expr) => this_member_reads_non_const(expr, non_const_members),
+            StringInterpPart::Expr(expr) => {
+                receiver_reads_non_const(expr, non_const_members, supers)
+            }
             StringInterpPart::Literal(_) => None,
         }),
         // New and anonymous-object bodies create their own receivers, but
@@ -2931,7 +2934,7 @@ pub(super) fn this_member_reads_non_const(
         Expr::New(_, entries, _) | Expr::InferredNew(_, entries) | Expr::ObjectBody(entries) => {
             body_headers(entries)
                 .into_iter()
-                .find_map(|expr| this_member_reads_non_const(expr, non_const_members))
+                .find_map(|expr| receiver_reads_non_const(expr, non_const_members, false))
         }
         _ => None,
     }

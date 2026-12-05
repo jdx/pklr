@@ -9781,3 +9781,28 @@ fn a_marked_quoted_alias_keeps_its_default() {
         "typealias `Int<X>` = Dynamic\nclass Z { x: *`Int<X>`(true)|String }\ny = new Z {}.x\n";
     assert_eq!(eval(src)["y"], serde_json::json!({}));
 }
+
+#[test]
+fn an_inherited_header_does_not_read_a_local_an_amendment_redeclares() {
+    // Verified against pkl 0.33.1.
+    let src = "k = \"outer\"\n\
+               base = new Dynamic { local k = \"inner\"; [k] { v = k }; [\"n\"] { [k] = 2 } }\n\
+               y = (base) { local k = \"amended\" }\n";
+    assert_eq!(
+        eval(src)["y"],
+        serde_json::json!({"outer": {"v": "inner"}, "n": {"inner": 2}})
+    );
+    let src = "k = true\n\
+               base = new Dynamic { local k = false; when (k) { res = 1 } else { res = 0 } }\n\
+               y = (base) { local k = false }\n";
+    assert_eq!(eval(src)["y"]["res"], 1);
+}
+
+#[test]
+fn super_in_a_nested_header_is_not_a_read_of_the_enclosing_member() {
+    // Verified against pkl 0.33.1.
+    let src = "foo { res1 = 15\n\
+               const local f = () -> new Dynamic { [if (true) \"ok\" else super.res1] = 1 }\n\
+               result = f.apply() }\n";
+    assert_eq!(eval(src)["foo"]["result"], serde_json::json!({"ok": 1}));
+}
