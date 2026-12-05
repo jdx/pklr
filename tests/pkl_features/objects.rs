@@ -9675,3 +9675,25 @@ fn a_marked_quoted_alias_keeps_its_default() {
         "typealias `Int<X>` = Dynamic\nclass Z { x: *`Int<X>`(true)|String }\ny = new Z {}.x\n";
     assert_eq!(eval(src)["y"], serde_json::json!({}));
 }
+
+#[test]
+fn contains_value_reads_only_what_it_compares() {
+    // Verified against pkl 0.33.1.
+    for src in [
+        "local m = Map(\"a\", new Listing { throw(\"element\") }, \"b\", 2)\ny = m.containsValue(2)\n",
+        "y = new Mapping { [\"a\"] = new Listing { throw(\"element\") }; [\"b\"] = 2 }.containsValue(2)\n",
+        "y = new Mapping { [\"a\"] = new Dynamic { x = throw(\"element\") }; [\"b\"] = 2 }.containsValue(2)\n",
+    ] {
+        assert_eq!(eval(src)["y"], true, "{src}");
+    }
+}
+
+#[test]
+fn comparing_listings_of_one_length_reads_every_element() {
+    // Verified against pkl 0.33.1.
+    let base = "local a = new Listing { 1; throw(\"element\") }\nlocal b = new Listing { 2; 3 }\n";
+    for read in ["a == b", "b == a", "Map(\"a\", a).containsValue(b)"] {
+        let message = eval_fails(&format!("{base}y = {read}\n"));
+        assert!(message.contains("element"), "{read}: {message}");
+    }
+}
