@@ -541,6 +541,8 @@ impl Evaluator {
             receiver_members,
         );
         self.open_bodies.pop();
+        let open = self.open_bodies.len();
+        self.settled_bodies.retain(|body| *body < open);
         result
     }
 
@@ -865,6 +867,8 @@ impl Evaluator {
             }
         }
         st.shadow = None;
+        self.settled_bodies
+            .push(self.open_bodies.len().saturating_sub(1));
         // A property and an entry waiting for a member may each need the other,
         // so both are retried until neither recovers.
         if !st.awaiting.is_empty() {
@@ -1712,7 +1716,11 @@ impl Evaluator {
             }
             // What can never be found waits with them, to be kept as the
             // member's failure.
-            Err(Error::Eval(message)) if retryable || self.never_binds(cx, &message) => {
+            Err(Error::Eval(message))
+                if retryable
+                    || self.never_binds(cx, &message)
+                    || self.awaits_generator(&message, self.open_bodies.len()) =>
+            {
                 // This body declaration shadows an enclosing or
                 // inherited property even while its local
                 // dependency is unresolved. Keep later members
@@ -1767,6 +1775,8 @@ impl Evaluator {
             Err(Error::Eval(message))
                 if (!st.failed_locals.is_empty() && !st.retries_done)
                     || (st.awaits_key && missing_key(&message).is_some())
+                    // An enclosing body may be yet to amend what was read.
+                    || self.awaits_generator(&message, self.open_bodies.len().saturating_sub(1))
                     || !(super::failed::is_deferrable_member_failure(&message)
                         // What can never be found is the failure of this value
                         // alone.
@@ -1802,6 +1812,43 @@ impl Evaluator {
                 .iter()
                 .any(|body| declares(body, name))
     }
+    /// The value of a listing body's element, keeping its failure unless an
+    /// enclosing body may be yet to amend what it did not find.
+    pub(super) fn defer_listing_element(&mut self, result: Result<Value>) -> Result<Value> {
+        match result {
+            Err(Error::Eval(message))
+                if self.awaits_generator(&message, self.open_bodies.len()) =>
+            {
+                Err(Error::Eval(message))
+            }
+            other => self.defer_member_error(other),
+        }
+    }
+
+    /// Whether a generator of one of the first `bodies` open bodies, not yet
+    /// run, amends a member with what `message` says was not found.
+    fn awaits_generator(&self, message: &str, bodies: usize) -> bool {
+        let name = missing_name(message);
+        let key = missing_key(message);
+        if name.is_none() && key.is_none() {
+            return false;
+        }
+        self.open_bodies
+            .iter()
+            .take(bodies)
+            .enumerate()
+            .filter(|(index, _)| !self.settled_bodies.contains(index))
+            .any(|(_, body)| {
+                body.iter().any(|entry| {
+                    matches!(entry, Entry::WhenGenerator(_))
+                        && (name.is_some_and(|name| {
+                            amendment_declares(std::slice::from_ref(entry), name)
+                        }) || key
+                            .is_some_and(|key| amendment_writes(std::slice::from_ref(entry), key)))
+                })
+            })
+    }
+
     /// Evaluate a dynamic member, `[key] = value` or `[key] { ... }`, which
     /// amends an existing entry of that key.
     fn eval_dynamic_entry(
@@ -2842,6 +2889,30 @@ fn never_writes(entries: &[Entry], key: &str) -> bool {
             super::stdlib::render_value(&Value::String(written.clone())) != key
         }
         Entry::Property(_) | Entry::Elem(_) | Entry::ClassDef(..) | Entry::TypeAlias(..) => true,
+        _ => false,
+    })
+}
+
+/// Whether a body these entries amend a member with, at any depth, writes the
+/// key rendered as `key`.
+fn amendment_writes(entries: &[Entry], key: &str) -> bool {
+    let within = |body: &[Entry]| {
+        body.iter().any(|entry| {
+            matches!(entry, Entry::DynProperty(Expr::String(written), _)
+                if super::stdlib::render_value(&Value::String(written.clone())) == key)
+        }) || amendment_writes(body, key)
+    };
+    entries.iter().any(|entry| match entry {
+        Entry::Property(prop) => prop.body.as_ref().is_some_and(|body| within(body)),
+        Entry::DynProperty(_, Expr::ObjectBody(body)) => within(body),
+        Entry::ForGenerator(generator) => amendment_writes(&generator.body, key),
+        Entry::WhenGenerator(generator) => {
+            amendment_writes(&generator.body, key)
+                || generator
+                    .else_body
+                    .as_ref()
+                    .is_some_and(|body| amendment_writes(body, key))
+        }
         _ => false,
     })
 }

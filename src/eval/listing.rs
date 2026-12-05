@@ -315,7 +315,7 @@ impl Evaluator {
                         waiting.push((items.len(), rewritten, listing_scope.clone()));
                         items.push(Value::Failed(PENDING_ELEMENT.into()));
                     } else {
-                        items.push(self.defer_member_error(element)?)
+                        items.push(self.defer_listing_element(element)?)
                     }
                 }
                 Entry::Elem(expr) => {
@@ -328,7 +328,7 @@ impl Evaluator {
                         if reads_this && is_function_of_this(&expr) {
                             functions.push((items.len(), expr, elem_scope));
                         }
-                        items.push(self.defer_member_error(element)?)
+                        items.push(self.defer_listing_element(element)?)
                     }
                 }
                 Entry::DynProperty(index, value) => {
@@ -484,7 +484,7 @@ impl Evaluator {
                 if is_pending_element(&element, false) {
                     waiting.push((position, expr, elem_scope));
                 } else {
-                    items[position] = self.defer_member_error(element)?;
+                    items[position] = self.defer_listing_element(element)?;
                     recovered = true;
                 }
             }

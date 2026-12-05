@@ -101,6 +101,12 @@ impl Evaluator {
         if !self.failed_seen {
             return Ok(());
         }
+        // These stop at the entry that answers, so they check each as it comes.
+        if matches!(member, "containsValue" | "fold")
+            && matches!(value, Value::Object(_, Some(source)) if source.kind == ObjectKind::Mapping)
+        {
+            return Ok(());
+        }
         // These ask a `Dynamic` about its properties, which its elements are
         // not, so they read none.
         if matches!(value, Value::List(items) if items.kind() == ListKind::Dynamic)
