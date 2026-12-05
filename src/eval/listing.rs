@@ -636,6 +636,7 @@ fn queued_scope(expr: &Expr, listing_scope: &Scope, elem_class: Option<&Arc<Valu
 /// them anew, and each copy of them takes memory.
 fn forget_this(mut scope: Scope) -> Scope {
     scope.set("this", Value::Null);
+    scope.forget_listing_this();
     scope
 }
 
