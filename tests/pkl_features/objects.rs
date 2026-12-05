@@ -10749,3 +10749,23 @@ fn a_null_map_union_that_takes_a_dynamic_can_be_amended_in_a_subclass() {
         assert_eq!(json["y"], 1, "{declared}");
     }
 }
+
+#[test]
+fn a_null_map_union_error_keeps_the_nullability_of_an_alternative() {
+    // Verified against pkl 0.33.1.
+    for (declared, named) in [
+        ("*Map?|String", "*Map?|String"),
+        ("String|*Map?", "String|*Map?"),
+        ("Map?", "Map"),
+    ] {
+        let error = eval_fails(&format!(
+            "open class P {{ x: {declared} = null }}\nclass A extends P {{ x {{ a = 1 }} }}\ny = new A {{}}.x\n"
+        ));
+        assert!(
+            error.contains(&format!(
+                "Expected value of type `{named}`, but got type `Dynamic`"
+            )),
+            "{declared}: {error}"
+        );
+    }
+}
