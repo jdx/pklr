@@ -839,6 +839,9 @@ impl Evaluator {
         st.shadow = None;
         self.settled_bodies
             .push(self.open_bodies.len().saturating_sub(1));
+        // A local that waited for a generator here keeps what is still not
+        // found as the failure of its element.
+        self.retry_failed_locals(&cx, &mut st)?;
         // Revisit only the ordinary value properties deferred because they
         // read a still-pending local. Once no deferred property recovers, the
         // first current error is the one Pkl surfaces.
