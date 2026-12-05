@@ -649,7 +649,10 @@ impl Evaluator {
                 Arc::new(source)
             })
         })
-        .flatten();
+        .flatten()
+        // `this` of a `Mapping` has the properties of one, such as `length`,
+        // also while it is being built.
+        .or_else(|| mapping_entries.then(|| Arc::new(super::mapping::mapping_source())));
         refresh_this_aliases(
             &mut child_scope,
             &this_aliases,

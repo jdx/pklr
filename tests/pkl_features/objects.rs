@@ -9697,3 +9697,13 @@ fn comparing_listings_of_one_length_reads_every_element() {
         assert!(message.contains("element"), "{read}: {message}");
     }
 }
+
+#[test]
+fn an_amended_mapping_literal_has_mapping_properties_while_built() {
+    // Verified against pkl 0.33.1.
+    let src = "local base = new Mapping { [\"a\"] = 0 }\n\
+               y = (base) { [\"b\"] = this.isNotEmpty; when (true) { [\"c\"] = this.keys.contains(\"a\") } }\n";
+    let out = eval(src);
+    assert_eq!(out["y"]["b"], true);
+    assert_eq!(out["y"]["c"], true);
+}
