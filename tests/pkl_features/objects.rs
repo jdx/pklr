@@ -10847,3 +10847,12 @@ y = new A { x { b = 2 } }.x
     );
     assert_eq!(json["y"], serde_json::json!({"a": 1, "b": 2}));
 }
+
+#[test]
+fn a_marked_nullable_type_stays_apart_from_a_quoted_alias_of_that_spelling() {
+    // Verified against pkl 0.33.1.
+    assert_eq!(
+        eval("typealias `Int?` = String\nx: *Int?|Boolean = 3\n")["x"],
+        3
+    );
+}
