@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::value::{ListLayer, ListLayers};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Mutex;
 
 impl Evaluator {
     /// Read one member of the amended receiver without forcing unrelated
@@ -171,6 +171,13 @@ impl Evaluator {
         if super::entries_mention(entries, "outer") {
             let mut with_outer = scope.child();
             super::entries::bind_outer(&mut with_outer, scope, entries, &[]);
+            // The headers are written around the body, with its `outer`.
+            with_outer.generator_header = Some(
+                scope
+                    .generator_header
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(scope.clone())),
+            );
             return self.eval_listing_inner(entries, &with_outer, depth, items, elem_class, None);
         }
         self.eval_listing_inner(entries, scope, depth, items, elem_class, None)
@@ -183,9 +190,10 @@ impl Evaluator {
         depth: usize,
         items: &mut Vec<Value>,
         elem_class: Option<&Arc<Value>>,
-        enclosing: Option<Enclosing<'_>>,
+        mut enclosing: Option<Enclosing<'_>>,
     ) -> Result<()> {
         let mut listing_scope = scope.open_body();
+        listing_scope.keeps_header |= super::entries::headers_name_a_member(entries);
         // The listing's `default`, which an untyped `new { ... }` element
         // amends and the body may read.
         let listing_default = match scope.get(LISTING_DEFAULT) {
@@ -207,6 +215,10 @@ impl Evaluator {
         };
         if let Some(this) = final_this {
             listing_scope.set("this", this);
+            // Marks the functions a replay makes (see `relink_functions`).
+            if let Some(marker @ Value::List(_)) = scope.get(LISTING_REPLAY) {
+                listing_scope.set(LISTING_FUNCTIONS, marker.clone());
+            }
         }
         // `this` has the kind of the body being built (a Dynamic's `super`
         // is a Dynamic list).
@@ -219,6 +231,11 @@ impl Evaluator {
                 .iter()
                 .filter(|entry| matches!(entry, Entry::Elem(_)))
                 .count();
+        // The indexes defined so far, also by the bodies around a generator's.
+        let mut written = enclosing
+            .as_mut()
+            .map(|outer| std::mem::take(outer.written))
+            .unwrap_or_default();
         // Elements that read through `this` one still to come.
         let mut waiting: Vec<(usize, Expr, Scope)> = Vec::new();
         // A generator body's enclosing one may still add what an element reads.
@@ -298,7 +315,7 @@ impl Evaluator {
                         waiting.push((items.len(), rewritten, listing_scope.clone()));
                         items.push(Value::Failed(PENDING_ELEMENT.into()));
                     } else {
-                        items.push(self.defer_member_error(element)?)
+                        items.push(self.defer_listing_element(element)?)
                     }
                 }
                 Entry::Elem(expr) => {
@@ -311,7 +328,7 @@ impl Evaluator {
                         if reads_this && is_function_of_this(&expr) {
                             functions.push((items.len(), expr, elem_scope));
                         }
-                        items.push(self.defer_member_error(element)?)
+                        items.push(self.defer_listing_element(element)?)
                     }
                 }
                 Entry::DynProperty(index, value) => {
@@ -342,6 +359,11 @@ impl Evaluator {
                                 parent_len as i64 - 1
                             ))
                         })?;
+                    if !written.insert(index) {
+                        return Err(Error::Eval(format!(
+                            "Duplicate definition of member `{index}`."
+                        )));
+                    }
                     let element = if let Expr::ObjectBody(entries) = value {
                         self.eval_value_amendment(
                             items[index].clone(),
@@ -404,6 +426,7 @@ impl Evaluator {
                                 waiting: &mut waiting,
                                 functions: &mut functions,
                                 replaced: &later,
+                                written: &mut written,
                             }),
                         )?;
                     }
@@ -432,6 +455,7 @@ impl Evaluator {
                                 waiting: &mut waiting,
                                 functions: &mut functions,
                                 replaced: &later,
+                                written: &mut written,
                             }),
                         )?;
                     }
@@ -441,6 +465,7 @@ impl Evaluator {
         }
         // Those of a generator body wait with the body around it.
         if let Some(enclosing) = enclosing {
+            *enclosing.written = written;
             enclosing.waiting.append(&mut waiting);
             enclosing.functions.append(&mut functions);
             return Ok(());
@@ -459,7 +484,7 @@ impl Evaluator {
                 if is_pending_element(&element, false) {
                     waiting.push((position, expr, elem_scope));
                 } else {
-                    items[position] = self.defer_member_error(element)?;
+                    items[position] = self.defer_listing_element(element)?;
                     recovered = true;
                 }
             }
@@ -482,8 +507,7 @@ impl Evaluator {
         if functions.is_empty() {
             return Ok(());
         }
-        static LISTINGS: AtomicI64 = AtomicI64::new(0);
-        let listing = LISTINGS.fetch_add(1, Ordering::Relaxed);
+        let listing = next_listing();
         let positions = std::iter::once(listing)
             .chain(functions.iter().map(|(position, ..)| *position as i64))
             .map(Value::Int)
@@ -541,6 +565,8 @@ struct Enclosing<'a> {
     functions: &'a mut Vec<(usize, Expr, Scope)>,
     /// The indexes that entries after the generator replace.
     replaced: &'a [usize],
+    /// The indexes the whole body has defined so far.
+    written: &'a mut std::collections::HashSet<usize>,
 }
 
 /// The indexes replaced after entry `at`, here or around this body.
@@ -782,6 +808,10 @@ impl Evaluator {
         depth: usize,
     ) -> Result<Vec<Value>> {
         let mut final_items: Option<Vec<Value>> = None;
+        let marker = Value::List(ListValue::new(
+            ListKind::List,
+            vec![Value::Int(next_listing())],
+        ));
         // Elements that read `this` read the previous pass's result, so
         // repeat until they settle (each pass fixes at least one more).
         // A chain of `this[i]` reads is at most as long as the final list, so
@@ -807,7 +837,7 @@ impl Evaluator {
                     .with_elem_class(elem_class.cloned())
                     .with_layers(parent_layers);
                 scope.set("super", Value::List(super_list));
-                scope.set(LISTING_REPLAY, Value::Null);
+                scope.set(LISTING_REPLAY, marker.clone());
                 scope.receiver_entries = Some(layer.entries.clone());
                 scope.receiver_list_base = Some(items.len());
                 scope.set(
@@ -857,7 +887,51 @@ impl Evaluator {
                 break;
             }
         }
-        Ok(final_items.unwrap_or_default())
+        let mut items = final_items.unwrap_or_default();
+        relink_functions(&mut items, &marker, kind);
+        Ok(items)
+    }
+}
+
+/// A number naming a listing whose function elements are linked.
+fn next_listing() -> i64 {
+    // A `Mutex` rather than an `AtomicI64`, which 32-bit targets such as
+    // powerpc and mips lack.
+    static LISTINGS: Mutex<i64> = Mutex::new(0);
+    let mut next = LISTINGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *next += 1;
+    *next
+}
+
+/// Makes the functions a replay marked see the final elements, however deep
+/// they call one another: each has read the pass before's.
+fn relink_functions(items: &mut [Value], marker: &Value, kind: ListKind) {
+    let marked = |item: &Value| matches!(item, Value::Lambda(_, _, env) if env.get(LISTING_FUNCTIONS) == Some(marker));
+    let marked = (0..items.len())
+        .filter(|&at| marked(&items[at]))
+        .collect::<Vec<_>>();
+    let Value::List(id) = marker else { return };
+    if marked.is_empty() {
+        return;
+    }
+    let positions = id
+        .iter()
+        .cloned()
+        .chain(marked.iter().map(|&at| Value::Int(at as i64)))
+        .collect::<Vec<_>>();
+    let positions = Value::List(ListValue::new(ListKind::List, positions));
+    // Twice: the `this` of the second holds ones that carry the positions.
+    for _ in 0..2 {
+        let this = Value::List(ListValue::new(kind, items.to_vec()));
+        for &at in &marked {
+            if let Value::Lambda(_, _, env) = &mut items[at] {
+                let env = Arc::make_mut(env);
+                env.insert("this".into(), this.clone());
+                env.insert(LISTING_FUNCTIONS.into(), positions.clone());
+            }
+        }
     }
 }
 

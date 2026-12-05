@@ -2961,13 +2961,14 @@ pub(super) fn type_lacks_default(ty: &crate::parser::TypeExpr, scope: &Scope) ->
 /// [`type_lacks_default`], having followed `aliases` type aliases.
 fn lacks_default(ty: &crate::parser::TypeExpr, scope: &Scope, seen: &mut Vec<String>) -> bool {
     use crate::parser::TypeExpr;
-    let mut named = |name: &str| {
+    let mut named = |name: &str, mut written_quoted: bool| {
         let mark = seen.len();
         let mut name = name;
         // A chain of plain aliases is followed in a loop, not by recursion.
         let lacks = loop {
             // A marked alternative is read as it is written, not as a quoted name.
-            let marked = name.starts_with('*');
+            let written_quoted = std::mem::take(&mut written_quoted);
+            let marked = name.starts_with('*') && !written_quoted;
             let bare = name.trim_start_matches('*');
             // A quoted alias or class may be named like a nullable or a generic
             // type.
@@ -3014,15 +3015,19 @@ fn lacks_default(ty: &crate::parser::TypeExpr, scope: &Scope, seen: &mut Vec<Str
         lacks
     };
     match ty {
-        TypeExpr::Named(name) | TypeExpr::Constrained(name, _, BaseForm::Text) => named(name),
-        TypeExpr::Generic(name, _) => named(name),
+        TypeExpr::Named(name) | TypeExpr::Constrained(name, _, BaseForm::Text) => {
+            named(name, false)
+        }
+        TypeExpr::Constrained(name, _, BaseForm::Quoted) => named(name, true),
+        TypeExpr::Generic(name, _) => named(name, false),
         // A union without a `*` alternative has no default, and neither has
         // one that marks a type without one.
         TypeExpr::Union(variants) => match variants.iter().find(|variant| is_default_type(variant))
         {
             Some(TypeExpr::Named(name) | TypeExpr::Constrained(name, _, BaseForm::Text)) => {
-                named(name)
+                named(name, false)
             }
+            Some(TypeExpr::Constrained(name, _, BaseForm::Quoted)) => named(name, true),
             Some(_) => false,
             None => true,
         },

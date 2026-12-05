@@ -9704,14 +9704,13 @@ fn emptiness_checks_read_no_values() {
 #[test]
 fn a_waiting_generated_element_waits_with_the_enclosing_body() {
     // Verified against pkl 0.33.1.
-    for body in [
-        "this[2]; when (true) { this[0] }; 5",
-        "this[2]; for (i in List(0)) { this[i] }; 5",
-        "when (true) { this[1] }; 5",
+    for (body, length) in [
+        ("this[2]; when (true) { this[0] }; 5", 3),
+        ("this[2]; for (i in List(0)) { this[i] }; 5", 3),
+        ("when (true) { this[1] }; 5", 2),
     ] {
         let src = format!("y = new Listing {{ {body} }}\n");
-        let y = eval(&src)["y"].clone();
-        assert!(y.as_array().unwrap().iter().all(|v| v == 5), "{src}: {y}");
+        assert_eq!(eval(&src)["y"], serde_json::json!(vec![5; length]), "{src}");
     }
 }
 
@@ -9736,16 +9735,15 @@ fn a_skipped_branch_local_does_not_fail_on_a_missing_property() {
 #[test]
 fn a_generated_element_reads_what_a_later_entry_replaces() {
     // Verified against pkl 0.33.1.
-    for body in [
-        "when (true) { this[0] }; [0] = 9",
-        "when (true) { this[0] }; [0] = 9; this[0]",
-        "for (i in List(0)) { this[i] }; [0] = 9",
-        "when (true) { this[0] }; when (true) { [0] = 9 }",
-        "this[0]; for (i in List(0)) { [i] = 9 }",
+    for (body, length) in [
+        ("when (true) { this[0] }; [0] = 9", 2),
+        ("when (true) { this[0] }; [0] = 9; this[0]", 3),
+        ("for (i in List(0)) { this[i] }; [0] = 9", 2),
+        ("when (true) { this[0] }; when (true) { [0] = 9 }", 2),
+        ("this[0]; for (i in List(0)) { [i] = 9 }", 2),
     ] {
         let src = format!("local base = new Listing {{ 0 }}\ny = (base) {{ {body} }}\n");
-        let y = eval(&src)["y"].clone();
-        assert!(y.as_array().unwrap().iter().all(|v| v == 9), "{src}: {y}");
+        assert_eq!(eval(&src)["y"], serde_json::json!(vec![9; length]), "{src}");
     }
 }
 
@@ -10005,4 +10003,432 @@ fn a_lexical_binding_wins_over_an_inherited_member_inside_a_function() {
         let src = format!("{head}{body}");
         assert_eq!(eval(&src)["y"], serde_json::json!(y), "{src}");
     }
+}
+
+#[test]
+fn a_mapping_local_may_read_one_declared_after_it() {
+    // Verified against pkl 0.33.1.
+    for (body, expected) in [
+        (
+            "local x = g.apply(1); local g = (n) -> n + 1; [\"a\"] = x",
+            serde_json::json!({"a": 2}),
+        ),
+        (
+            "local x = f.apply(); local f = () -> this[\"k\"]; [\"a\"] = x; [\"k\"] = 5",
+            serde_json::json!({"a": 5, "k": 5}),
+        ),
+        (
+            "local x = f.apply(); local f = () -> q; local q = this[\"k\"]; [\"a\"] = x; [\"k\"] = 5",
+            serde_json::json!({"a": 5, "k": 5}),
+        ),
+    ] {
+        let src = format!("y = new Mapping {{ {body} }}\n");
+        assert_eq!(eval(&src)["y"], expected, "{src}");
+    }
+}
+
+#[test]
+fn a_mapping_local_reads_the_mapping_as_this() {
+    // Verified against pkl 0.33.1.
+    let src = "y = new Mapping { [\"b\"] = 1; local x = this[\"b\"]; [\"a\"] = x }\n";
+    assert_eq!(eval(src)["y"], serde_json::json!({"b": 1, "a": 1}));
+}
+
+#[test]
+fn a_waiting_generator_holds_back_every_key_it_replaces() {
+    // Verified against pkl 0.33.1.
+    let src = "local base = new Mapping<String, Int> { [\"a\"] = 10; [\"b\"] = 20 }\n\
+               y = (base) { when (true) { [\"a\"] = this[\"k\"]; [\"b\"] = this[\"k\"] }; \
+               [\"x\"] = this[\"a\"]; [\"z\"] = this[\"b\"]; [\"k\"] = 5 }\n";
+    assert_eq!(
+        eval(src)["y"],
+        serde_json::json!({"a": 5, "b": 5, "x": 5, "z": 5, "k": 5})
+    );
+}
+
+#[test]
+fn an_alias_of_a_mapping_function_reads_a_later_key() {
+    // Verified against pkl 0.33.1.
+    let src = "y = new Mapping { local q = this[\"k\"]; local f = () -> q; local g = f; \
+               [\"a\"] = g.apply(); [\"k\"] = 5 }\n";
+    assert_eq!(eval(src)["y"], serde_json::json!({"a": 5, "k": 5}));
+}
+
+#[test]
+fn a_reader_of_a_waiting_member_waits_with_it() {
+    // Verified against pkl 0.33.1.
+    for (body, b) in [
+        ("a = this[\"k\"]; b = a + 1; [\"k\"] = 1", 2),
+        ("a = this[\"k\"]; b = this.a + 1; [\"k\"] = 1", 2),
+        ("a = this[\"k\"]; b = c; c = a; [\"k\"] = 1", 1),
+        ("a = this[\"k\"]; b = c; c = d; d = a; [\"k\"] = 1", 1),
+    ] {
+        let src = format!("local a = 10\ny = new Dynamic {{ {body} }}\n");
+        let y = eval(&src)["y"].clone();
+        assert_eq!((&y["a"], &y["b"]), (&1.into(), &b.into()), "{src}");
+    }
+}
+
+#[test]
+fn an_amended_listing_function_recurses_through_the_final_elements() {
+    // Verified against pkl 0.33.1.
+    let src = "local base = new Listing {\n  (n) -> if (n == 0) this[1] else this[0].apply(n - 1)\n  5\n}\n\
+               local l = (base) { [1] = 9 }\nlocal m = (l) { [1] = 7; 3 }\n\
+               y = m[0].apply(30)\nz = l[0].apply(30)\nu = base[0].apply(30)\n";
+    let result = eval(src);
+    assert_eq!(
+        (&result["y"], &result["z"], &result["u"]),
+        (&7.into(), &9.into(), &5.into())
+    );
+}
+
+#[test]
+fn a_mapping_value_replacing_an_inherited_entry_cannot_read_it() {
+    // Verified against pkl 0.33.1.
+    for amendment in [
+        "[\"a\"] = this[\"a\"] + 1",
+        "[\"a\"] = this[\"b\"] + this[\"a\"]; [\"b\"] = 2",
+    ] {
+        for ty in ["", "<String, Int>"] {
+            let src = format!(
+                "local base = new Mapping{ty} {{ [\"a\"] = 10 }}\ny = (base) {{ {amendment} }}\n"
+            );
+            // An untyped `Mapping` is amended elsewhere, and reports the key.
+            let reported = if ty.is_empty() {
+                "Cannot find key"
+            } else {
+                "stack overflow"
+            };
+            let message = eval_fails(&src);
+            assert!(message.contains(reported), "{src}: {message}");
+        }
+    }
+}
+
+#[test]
+fn an_amendment_replays_headers_reading_this_or_outer() {
+    // Verified against pkl 0.33.1.
+    let root = |leaf: &str| {
+        format!(
+            "local root = new Dynamic {{\n  k = \"root\"\n  mid = new Dynamic {{\n    k = \"mid\"\n    leaf = {leaf}\n  }}\n}}\n"
+        )
+    };
+    for (leaf, amendment, expected) in [
+        (
+            "new Dynamic { [outer.k] = 1 }",
+            "{ x = 2 }",
+            serde_json::json!({"root": 1, "x": 2}),
+        ),
+        (
+            "new Mapping<String, Int> { [outer.k] = 1 }",
+            "{ [\"x\"] = 2 }",
+            serde_json::json!({"root": 1, "x": 2}),
+        ),
+        (
+            "new Listing { when (outer.k == \"root\") { 1 } }",
+            "{ 2 }",
+            serde_json::json!([1, 2]),
+        ),
+        (
+            "new Dynamic { when (outer.k == \"root\") { a = 1 } }",
+            "{ x = 2 }",
+            serde_json::json!({"a": 1, "x": 2}),
+        ),
+    ] {
+        let src = format!("{}y = (root.mid.leaf) {amendment}\n", root(leaf));
+        assert_eq!(eval(&src)["y"], expected, "{src}");
+    }
+    for mapping in ["new Mapping<String, Int>", "new Mapping"] {
+        let src = format!(
+            "local holder = new Dynamic {{ k = \"a\"; m = {mapping} {{ [this.k] = 1 }} }}\n\
+             local other = new Dynamic {{ k = \"q\"; n = (holder.m) {{ [this.k] = 2 }} }}\n\
+             y = other.n\n"
+        );
+        assert_eq!(
+            eval(&src)["y"],
+            serde_json::json!({"a": 1, "q": 2}),
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn amending_a_failed_inherited_mapping_entry_keeps_its_failure() {
+    // Verified against pkl 0.33.1.
+    for (ty, entry) in [
+        (
+            "<String, Listing<Int>>",
+            "[\"bad\"] { when (throw(\"boom\")) { 1 } }",
+        ),
+        ("<String, Listing<Int>>", "[\"bad\"] = throw(\"boom\")"),
+        ("<String, Dynamic>", "[\"bad\"] = throw(\"boom\")"),
+    ] {
+        let head = format!(
+            "local base = new Mapping{ty} {{ {entry} }}\n\
+             local m = (base) {{ [\"bad\"] {{ 2 }} }}\n"
+        );
+        assert_eq!(
+            eval(&format!("{head}y = m.length\n"))["y"],
+            serde_json::json!(1)
+        );
+        let error = eval_fails(&format!("{head}y = m[\"bad\"]\n"));
+        assert!(error.contains("boom"), "{head}: {error}");
+    }
+    let replaced = "local base = new Mapping<String, Listing<Int>> { [\"bad\"] = throw(\"boom\") }\n\
+                    y = ((base) { [\"bad\"] = new { 2 } })[\"bad\"]\n";
+    assert_eq!(eval(replaced)["y"], serde_json::json!([2]));
+}
+
+#[test]
+fn a_quoted_constrained_abstract_type_has_no_default() {
+    // Verified against pkl 0.33.1.
+    for ty in ["`Abs`(true)", "*`Abs`(true)|Int"] {
+        let src = format!("abstract class Abs {{}}\nclass Z {{ x: {ty} }}\ny = new Z {{}}.x\n");
+        let error = eval_fails(&src);
+        assert!(error.contains("value is undefined"), "{src}: {error}");
+    }
+}
+
+#[test]
+fn an_element_waits_for_what_a_later_body_adds_to_a_member() {
+    // Verified against pkl 0.33.1.
+    let head = "local base = new Dynamic { m = new Dynamic {} }\n";
+    for (body, y) in [
+        ("this.m.z; when (true) { m { z = 1 } }", 1),
+        ("m.z; when (true) { m { z = 1 } }", 1),
+        ("this.m.z + 1; when (true) { m { z = 1 } }", 2),
+    ] {
+        let src = format!("{head}local d = (base) {{ {body} }}\ny = d[0]\n");
+        assert_eq!(eval(&src)["y"], serde_json::json!(y), "{src}");
+    }
+    let nested = "local base = new Dynamic { m = new Dynamic { n = new Dynamic {} } }\n\
+                  local d = (base) { this.m.n.z; when (true) { m { n { z = 1 } } } }\n\
+                  y = d[0]\n";
+    assert_eq!(eval(nested)["y"], serde_json::json!(1));
+    // An amendment that never runs leaves the failure on the element alone.
+    let src = format!(
+        "{head}local d = (base) {{ this.m.z; when (false) {{ m {{ z = 1 }} }}; w = 2 }}\ny = d.w\n"
+    );
+    assert_eq!(eval(&src)["y"], serde_json::json!(2));
+    assert!(eval_fails(&format!("{src}z = d[0]\n")).contains("Cannot find property `z`"));
+}
+
+#[test]
+fn a_mapping_answers_its_lookups() {
+    // Verified against pkl 0.33.1.
+    for (body, expected) in [
+        (
+            "[\"a\"] = 1; [\"b\"] = this.getOrNull(\"a\"); [\"c\"] = this.getOrNull(\"z\") ?? 5",
+            serde_json::json!({"a": 1, "b": 1, "c": 5}),
+        ),
+        (
+            "[\"a\"] = 1; [\"b\"] = this.containsValue(1)",
+            serde_json::json!({"a": 1, "b": true}),
+        ),
+    ] {
+        let src = format!("y = new Mapping {{ {body} }}\n");
+        assert_eq!(eval(&src)["y"], expected, "{src}");
+    }
+    let src = "local m = new Mapping { [\"a\"] = 1 }\ny = m.getOrNull(\"a\")\n";
+    assert_eq!(eval(src)["y"], 1);
+    let src = "local m = new Mapping { [\"a\"] = 1; [\"b\"] = 2 }\n\
+               y = m.fold(0, (n, k, v) -> n + v)\nz = m.containsValue(2)\n";
+    let result = eval(src);
+    assert_eq!((&result["y"], &result["z"]), (&3.into(), &true.into()));
+}
+
+#[test]
+fn a_dynamic_member_waits_for_an_entry_that_is_still_waiting() {
+    // Verified against pkl 0.33.1.
+    let src =
+        "y = new Dynamic { marker = 0; [\"x\"] = this[\"y\"]; [\"y\"] = 1; z = this[\"x\"] }\n";
+    assert_eq!(
+        eval(src)["y"],
+        serde_json::json!({"marker": 0, "x": 1, "y": 1, "z": 1})
+    );
+    let never = "y = new Dynamic { marker = 0; [\"x\"] = this[\"y\"]; z = this[\"x\"] }\nw = y.z\n";
+    assert!(eval_fails(never).contains("Cannot find key"));
+}
+
+#[test]
+fn waiting_members_and_entries_recover_beside_a_waiting_element() {
+    // Verified against pkl 0.33.1.
+    let src = "local o = new Dynamic { a = this[\"k\"]; b = c; c = a; [\"k\"] = 1; \
+               when (true) { d + 1 }; d = 9 }\ny = List(o.a, o.b, o.c, o[0], o.d)\n";
+    assert_eq!(eval(src)["y"], serde_json::json!([1, 1, 1, 10, 9]));
+}
+
+#[test]
+fn a_listing_body_defines_an_index_once() {
+    // Verified against pkl 0.33.1.
+    for body in [
+        "when (true) { [0] = 1 }; [0] = 2",
+        "for (i in List(1, 2)) { [0] = i }",
+        "for (i in List(0, 1)) { when (i == 0) { [0] = this[1] } else { [0] = 9 } }; 5",
+    ] {
+        let src = format!("local base = new Listing {{ 0 }}\ny = (base) {{ {body} }}\n");
+        assert!(
+            eval_fails(&src).contains("Duplicate definition of member `0`."),
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn a_waiting_mapping_entry_keeps_its_key() {
+    // Verified against pkl 0.33.1.
+    let src =
+        "y = new Mapping { [\"a\"] = this[\"b\"]; [\"empty\"] = this.isEmpty; [\"b\"] = 1 }\n";
+    assert_eq!(
+        eval(src)["y"],
+        serde_json::json!({"a": 1, "empty": false, "b": 1})
+    );
+}
+
+#[test]
+fn an_earlier_entry_reads_the_replacement_of_an_inherited_one() {
+    // Verified against pkl 0.33.1.
+    for ty in ["", "<String, Int>"] {
+        let src = format!(
+            "local base = new Mapping{ty} {{ [\"a\"] = 1 }}\n\
+             y = (base) {{ [\"b\"] = this[\"a\"]; [\"a\"] = 2 }}\n"
+        );
+        assert_eq!(
+            eval(&src)["y"],
+            serde_json::json!({"a": 2, "b": 2}),
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn a_nested_element_waits_for_an_enclosing_generator_to_amend() {
+    // Verified against pkl 0.33.1.
+    for (element, amendment, read) in [
+        ("n = new Dynamic { m.z }", "m { z = 1 }", "d.n[0]"),
+        (
+            "n = new Dynamic { m[\"k\"] }",
+            "m { [\"k\"] = 1 }",
+            "d.n[0]",
+        ),
+        ("n = new Listing { m.z }", "m { z = 1 }", "d.n[0]"),
+        ("n { m.z }", "m { z = 1 }", "d.n[0]"),
+    ] {
+        let src = format!(
+            "local base = new Dynamic {{ m = new Dynamic {{}} }}\n\
+             local d = (base) {{ {element}; when (true) {{ {amendment} }} }}\ny = {read}\n"
+        );
+        assert_eq!(eval(&src)["y"], 1, "{src}");
+        // Left unamended, only reading the element fails.
+        let src = format!(
+            "local base = new Dynamic {{ m = new Dynamic {{}} }}\n\
+             local d = (base) {{ {element}; when (false) {{ {amendment} }}; other = 2 }}\n\
+             y = d.other\n"
+        );
+        assert_eq!(eval(&src)["y"], 2, "{src}");
+    }
+}
+
+#[test]
+fn a_mapping_lookup_reads_only_the_entries_it_reaches() {
+    // Verified against pkl 0.33.1.
+    let src = "local m = new Mapping { [\"a\"] = 1; [\"b\"] = throw(\"entry\") }\n\
+               y = m.containsValue(1)\n";
+    assert_eq!(eval(src)["y"], true);
+    let base = "local m = new Mapping { [\"a\"] = 1; [\"b\"] = throw(\"entry\") }\n";
+    for (read, reported) in [
+        ("m.containsValue(2)", "entry"),
+        ("m.fold(0, (acc, k, v) -> throw(\"operator\"))", "operator"),
+        ("m.fold(0, (acc, k, v) -> acc + v)", "entry"),
+    ] {
+        let message = eval_fails(&format!("{base}y = {read}\n"));
+        assert!(message.contains(reported), "{read}: {message}");
+    }
+}
+
+#[test]
+fn a_marked_quoted_alias_keeps_its_default() {
+    // Verified against pkl 0.33.1.
+    let src =
+        "typealias `Int<X>` = Dynamic\nclass Z { x: *`Int<X>`(true)|String }\ny = new Z {}.x\n";
+    assert_eq!(eval(src)["y"], serde_json::json!({}));
+}
+
+#[test]
+fn an_inherited_header_does_not_read_a_local_an_amendment_redeclares() {
+    // Verified against pkl 0.33.1.
+    let src = "k = \"outer\"\n\
+               base = new Dynamic { local k = \"inner\"; [k] { v = k }; [\"n\"] { [k] = 2 } }\n\
+               y = (base) { local k = \"amended\" }\n";
+    assert_eq!(
+        eval(src)["y"],
+        serde_json::json!({"outer": {"v": "inner"}, "n": {"inner": 2}})
+    );
+    let src = "k = true\n\
+               base = new Dynamic { local k = false; when (k) { res = 1 } else { res = 0 } }\n\
+               y = (base) { local k = false }\n";
+    assert_eq!(eval(src)["y"]["res"], 1);
+}
+
+#[test]
+fn super_in_a_nested_header_is_not_a_read_of_the_enclosing_member() {
+    // Verified against pkl 0.33.1.
+    let src = "foo { res1 = 15\n\
+               const local f = () -> new Dynamic { [if (true) \"ok\" else super.res1] = 1 }\n\
+               result = f.apply() }\n";
+    assert_eq!(eval(src)["foo"]["result"], serde_json::json!({"ok": 1}));
+}
+
+#[test]
+fn contains_value_reads_only_what_it_compares() {
+    // Verified against pkl 0.33.1.
+    for src in [
+        "local m = Map(\"a\", new Listing { throw(\"element\") }, \"b\", 2)\ny = m.containsValue(2)\n",
+        "y = new Mapping { [\"a\"] = new Listing { throw(\"element\") }; [\"b\"] = 2 }.containsValue(2)\n",
+        "y = new Mapping { [\"a\"] = new Dynamic { x = throw(\"element\") }; [\"b\"] = 2 }.containsValue(2)\n",
+    ] {
+        assert_eq!(eval(src)["y"], true, "{src}");
+    }
+}
+
+#[test]
+fn comparing_listings_of_one_length_reads_every_element() {
+    // Verified against pkl 0.33.1.
+    let base = "local a = new Listing { 1; throw(\"element\") }\nlocal b = new Listing { 2; 3 }\n";
+    for read in ["a == b", "b == a", "Map(\"a\", a).containsValue(b)"] {
+        let message = eval_fails(&format!("{base}y = {read}\n"));
+        assert!(message.contains("element"), "{read}: {message}");
+    }
+}
+
+#[test]
+fn a_listing_local_keeps_an_element_no_generator_amends() {
+    // Verified against pkl 0.33.1.
+    for (generator, read, expected) in [
+        ("when (false) { m { z = 1 } }", "n[1]", 2),
+        ("when (true) { m { z = 1 } }", "n[0]", 1),
+    ] {
+        let src = format!(
+            "local base = new Dynamic {{ m = new Dynamic {{}} }}\n\
+             local d = (base) {{\n\
+             local n = new Listing {{ m.z; 2 }}\n\
+             {generator}\n\
+             result = {read}\n\
+             }}\n\
+             y = d.result\n"
+        );
+        assert_eq!(eval(&src)["y"], expected, "{generator}");
+    }
+}
+
+#[test]
+fn a_waiting_mapping_entry_keeps_its_place_among_the_keys() {
+    // Verified against pkl 0.33.1.
+    let src = "local m = new Mapping { [\"a\"] = this[\"k\"]; [\"b\"] = 1; [\"c\"] = 2; [\"k\"] = 5 }\n\
+               local n = new Mapping { [\"z\"] = 0; [\"a\"] = this[\"k\"]; [\"b\"] = this[\"c\"]; [\"d\"] = 3; [\"c\"] = 2; [\"k\"] = 5 }\n\
+               y = m.keys.toList().join(\",\")\n\
+               w = n.keys.toList().join(\",\")\n";
+    let out = eval(src);
+    assert_eq!(out["y"], "a,b,c,k");
+    assert_eq!(out["w"], "z,a,b,d,c,k");
 }

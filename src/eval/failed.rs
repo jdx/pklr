@@ -101,6 +101,12 @@ impl Evaluator {
         if !self.failed_seen {
             return Ok(());
         }
+        // These stop at the entry that answers, so they check each as it comes.
+        if matches!(member, "containsValue" | "fold")
+            && matches!(value, Value::Object(_, Some(source)) if source.kind == ObjectKind::Mapping)
+        {
+            return Ok(());
+        }
         // These ask a `Dynamic` about its properties, which its elements are
         // not, so they read none.
         if matches!(value, Value::List(items) if items.kind() == ListKind::Dynamic)
@@ -409,9 +415,13 @@ impl Evaluator {
             {
                 return Ok(false);
             }
-            // The elements of a `Dynamic` are all read, like its members.
+            // The elements of a `Listing` or `Dynamic` are all read, like the
+            // members of an object.
             (Value::List(a_items), Value::List(b_items))
-                if !matches!(a_items.kind(), ListKind::Set | ListKind::Dynamic) =>
+                if !matches!(
+                    a_items.kind(),
+                    ListKind::Listing | ListKind::Set | ListKind::Dynamic
+                ) =>
             {
                 // The walk ends at a difference, so a pair met before was equal.
                 if !seen.insert((a_items.storage_addr(), b_items.storage_addr())) {

@@ -1443,7 +1443,7 @@ impl Evaluator {
                 // amendment path, which preserves Listing-shaped entry bodies.
             } else {
                 let (inherited_scope, mut amendment_scope) =
-                    mapping_amendment_scopes(base_src.scope(), base_src.scope_declared(), scope);
+                    mapping_amendment_scopes(base_src, scope);
                 amendment_scope.set("super", base.clone());
                 let mut receiver_entries = base_map
                     .keys()
@@ -1577,7 +1577,7 @@ impl Evaluator {
                 || (base_src.kind == ObjectKind::Mapping && has_mapping_default)
             {
                 let (inherited_scope, mut amendment_scope) =
-                    mapping_amendment_scopes(base_src.scope(), base_src.scope_declared(), scope);
+                    mapping_amendment_scopes(base_src, scope);
                 amendment_scope.set("super", base.clone());
                 let mut receiver_entries = base_map
                     .keys()
@@ -2548,6 +2548,13 @@ fn class_unresolved(ty: &crate::parser::TypeExpr, declaring: &Scope) -> bool {
 /// `entry` as the base wrote it, reading `shadowed` members as the base held
 /// them even where an amendment declares a `local` of the same name.
 pub(super) fn shadow_local_reads(entry: &Entry, shadowed: &[(Name, Value)]) -> Entry {
+    shadow_entry_reads(entry, shadowed, false)
+}
+
+/// [`shadow_local_reads`] of an entry, whose key, spread, condition or
+/// collection reads the locals too when the body holding it is `nested` in the
+/// base's: those of the base's own body read the scope around it.
+fn shadow_entry_reads(entry: &Entry, shadowed: &[(Name, Value)], nested: bool) -> Entry {
     if shadowed.is_empty() {
         return entry.clone();
     }
@@ -2557,22 +2564,23 @@ pub(super) fn shadow_local_reads(entry: &Entry, shadowed: &[(Name, Value)]) -> E
             Box::new(expr.clone()),
         )
     };
+    let header = |expr: &Expr| if nested { wrap(expr) } else { expr.clone() };
     let prop = match entry {
         Entry::Property(prop) => prop,
         Entry::DynProperty(key, value) => {
             // A body stays visible, so it still amends an inherited entry.
             let value = match value {
-                Expr::ObjectBody(body) => Expr::ObjectBody(shadow_body(body, shadowed)),
+                Expr::ObjectBody(body) => Expr::ObjectBody(shadow_body(body, shadowed, true)),
                 value => wrap(value),
             };
-            return Entry::DynProperty(wrap(key), value);
+            return Entry::DynProperty(header(key), value);
         }
         Entry::Elem(expr) => return Entry::Elem(wrap(expr)),
-        Entry::Spread(expr) => return Entry::Spread(wrap(expr)),
+        Entry::Spread(expr) => return Entry::Spread(header(expr)),
         Entry::Predicate(test, value) => return Entry::Predicate(wrap(test), wrap(value)),
         Entry::ForGenerator(generator) => {
             let mut generator = generator.clone();
-            generator.collection = wrap(&generator.collection);
+            generator.collection = header(&generator.collection);
             // The loop's own variables hide a saved local of the same name.
             let inner: Vec<(Name, Value)> = shadowed
                 .iter()
@@ -2581,17 +2589,17 @@ pub(super) fn shadow_local_reads(entry: &Entry, shadowed: &[(Name, Value)]) -> E
                 })
                 .cloned()
                 .collect();
-            generator.body = shadow_body(&generator.body, &inner);
+            generator.body = shadow_body(&generator.body, &inner, nested);
             return Entry::ForGenerator(generator);
         }
         Entry::WhenGenerator(generator) => {
             let mut generator = generator.clone();
-            generator.condition = wrap(&generator.condition);
-            generator.body = shadow_body(&generator.body, shadowed);
+            generator.condition = header(&generator.condition);
+            generator.body = shadow_body(&generator.body, shadowed, nested);
             generator.else_body = generator
                 .else_body
                 .as_ref()
-                .map(|body| shadow_body(body, shadowed));
+                .map(|body| shadow_body(body, shadowed, nested));
             return Entry::WhenGenerator(generator);
         }
         _ => return entry.clone(),
@@ -2644,7 +2652,7 @@ pub(super) fn shadow_local_reads(entry: &Entry, shadowed: &[(Name, Value)]) -> E
         let inner = without_declared(&seen, &body);
         prop.body = Some(Arc::new(
             body.iter()
-                .map(|entry| shadow_local_reads(entry, &inner))
+                .map(|entry| shadow_entry_reads(entry, &inner, true))
                 .collect(),
         ));
     }
@@ -2722,10 +2730,10 @@ fn shadow_type_list(types: &[TypeExpr], shadowed: &[(Name, Value)]) -> Option<Ve
     )
 }
 
-fn shadow_body(body: &Body, shadowed: &[(Name, Value)]) -> Body {
+fn shadow_body(body: &Body, shadowed: &[(Name, Value)], nested: bool) -> Body {
     let inner = without_declared(shadowed, body);
     body.iter()
-        .map(|entry| shadow_local_reads(entry, &inner))
+        .map(|entry| shadow_entry_reads(entry, &inner, nested))
         .collect::<Vec<_>>()
         .into()
 }
