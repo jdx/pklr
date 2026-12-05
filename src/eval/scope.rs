@@ -27,6 +27,30 @@ pub(super) const CONSTRAINED_VALUE: &str = "\0pklr:constrained-value";
 /// `refreshed_listing_this`).
 pub(super) const LISTING_FUNCTIONS: &str = "\0pklr:listing-functions";
 
+/// Bound with such a function: the names besides `this` that it captured the
+/// listing under, which are given the same value.
+pub(super) const LISTING_ALIASES: &str = "\0pklr:listing-aliases";
+
+/// The names `captured` binds its listing under besides `this`.
+fn listing_aliases(captured: &ScopeMap) -> impl Iterator<Item = &str> {
+    let names = match captured.get(LISTING_ALIASES) {
+        Some(Value::List(names)) => Some(names.iter()),
+        _ => None,
+    };
+    names.into_iter().flatten().filter_map(|name| match name {
+        Value::String(name) => Some(&**name),
+        _ => None,
+    })
+}
+
+/// Gives the listing a function element captured, under every name it did.
+pub(super) fn set_listing_this(captured: &mut ScopeMap, this: &Value) {
+    let aliases = listing_aliases(captured).map(name_of).collect::<Vec<_>>();
+    for name in aliases.into_iter().chain([name_of("this")]) {
+        captured.insert(name, this.clone());
+    }
+}
+
 /// The `this` a call of a function element sees. Each function element in it is
 /// made to see that `this` too, so that calling one from another reaches the
 /// whole listing again, however deep.
@@ -51,7 +75,7 @@ fn refreshed_listing_this(captured: &ScopeMap) -> Option<Value> {
             continue;
         }
         let mut env = Arc::clone(env);
-        Arc::make_mut(&mut env).insert("this".into(), this.clone());
+        set_listing_this(Arc::make_mut(&mut env), this);
         let function = Value::Lambda(Arc::clone(params), Arc::clone(body), env);
         refreshed
             .get_or_insert_with(|| list.clone())
@@ -253,6 +277,9 @@ impl Scope {
         }
         let mut call = scope.child();
         if let Some(this) = refreshed_listing_this(captured) {
+            for name in listing_aliases(captured) {
+                call.set(name, this.clone());
+            }
             call.set("this", this);
         }
         call

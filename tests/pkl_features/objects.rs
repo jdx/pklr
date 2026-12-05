@@ -10553,3 +10553,15 @@ fn a_name_a_mapping_local_binds_itself_does_not_order_it() {
         assert_eq!(out["y"]["a"], 1, "{body}");
     }
 }
+
+#[test]
+fn a_recursive_listing_function_sees_the_final_listing_through_a_name_for_this() {
+    // Verified against pkl 0.33.1.
+    let src = "local base = new Listing { let (t = this) (n) -> if (n == 0) t[1] else t[0].apply(n - 1); 5 }\n\
+               local y = (base) { [1] = 7 }\n\
+               z = y[0].apply(10)\n\
+               w = base[0].apply(10)\n";
+    let out = eval(src);
+    assert_eq!(out["z"], 7);
+    assert_eq!(out["w"], 5);
+}
