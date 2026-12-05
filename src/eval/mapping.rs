@@ -1727,9 +1727,10 @@ impl Evaluator {
         // A direct entry may read through `this` a key a later entry writes, so
         // one that does not find it waits for the entries after it, keeping
         // its place.
-        // Each keeps the inherited values it is replacing, if any: until it
-        // succeeds those keys are unread too, so their readers wait with it.
-        type Replaced = Vec<(Arc<str>, Value)>;
+        // Each keeps its keys in the map meanwhile, with the inherited values
+        // it is replacing, if any: until it succeeds those keys are unread, so
+        // their readers wait with it.
+        type Replaced = Vec<(Arc<str>, Option<Value>)>;
         let mut waiting: Vec<(&crate::parser::Entry, usize, Replaced)> = Vec::new();
         // Evaluate an entry, undoing it if it did not find a key.
         let attempt = |ev: &mut Self,
@@ -1765,17 +1766,28 @@ impl Evaluator {
             (*map, *defined_keys) = before;
             let message: Arc<str> = message.into();
             let replaced: Replaced = written
-                .iter()
-                .filter_map(|key| {
-                    let key = equivalent_mapping_key(map, key)?;
-                    let inherited = map.insert(key.clone(), Value::Failed(message.clone()))?;
-                    Some((key, inherited))
+                .into_iter()
+                .map(|key| {
+                    let key = equivalent_mapping_key(map, &key).unwrap_or(key);
+                    let inherited = map.insert(key.clone(), Value::Failed(message.clone()));
+                    (key, inherited)
                 })
                 .collect();
             ev.failed_seen |= !replaced.is_empty();
             Ok(Some(replaced))
         };
+        // An inherited entry that a later one replaces is unread by those
+        // before, which wait for the replacement.
+        let mut unreplaced = if bind_mapping_this && !map.is_empty() {
+            self.hide_replaced_entries(entries, &late, map)
+        } else {
+            Vec::new()
+        };
         for (index, entry) in entries.iter().enumerate() {
+            if let Some(at) = unreplaced.iter().position(|(entry, ..)| *entry == index) {
+                let (_, key, inherited) = unreplaced.swap_remove(at);
+                map.insert(key, inherited);
+            }
             // A spread writes keys nothing names, so it cannot wait. A
             // generator waits as a whole.
             let may_wait = bind_mapping_this
@@ -1801,25 +1813,43 @@ impl Evaluator {
             while at < waiting.len() {
                 let (entry, position, replaced) = &waiting[at];
                 let (entry, position) = (*entry, *position);
+                // A key that only held its place is added again.
+                let mut held = 0;
                 for (key, inherited) in replaced {
-                    map.insert(key.clone(), inherited.clone());
+                    match inherited {
+                        Some(inherited) => {
+                            map.insert(key.clone(), inherited.clone());
+                        }
+                        None => held += usize::from(map.shift_remove(key).is_some()),
+                    }
                 }
+                // Where the entry's keys go, once what held their place is gone.
+                let start = position - held;
                 let before = map.len();
                 if !retrying {
                     eval_entry(self, entry, map, defined_keys)?;
                 } else if let Some(replaced) = attempt(self, entry, map, defined_keys)? {
+                    let again = map.len() - before;
+                    for offset in 0..again {
+                        let from = before + offset;
+                        map.move_index(from, (start + offset).min(from));
+                    }
+                    waiting[at].1 = start + again;
                     waiting[at].2 = replaced;
+                    for (_, later, _) in &mut waiting[at + 1..] {
+                        *later = *later + again - held;
+                    }
                     at += 1;
                     continue;
                 }
                 let added = map.len() - before;
                 for offset in 0..added {
                     let from = before + offset;
-                    map.move_index(from, (position + offset).min(from));
+                    map.move_index(from, (start + offset).min(from));
                 }
                 waiting.remove(at);
                 for (_, later, _) in &mut waiting[at..] {
-                    *later += added;
+                    *later = *later + added - held;
                 }
                 recovered = true;
             }
@@ -1982,6 +2012,50 @@ impl Evaluator {
             values.push(value);
         }
         Ok((scope, values))
+    }
+}
+
+impl Evaluator {
+    /// Replaces each inherited value in `map` that a later entry of `entries`
+    /// replaces by a missing key, if an entry before it reads `this`. Returns
+    /// them, each with the entry replacing it.
+    fn hide_replaced_entries(
+        &mut self,
+        entries: &[Entry],
+        late: &LateLocals<'_>,
+        map: &mut ObjectMap,
+    ) -> Vec<(usize, Arc<str>, Value)> {
+        let mut hidden = Vec::new();
+        let mut read = false;
+        for (index, entry) in entries.iter().enumerate() {
+            if read
+                && let Entry::DynProperty(Expr::String(written), value) = entry
+                && !matches!(value, Expr::ObjectBody(_))
+                && let written = Value::String(written.clone())
+                && let Ok(key) = value_to_key(&written)
+                && let Some(key) = equivalent_mapping_key(map, &key)
+            {
+                let missing = format!(
+                    "Cannot find key `{}`.",
+                    super::stdlib::render_value(&written)
+                );
+                if let Some(inherited) = map.insert(key.clone(), Value::Failed(missing.into())) {
+                    self.failed_seen = true;
+                    hidden.push((index, key, inherited));
+                }
+            }
+            if entry_reads_late(entry, late) {
+                // A spread cannot wait for the replacement.
+                if !matches!(
+                    entry,
+                    Entry::DynProperty(..) | Entry::ForGenerator(..) | Entry::WhenGenerator(..)
+                ) {
+                    break;
+                }
+                read = true;
+            }
+        }
+        hidden
     }
 }
 

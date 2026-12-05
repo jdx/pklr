@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::value::{ListLayer, ListLayers};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Mutex;
 
 impl Evaluator {
     /// Read one member of the amended receiver without forcing unrelated
@@ -190,7 +190,7 @@ impl Evaluator {
         depth: usize,
         items: &mut Vec<Value>,
         elem_class: Option<&Arc<Value>>,
-        enclosing: Option<Enclosing<'_>>,
+        mut enclosing: Option<Enclosing<'_>>,
     ) -> Result<()> {
         let mut listing_scope = scope.open_body();
         listing_scope.keeps_header |= super::entries::headers_name_a_member(entries);
@@ -231,6 +231,11 @@ impl Evaluator {
                 .iter()
                 .filter(|entry| matches!(entry, Entry::Elem(_)))
                 .count();
+        // The indexes defined so far, also by the bodies around a generator's.
+        let mut written = enclosing
+            .as_mut()
+            .map(|outer| std::mem::take(outer.written))
+            .unwrap_or_default();
         // Elements that read through `this` one still to come.
         let mut waiting: Vec<(usize, Expr, Scope)> = Vec::new();
         // A generator body's enclosing one may still add what an element reads.
@@ -310,7 +315,7 @@ impl Evaluator {
                         waiting.push((items.len(), rewritten, listing_scope.clone()));
                         items.push(Value::Failed(PENDING_ELEMENT.into()));
                     } else {
-                        items.push(self.defer_member_error(element)?)
+                        items.push(self.defer_listing_element(element)?)
                     }
                 }
                 Entry::Elem(expr) => {
@@ -323,7 +328,7 @@ impl Evaluator {
                         if reads_this && is_function_of_this(&expr) {
                             functions.push((items.len(), expr, elem_scope));
                         }
-                        items.push(self.defer_member_error(element)?)
+                        items.push(self.defer_listing_element(element)?)
                     }
                 }
                 Entry::DynProperty(index, value) => {
@@ -354,6 +359,11 @@ impl Evaluator {
                                 parent_len as i64 - 1
                             ))
                         })?;
+                    if !written.insert(index) {
+                        return Err(Error::Eval(format!(
+                            "Duplicate definition of member `{index}`."
+                        )));
+                    }
                     let element = if let Expr::ObjectBody(entries) = value {
                         self.eval_value_amendment(
                             items[index].clone(),
@@ -416,6 +426,7 @@ impl Evaluator {
                                 waiting: &mut waiting,
                                 functions: &mut functions,
                                 replaced: &later,
+                                written: &mut written,
                             }),
                         )?;
                     }
@@ -444,6 +455,7 @@ impl Evaluator {
                                 waiting: &mut waiting,
                                 functions: &mut functions,
                                 replaced: &later,
+                                written: &mut written,
                             }),
                         )?;
                     }
@@ -453,6 +465,7 @@ impl Evaluator {
         }
         // Those of a generator body wait with the body around it.
         if let Some(enclosing) = enclosing {
+            *enclosing.written = written;
             enclosing.waiting.append(&mut waiting);
             enclosing.functions.append(&mut functions);
             return Ok(());
@@ -471,7 +484,7 @@ impl Evaluator {
                 if is_pending_element(&element, false) {
                     waiting.push((position, expr, elem_scope));
                 } else {
-                    items[position] = self.defer_member_error(element)?;
+                    items[position] = self.defer_listing_element(element)?;
                     recovered = true;
                 }
             }
@@ -552,6 +565,8 @@ struct Enclosing<'a> {
     functions: &'a mut Vec<(usize, Expr, Scope)>,
     /// The indexes that entries after the generator replace.
     replaced: &'a [usize],
+    /// The indexes the whole body has defined so far.
+    written: &'a mut std::collections::HashSet<usize>,
 }
 
 /// The indexes replaced after entry `at`, here or around this body.
@@ -880,8 +895,14 @@ impl Evaluator {
 
 /// A number naming a listing whose function elements are linked.
 fn next_listing() -> i64 {
-    static LISTINGS: AtomicI64 = AtomicI64::new(0);
-    LISTINGS.fetch_add(1, Ordering::Relaxed)
+    // A `Mutex` rather than an `AtomicI64`, which 32-bit targets such as
+    // powerpc and mips lack.
+    static LISTINGS: Mutex<i64> = Mutex::new(0);
+    let mut next = LISTINGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *next += 1;
+    *next
 }
 
 /// Makes the functions a replay marked see the final elements, however deep
