@@ -9598,3 +9598,27 @@ fn an_element_waits_for_what_a_later_body_adds_to_a_member() {
     assert_eq!(eval(&src)["y"], serde_json::json!(2));
     assert!(eval_fails(&format!("{src}z = d[0]\n")).contains("Cannot find property `z`"));
 }
+
+#[test]
+fn a_mapping_answers_its_lookups() {
+    // Verified against pkl 0.33.1.
+    for (body, expected) in [
+        (
+            "[\"a\"] = 1; [\"b\"] = this.getOrNull(\"a\"); [\"c\"] = this.getOrNull(\"z\") ?? 5",
+            serde_json::json!({"a": 1, "b": 1, "c": 5}),
+        ),
+        (
+            "[\"a\"] = 1; [\"b\"] = this.containsValue(1)",
+            serde_json::json!({"a": 1, "b": true}),
+        ),
+    ] {
+        let src = format!("y = new Mapping {{ {body} }}\n");
+        assert_eq!(eval(&src)["y"], expected, "{src}");
+    }
+    let src = "local m = new Mapping { [\"a\"] = 1 }\ny = m.getOrNull(\"a\")\n";
+    assert_eq!(eval(src)["y"], 1);
+    let src = "local m = new Mapping { [\"a\"] = 1; [\"b\"] = 2 }\n\
+               y = m.fold(0, (n, k, v) -> n + v)\nz = m.containsValue(2)\n";
+    let result = eval(src);
+    assert_eq!((&result["y"], &result["z"]), (&3.into(), &true.into()));
+}
