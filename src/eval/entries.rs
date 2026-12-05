@@ -822,20 +822,25 @@ impl Evaluator {
             st.awaits_key = awaits_later_key(entries, entry_index, last_key)
                 || awaits_waiting_key(entries, entry_index, &failed_entries);
             st.awaits_member = reads_awaiting(entry, &st.awaiting);
-            let rollback = (!st.failed_locals.is_empty() || st.awaits_key || st.awaits_member)
-                .then(|| st.clone());
+            let may_defer = !st.failed_locals.is_empty() || st.awaits_key || st.awaits_member;
+            // A bare element changes nothing before it fails, so there is
+            // nothing to restore: copying the elements so far for each would
+            // take quadratic time.
+            let rollback = (may_defer && !matches!(entry, Entry::Elem(_))).then(|| st.clone());
             let result = self.eval_output_entry(&cx, &mut st, entry_index, entry);
             let awaited = std::mem::take(&mut st.awaits_key);
             let awaited_member = std::mem::take(&mut st.awaits_member);
             match result {
                 Ok(()) => {}
                 Err(Error::Eval(message))
-                    if rollback.is_some()
+                    if may_defer
                         && (!st.failed_locals.is_empty()
                             || awaited_member
                             || (awaited && missing_key(&message).is_some())) =>
                 {
-                    st = rollback.expect("checked by the guard");
+                    if let Some(rollback) = rollback {
+                        st = rollback;
+                    }
                     st.awaits_key = false;
                     st.awaits_member = false;
                     if let Entry::Property(prop) = entry
@@ -877,7 +882,12 @@ impl Evaluator {
         if !st.awaiting.is_empty() {
             while !st.failed_properties.is_empty() {
                 let properties = self.retry_properties_once(&cx, &mut st)?;
-                let entries = self.retry_entries_once(&cx, &mut st, &mut failed_entries)?;
+                let entries = self.retry_entries_once(
+                    &cx,
+                    &mut st,
+                    &mut failed_entries,
+                    &mut deferred_elements,
+                )?;
                 if !(properties || entries) {
                     break;
                 }
@@ -2397,6 +2407,7 @@ impl Evaluator {
         cx: &BodyContext<'a, '_>,
         st: &mut BodyState<'a>,
         failed_entries: &mut Vec<FailedEntry>,
+        deferred: &mut [(usize, usize, usize)],
     ) -> Result<bool> {
         let mut recovered_entry = false;
         for at in 0..failed_entries.len() {
@@ -2424,7 +2435,14 @@ impl Evaluator {
                 Ok(()) => {
                     recovered_entry = true;
                     failed_entries[at].done = true;
-                    restore_places(cx.entries, st, &before, failed_entries, at);
+                    let elements = restore_places(cx.entries, st, &before, failed_entries, at);
+                    // A generator still to run stands after what a failed
+                    // entry before it added.
+                    for (index, position, _) in &mut *deferred {
+                        if *index > entry_index {
+                            *position += elements;
+                        }
+                    }
                     restore_this_order(cx, st, &before);
                 }
                 Err(Error::Eval(message)) => {
@@ -2449,7 +2467,7 @@ impl Evaluator {
         mut failed_entries: Vec<FailedEntry>,
     ) -> Result<()> {
         while !failed_entries.is_empty() {
-            let recovered_entry = self.retry_entries_once(cx, st, &mut failed_entries)?;
+            let recovered_entry = self.retry_entries_once(cx, st, &mut failed_entries, &mut [])?;
             if !recovered_entry {
                 // What still waits for a `local` never gets it, so an element
                 // or entry keeps its failure.
@@ -2854,11 +2872,31 @@ fn entry_may_write_key(entry: &Entry) -> bool {
 
 /// Whether the entry at `index` reads `this` before the last entry of the body
 /// that may write a key.
-/// Whether `entry` reads one of the members in `awaiting`.
+/// Whether `entry` reads one of the members in `awaiting`, by name or through
+/// `this`.
 fn reads_awaiting(entry: &Entry, awaiting: &[Name]) -> bool {
-    awaiting
+    if awaiting.is_empty() {
+        return false;
+    }
+    if awaiting
         .iter()
         .any(|name| entries_mention(std::slice::from_ref(entry), name))
+    {
+        return true;
+    }
+    let exprs = match entry {
+        Entry::Elem(expr) | Entry::Spread(expr) => [Some(expr), None],
+        Entry::DynProperty(key, value) => [Some(key), Some(value)],
+        Entry::Property(prop) => [prop.value.as_ref(), None],
+        Entry::ForGenerator(generator) => [Some(&generator.collection), None],
+        Entry::WhenGenerator(generator) => [Some(&generator.condition), None],
+        _ => [None, None],
+    };
+    let awaiting = awaiting.iter().cloned().collect();
+    exprs
+        .into_iter()
+        .flatten()
+        .any(|expr| receiver_reads_non_const(expr, &awaiting, false).is_some())
 }
 
 pub(super) fn entry_mentions_this(entry: &Entry) -> bool {
@@ -3437,7 +3475,7 @@ fn restore_places(
     before: &BodyState,
     failed: &mut [FailedEntry],
     at: usize,
-) {
+) -> usize {
     let (index, element, mut member) = (failed[at].index, failed[at].element, failed[at].member);
     // Pkl lists properties before entries, and one that recovered since the
     // entry failed may stand past its place. So may a member written before
@@ -3466,6 +3504,7 @@ fn restore_places(
         later.element += elements;
         later.member += members;
     }
+    elements
 }
 
 /// Move the members `this` gained since `before` to where they now stand in

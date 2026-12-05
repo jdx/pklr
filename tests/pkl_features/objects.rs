@@ -10217,3 +10217,52 @@ fn a_waiting_mapping_entry_keeps_its_place_among_the_keys() {
     assert_eq!(out["y"], "a,b,c,k");
     assert_eq!(out["w"], "z,a,b,d,c,k");
 }
+
+#[test]
+fn a_recovered_entry_keeps_a_later_generator_element_in_place() {
+    // Verified against pkl 0.33.1.
+    let src = "local o = new Dynamic {\n\
+               this[\"k\"]\n\
+               a = this[\"k\"]\n\
+               b = c\n\
+               c = a\n\
+               [\"k\"] = 1\n\
+               when (true) { d + 1 }\n\
+               d = 9\n\
+               }\n\
+               x = List(o[0], o[1])\n";
+    assert_eq!(eval(src)["x"], serde_json::json!([1, 10]));
+}
+
+#[test]
+fn an_element_waits_for_a_waiting_property_read_through_this() {
+    // Verified against pkl 0.33.1.
+    let src = "local o = new Dynamic { a = this[\"k\"]; [\"k\"] = 1; this.a + 1 }\n\
+               x = o[0]\n";
+    assert_eq!(eval(src)["x"], 2);
+}
+
+#[test]
+fn a_listing_function_chosen_by_an_expression_sees_later_elements() {
+    // Verified against pkl 0.33.1.
+    let src = "local o = new Listing { if (true) (() -> this[1] == null) else (() -> false); null }\n\
+               x = o[0].apply()\n";
+    assert_eq!(eval(src)["x"], true);
+}
+
+#[test]
+fn an_earlier_mapping_entry_waits_for_a_replacement_however_it_is_found() {
+    // Verified against pkl 0.33.1.
+    for body in [
+        "[\"b\"] = this[\"a\"]; [key] = 2",
+        "[\"b\"] = this[\"a\"]; local q = this; [\"a\"] = 2",
+        "[\"b\"] = this[\"a\"]; when (this != null) {}; [\"a\"] = 2",
+    ] {
+        let src = format!(
+            "local key = \"a\"\n\
+             local base = new Mapping<String, Int> {{ [\"a\"] = 1 }}\n\
+             y = (base) {{ {body} }}\n"
+        );
+        assert_eq!(eval(&src)["y"]["b"], 2, "{body}");
+    }
+}

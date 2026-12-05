@@ -312,7 +312,7 @@ impl Evaluator {
                     let rewritten = element;
                     let element = self.eval_expr(&rewritten, &listing_scope, depth + 1);
                     if reads_this && is_pending_element(&element, may_add) {
-                        waiting.push((items.len(), rewritten, listing_scope.clone()));
+                        waiting.push((items.len(), rewritten, forget_this(listing_scope.clone())));
                         items.push(Value::Failed(PENDING_ELEMENT.into()));
                     } else {
                         items.push(self.defer_listing_element(element)?)
@@ -322,11 +322,11 @@ impl Evaluator {
                     let (expr, elem_scope) = typed_listing_elem(expr, &listing_scope, elem_class);
                     let element = self.eval_expr(&expr, &elem_scope, depth + 1);
                     if reads_this && is_pending_element(&element, may_add) {
-                        waiting.push((items.len(), expr, elem_scope));
+                        waiting.push((items.len(), expr, forget_this(elem_scope)));
                         items.push(Value::Failed(PENDING_ELEMENT.into()));
                     } else {
-                        if reads_this && is_function_of_this(&expr) {
-                            functions.push((items.len(), expr, elem_scope));
+                        if reads_this && is_function_of_this(&element, &expr) {
+                            functions.push((items.len(), expr, forget_this(elem_scope)));
                         }
                         items.push(self.defer_listing_element(element)?)
                     }
@@ -378,12 +378,12 @@ impl Evaluator {
                             typed_listing_elem(value, &listing_scope, elem_class);
                         let element = self.eval_expr(&value, &elem_scope, depth + 1);
                         if reads_this && is_pending_element(&element, may_add) {
-                            waiting.push((index, value, elem_scope));
+                            waiting.push((index, value, forget_this(elem_scope)));
                             items[index] = Value::Failed(PENDING_ELEMENT.into());
                             continue;
                         }
-                        if reads_this && is_function_of_this(&value) {
-                            functions.push((index, value, elem_scope));
+                        if reads_this && is_function_of_this(&element, &value) {
+                            functions.push((index, value, forget_this(elem_scope)));
                         }
                         element
                     };
@@ -482,8 +482,11 @@ impl Evaluator {
                 elem_scope.set("this", Value::List(ListValue::new(this_kind, snapshot)));
                 let element = self.eval_expr(&expr, &elem_scope, depth + 1);
                 if is_pending_element(&element, false) {
-                    waiting.push((position, expr, elem_scope));
+                    waiting.push((position, expr, forget_this(elem_scope)));
                 } else {
+                    if is_function_of_this(&element, &expr) {
+                        functions.push((position, expr, forget_this(elem_scope)));
+                    }
                     items[position] = self.defer_listing_element(element)?;
                     recovered = true;
                 }
@@ -602,9 +605,16 @@ fn generates_replacement(entry: &Entry) -> bool {
     }
 }
 
-/// Whether `expr` is a function literal that reads `this`.
-fn is_function_of_this(expr: &Expr) -> bool {
-    matches!(expr, Expr::Lambda(..)) && mapping_entry_mentions_this(expr)
+/// Whether `element`, made by `expr`, is a function that may read `this`.
+fn is_function_of_this(element: &Result<Value>, expr: &Expr) -> bool {
+    matches!(element, Ok(Value::Lambda(..))) && mapping_entry_mentions_this(expr)
+}
+
+/// `scope` without the elements `this` holds in it: a scope kept for later gets
+/// them anew, and each copy of them takes memory.
+fn forget_this(mut scope: Scope) -> Scope {
+    scope.set("this", Value::Null);
+    scope
 }
 
 /// What a listing body makes late bound.
