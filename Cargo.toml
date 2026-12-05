@@ -118,3 +118,9 @@ required-features = ["native-io"]
 name = "external_reader"
 harness = false
 required-features = ["external-readers"]
+
+# The benchmarks (tak.toml) gate on instruction counts of a release build. With
+# one codegen unit, what gets inlined does not shift with how the crate happens
+# to be split across units. Dependents build pklr with their own profile.
+[profile.release]
+codegen-units = 1

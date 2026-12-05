@@ -25,7 +25,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # Restores target/ and the registry from the last push to main, and saves
+      # only on pushes to main. Each job has its own cache-generation because
+      # the generated key does not name the job.
+      - uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
+        with:
+          cache-generation: test-v1
       - run: cargo test
       - run: cargo test --all-features
       - run: cargo test --no-default-features --features native-io
@@ -52,7 +57,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
+        with:
+          cache-generation: windows-v1
       - run: cargo test --all-features --lib file_uri_path_preserves_unc_authority
       - run: cargo test --all-features --test pkl_features encoded_file_uris_resolve_amends_imports_and_extends
       - run: cargo test --all-features --test integration analyze_imports_decodes_file_uri_paths
@@ -65,13 +72,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+      # Installed before the cache step so its key follows the MSRV compiler,
+      # which is what both builds below use, and not the runner's stable.
+      - run: rustup toolchain install 1.89.0 --profile minimal
+      - uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
+        with:
+          toolchain: "1.89.0"
+          cache-generation: msrv-v1
       - run: cargo msrv verify
       - name: Test the reqwest-only HTTP backend on the MSRV
-        run: |
-          rustup toolchain install 1.89.0 --profile minimal
-          cargo +1.89.0 test --no-default-features --features reqwest --test reqwest
+        run: cargo +1.89.0 test --no-default-features --features reqwest --test reqwest
   semver:
     runs-on: ubuntu-latest
     timeout-minutes: 10
