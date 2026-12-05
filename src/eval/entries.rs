@@ -359,7 +359,7 @@ impl Evaluator {
                     // type-aware evaluator so single-type and union mappings both keep
                     // mapping defaults plus converter type metadata after amendment.
                     let (inherited_scope, mut amendment_scope) =
-                        mapping_amendment_scopes(src.scope(), src.scope_declared(), scope);
+                        mapping_amendment_scopes(src, scope);
                     amendment_scope.set(
                         "super",
                         Value::Object(Arc::clone(existing_map), Some(Arc::clone(src))),
@@ -547,6 +547,8 @@ impl Evaluator {
             receiver_members,
         );
         self.open_bodies.pop();
+        let open = self.open_bodies.len();
+        self.settled_bodies.retain(|body| *body < open);
         result
     }
 
@@ -745,6 +747,7 @@ impl Evaluator {
             awaits_key: false,
             awaits_member: false,
             awaiting: Vec::new(),
+            amendments_done: false,
         };
         self.record_unset_members(&cx, &mut st);
         // First pass: collect locals, class definitions, and type aliases in
@@ -822,7 +825,8 @@ impl Evaluator {
             // rollback arm below cannot be taken.
             let last_key =
                 *last_key.get_or_insert_with(|| entries.iter().rposition(entry_may_write_key));
-            st.awaits_key = awaits_later_key(entries, entry_index, last_key);
+            st.awaits_key = awaits_later_key(entries, entry_index, last_key)
+                || awaits_waiting_key(entries, entry_index, &failed_entries);
             st.awaits_member = reads_awaiting(entry, &st.awaiting);
             let rollback = (!st.failed_locals.is_empty() || st.awaits_key || st.awaits_member)
                 .then(|| st.clone());
@@ -844,6 +848,14 @@ impl Evaluator {
                         && (awaited || awaited_member)
                     {
                         st.awaiting.push(prop.name.clone());
+                        // Until it binds, a read of it waits too, instead of
+                        // finding an enclosing or inherited member.
+                        if cx.binds_declared(&prop.name) {
+                            st.child_scope
+                                .declare_poisoned(prop.name.clone(), message.clone());
+                        } else {
+                            st.child_scope.poison(prop.name.clone(), message.clone());
+                        }
                     }
                     failed_entries.push(FailedEntry {
                         index: entry_index,
@@ -861,6 +873,22 @@ impl Evaluator {
             }
         }
         st.shadow = None;
+        self.settled_bodies
+            .push(self.open_bodies.len().saturating_sub(1));
+        // A local that waited for a generator here keeps what is still not
+        // found as the failure of its element.
+        self.retry_failed_locals(&cx, &mut st)?;
+        // A property and an entry waiting for a member may each need the other,
+        // so both are retried until neither recovers.
+        if !st.awaiting.is_empty() {
+            while !st.failed_properties.is_empty() {
+                let properties = self.retry_properties_once(&cx, &mut st)?;
+                let entries = self.retry_entries_once(&cx, &mut st, &mut failed_entries)?;
+                if !(properties || entries) {
+                    break;
+                }
+            }
+        }
         // Revisit only the ordinary value properties deferred because they
         // read a still-pending local. Once no deferred property recovers, the
         // first current error is the one Pkl surfaces.
@@ -868,6 +896,7 @@ impl Evaluator {
         // Elements that read a later member are evaluated now that it is
         // bound, and keep their place among the elements.
         let mut inserted = 0;
+        st.amendments_done = failed_entries.is_empty();
         for (entry_index, position, resume) in deferred_elements {
             let before = st.elements.len();
             st.resume_from = resume;
@@ -1696,7 +1725,11 @@ impl Evaluator {
             }
             // What can never be found waits with them, to be kept as the
             // member's failure.
-            Err(Error::Eval(message)) if retryable || self.never_binds(cx, &message) => {
+            Err(Error::Eval(message))
+                if retryable
+                    || self.never_binds(cx, &message)
+                    || self.awaits_generator(&message, self.open_bodies.len()) =>
+            {
                 // This body declaration shadows an enclosing or
                 // inherited property even while its local
                 // dependency is unresolved. Keep later members
@@ -1751,16 +1784,22 @@ impl Evaluator {
             Err(Error::Eval(message))
                 if (!st.failed_locals.is_empty() && !st.retries_done)
                     || (st.awaits_key && missing_key(&message).is_some())
+                    // An enclosing body may be yet to amend what was read.
+                    || self.awaits_generator(&message, self.open_bodies.len().saturating_sub(1))
                     || !(super::failed::is_deferrable_member_failure(&message)
                         // What can never be found is the failure of this value
                         // alone.
                         || (missing_key(&message).is_some_and(|key| {
                             self.open_bodies.iter().all(|body| never_writes(body, key))
                         }))
-                        // A member this body declares may only be waiting.
+                        // A member this body declares may only be waiting, as
+                        // may one it adds to a member it amends.
                         || (self.never_binds(cx, &message)
-                            && !missing_name(&message)
-                                .is_some_and(|name| declares(cx.entries, name)))) =>
+                            && !missing_name(&message).is_some_and(|name| {
+                                declares(cx.entries, name)
+                                    || (!(st.retries_done || st.amendments_done)
+                                        && amendment_declares(cx.entries, name))
+                            }))) =>
             {
                 Err(Error::Eval(message))
             }
@@ -1782,6 +1821,43 @@ impl Evaluator {
                 .iter()
                 .any(|body| declares(body, name))
     }
+    /// The value of a listing body's element, keeping its failure unless an
+    /// enclosing body may be yet to amend what it did not find.
+    pub(super) fn defer_listing_element(&mut self, result: Result<Value>) -> Result<Value> {
+        match result {
+            Err(Error::Eval(message))
+                if self.awaits_generator(&message, self.open_bodies.len()) =>
+            {
+                Err(Error::Eval(message))
+            }
+            other => self.defer_member_error(other),
+        }
+    }
+
+    /// Whether a generator of one of the first `bodies` open bodies, not yet
+    /// run, amends a member with what `message` says was not found.
+    fn awaits_generator(&self, message: &str, bodies: usize) -> bool {
+        let name = missing_name(message);
+        let key = missing_key(message);
+        if name.is_none() && key.is_none() {
+            return false;
+        }
+        self.open_bodies
+            .iter()
+            .take(bodies)
+            .enumerate()
+            .filter(|(index, _)| !self.settled_bodies.contains(index))
+            .any(|(_, body)| {
+                body.iter().any(|entry| {
+                    matches!(entry, Entry::WhenGenerator(_))
+                        && (name.is_some_and(|name| {
+                            amendment_declares(std::slice::from_ref(entry), name)
+                        }) || key
+                            .is_some_and(|key| amendment_writes(std::slice::from_ref(entry), key)))
+                })
+            })
+    }
+
     /// Evaluate a dynamic member, `[key] = value` or `[key] { ... }`, which
     /// amends an existing entry of that key.
     fn eval_dynamic_entry(
@@ -2083,54 +2159,53 @@ impl Evaluator {
     /// Evaluate again the value properties deferred because they read a
     /// still-pending local. Once no deferred property recovers, the first
     /// current error is the one Pkl surfaces.
+    /// Evaluate each deferred property again. Returns whether any bound.
+    fn retry_properties_once(&mut self, cx: &BodyContext, st: &mut BodyState) -> Result<bool> {
+        let mut retrying = std::mem::take(&mut st.failed_properties);
+        let mut recovered_property = false;
+        for (entry_index, _) in retrying.drain(..) {
+            let Entry::Property(prop) = &cx.entries[entry_index] else {
+                unreachable!("only properties are deferred");
+            };
+            let active_scope = scope_for_object_entry(
+                entry_index,
+                &st.child_scope,
+                cx.entry_scopes,
+                &cx.entry_owners,
+                cx.own_body_scope(),
+            );
+            let deferred_before = self.unresolved_deferred;
+            let evaluated = self.eval_property(prop, &active_scope, cx.depth);
+            let evaluated = match evaluated {
+                Ok(_)
+                    if !self.defer_unresolved_names
+                        && self.unresolved_deferred != deferred_before =>
+                {
+                    Err(Error::Eval(self.last_unresolved.clone()))
+                }
+                other => other,
+            };
+            match evaluated {
+                Ok(value) => {
+                    drop(active_scope);
+                    if let Some(value) = value {
+                        self.bind_object_property_value(cx, st, prop, value, entry_index, true)?;
+                    }
+                    recovered_property = true;
+                }
+                Err(Error::Eval(message)) => {
+                    drop(active_scope);
+                    st.failed_properties.push((entry_index, message));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(recovered_property)
+    }
+
     fn retry_failed_properties(&mut self, cx: &BodyContext, st: &mut BodyState) -> Result<()> {
         while !st.failed_properties.is_empty() {
-            let mut retrying = std::mem::take(&mut st.failed_properties);
-            let mut recovered_property = false;
-            for (entry_index, _) in retrying.drain(..) {
-                let Entry::Property(prop) = &cx.entries[entry_index] else {
-                    unreachable!("only properties are deferred");
-                };
-                let active_scope = scope_for_object_entry(
-                    entry_index,
-                    &st.child_scope,
-                    cx.entry_scopes,
-                    &cx.entry_owners,
-                    cx.own_body_scope(),
-                );
-                let deferred_before = self.unresolved_deferred;
-                let evaluated = self.eval_property(prop, &active_scope, cx.depth);
-                let evaluated = match evaluated {
-                    Ok(_)
-                        if !self.defer_unresolved_names
-                            && self.unresolved_deferred != deferred_before =>
-                    {
-                        Err(Error::Eval(self.last_unresolved.clone()))
-                    }
-                    other => other,
-                };
-                match evaluated {
-                    Ok(value) => {
-                        drop(active_scope);
-                        if let Some(value) = value {
-                            self.bind_object_property_value(
-                                cx,
-                                st,
-                                prop,
-                                value,
-                                entry_index,
-                                true,
-                            )?;
-                        }
-                        recovered_property = true;
-                    }
-                    Err(Error::Eval(message)) => {
-                        drop(active_scope);
-                        st.failed_properties.push((entry_index, message));
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
+            let recovered_property = self.retry_properties_once(cx, st)?;
             if !recovered_property {
                 // A bare name that still does not resolve is a failed member
                 // once the retries have run out.
@@ -2321,6 +2396,54 @@ impl Evaluator {
             .insert(prop.name.clone(), PoisonedMember { message, rendered });
     }
 
+    /// Evaluate each failed entry again, dropping those that recover. Returns
+    /// whether any did.
+    fn retry_entries_once<'a>(
+        &mut self,
+        cx: &BodyContext<'a, '_>,
+        st: &mut BodyState<'a>,
+        failed_entries: &mut Vec<FailedEntry>,
+    ) -> Result<bool> {
+        let mut recovered_entry = false;
+        for at in 0..failed_entries.len() {
+            let entry_index = failed_entries[at].index;
+            let entry = &cx.entries[entry_index];
+            let before = st.clone();
+            // Its own member is not poisoned while it is evaluated.
+            if let Entry::Property(prop) = entry
+                && st.awaiting.contains(&prop.name)
+                && st.child_scope.poisoned.contains_key(&*prop.name)
+            {
+                Arc::make_mut(&mut st.child_scope.poisoned).shift_remove(&*prop.name);
+            }
+            st.awaits_key = !st.retries_done
+                && (awaits_later_key(
+                    cx.entries,
+                    entry_index,
+                    cx.entries.iter().rposition(entry_may_write_key),
+                ) || awaits_waiting_key(cx.entries, entry_index, failed_entries));
+            st.awaits_member = !st.retries_done && reads_awaiting(entry, &st.awaiting);
+            let result = self.eval_output_entry(cx, st, entry_index, entry);
+            st.awaits_key = false;
+            st.awaits_member = false;
+            match result {
+                Ok(()) => {
+                    recovered_entry = true;
+                    failed_entries[at].done = true;
+                    restore_places(cx.entries, st, &before, failed_entries, at);
+                    restore_this_order(cx, st, &before);
+                }
+                Err(Error::Eval(message)) => {
+                    *st = before;
+                    failed_entries[at].message = message;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        failed_entries.retain(|failed| !failed.done);
+        Ok(recovered_entry)
+    }
+
     /// Evaluate again the non-property output entries that failed while a
     /// local was pending, restoring the body's state after each that fails
     /// again. Once none recovers, the first current error is the one Pkl
@@ -2332,36 +2455,7 @@ impl Evaluator {
         mut failed_entries: Vec<FailedEntry>,
     ) -> Result<()> {
         while !failed_entries.is_empty() {
-            let mut recovered_entry = false;
-            for at in 0..failed_entries.len() {
-                let entry_index = failed_entries[at].index;
-                let entry = &cx.entries[entry_index];
-                let before = st.clone();
-                st.awaits_key = !st.retries_done
-                    && awaits_later_key(
-                        cx.entries,
-                        entry_index,
-                        cx.entries.iter().rposition(entry_may_write_key),
-                    );
-                st.awaits_member = !st.retries_done && reads_awaiting(entry, &st.awaiting);
-                let result = self.eval_output_entry(cx, st, entry_index, entry);
-                st.awaits_key = false;
-                st.awaits_member = false;
-                match result {
-                    Ok(()) => {
-                        recovered_entry = true;
-                        failed_entries[at].done = true;
-                        restore_places(cx.entries, st, &before, &mut failed_entries, at);
-                        restore_this_order(cx, st, &before);
-                    }
-                    Err(Error::Eval(message)) => {
-                        *st = before;
-                        failed_entries[at].message = message;
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            failed_entries.retain(|failed| !failed.done);
+            let recovered_entry = self.retry_entries_once(cx, st, &mut failed_entries)?;
             if !recovered_entry {
                 // What still waits for a `local` never gets it, so an element
                 // or entry keeps its failure.
@@ -2644,6 +2738,9 @@ struct BodyState<'a> {
     awaits_member: bool,
     /// The members that wait for a key.
     awaiting: Vec<Name>,
+    /// Set for the elements revisited once no entry still waits: every
+    /// amendment of a member has run.
+    amendments_done: bool,
 }
 
 /// Whether a body needs its dynamic member names tracked for duplicates: it
@@ -2778,6 +2875,14 @@ fn awaits_later_key(entries: &[Entry], index: usize, last_key: Option<usize>) ->
     last_key.is_some_and(|last| index < last) && entry_mentions_this(&entries[index])
 }
 
+/// Whether the entry at `index` reads through `this` while another that may
+/// write a key is still waiting.
+fn awaits_waiting_key(entries: &[Entry], index: usize, waiting: &[FailedEntry]) -> bool {
+    waiting.iter().any(|other| {
+        !other.done && other.index != index && entry_may_write_key(&entries[other.index])
+    }) && entry_mentions_this(&entries[index])
+}
+
 pub(super) fn missing_key(message: &str) -> Option<&str> {
     message
         .strip_prefix("Cannot find key `")
@@ -2793,6 +2898,49 @@ fn never_writes(entries: &[Entry], key: &str) -> bool {
             super::stdlib::render_value(&Value::String(written.clone())) != key
         }
         Entry::Property(_) | Entry::Elem(_) | Entry::ClassDef(..) | Entry::TypeAlias(..) => true,
+        _ => false,
+    })
+}
+
+/// Whether a body these entries amend a member with, at any depth, writes the
+/// key rendered as `key`.
+fn amendment_writes(entries: &[Entry], key: &str) -> bool {
+    let within = |body: &[Entry]| {
+        body.iter().any(|entry| {
+            matches!(entry, Entry::DynProperty(Expr::String(written), _)
+                if super::stdlib::render_value(&Value::String(written.clone())) == key)
+        }) || amendment_writes(body, key)
+    };
+    entries.iter().any(|entry| match entry {
+        Entry::Property(prop) => prop.body.as_ref().is_some_and(|body| within(body)),
+        Entry::DynProperty(_, Expr::ObjectBody(body)) => within(body),
+        Entry::ForGenerator(generator) => amendment_writes(&generator.body, key),
+        Entry::WhenGenerator(generator) => {
+            amendment_writes(&generator.body, key)
+                || generator
+                    .else_body
+                    .as_ref()
+                    .is_some_and(|body| amendment_writes(body, key))
+        }
+        _ => false,
+    })
+}
+
+/// Whether a body these entries amend a member with, at any depth, declares
+/// `name`.
+fn amendment_declares(entries: &[Entry], name: &str) -> bool {
+    let within = |body: &[Entry]| declares(body, name) || amendment_declares(body, name);
+    entries.iter().any(|entry| match entry {
+        Entry::Property(prop) => prop.body.as_ref().is_some_and(|body| within(body)),
+        Entry::DynProperty(_, Expr::ObjectBody(body)) => within(body),
+        Entry::ForGenerator(generator) => amendment_declares(&generator.body, name),
+        Entry::WhenGenerator(generator) => {
+            amendment_declares(&generator.body, name)
+                || generator
+                    .else_body
+                    .as_ref()
+                    .is_some_and(|body| amendment_declares(body, name))
+        }
         _ => false,
     })
 }
@@ -2853,7 +3001,7 @@ pub(super) fn const_local_reads_non_const(
         .into_iter()
         .find(|name| non_const_members.contains(name))
         .map(|name| name.to_string())
-        .or_else(|| this_member_reads_non_const(expr, non_const_members))?;
+        .or_else(|| receiver_reads_non_const(expr, non_const_members, true))?;
     Some(format!(
         "Cannot reference property `{name}` from here because it is not `const`."
     ))
@@ -2861,42 +3009,43 @@ pub(super) fn const_local_reads_non_const(
 
 /// Return the first non-const member read through a direct `this.member` or
 /// `super.member` expression. Nested object bodies have their own receiver,
-/// so this deliberately does not descend into them.
-pub(super) fn this_member_reads_non_const(
+/// so only their headers are walked, where `this` is still this one and
+/// `super` is not.
+fn receiver_reads_non_const(
     expr: &Expr,
     non_const_members: &HashSet<Name>,
+    supers: bool,
 ) -> Option<String> {
     match expr {
         Expr::Field(base, name) | Expr::NullSafeField(base, name)
-            if matches!(base.as_ref(), Expr::Ident(root) if root == "this" || root == "super")
+            if matches!(base.as_ref(), Expr::Ident(root) if root == "this" || supers && root == "super")
                 && non_const_members.contains(name.as_str()) =>
         {
             Some(name.clone())
         }
         Expr::Field(base, _) | Expr::NullSafeField(base, _) => {
-            this_member_reads_non_const(base, non_const_members)
+            receiver_reads_non_const(base, non_const_members, supers)
         }
         Expr::Index(base, index) | Expr::Binop(_, base, index) => {
-            this_member_reads_non_const(base, non_const_members)
-                .or_else(|| this_member_reads_non_const(index, non_const_members))
+            receiver_reads_non_const(base, non_const_members, supers)
+                .or_else(|| receiver_reads_non_const(index, non_const_members, supers))
         }
-        Expr::Call(callee, args) => {
-            this_member_reads_non_const(callee, non_const_members).or_else(|| {
+        Expr::Call(callee, args) => receiver_reads_non_const(callee, non_const_members, supers)
+            .or_else(|| {
                 args.iter()
-                    .find_map(|arg| this_member_reads_non_const(arg, non_const_members))
-            })
-        }
+                    .find_map(|arg| receiver_reads_non_const(arg, non_const_members, supers))
+            }),
         Expr::If(condition, then_expr, else_expr) => {
-            this_member_reads_non_const(condition, non_const_members)
-                .or_else(|| this_member_reads_non_const(then_expr, non_const_members))
-                .or_else(|| this_member_reads_non_const(else_expr, non_const_members))
+            receiver_reads_non_const(condition, non_const_members, supers)
+                .or_else(|| receiver_reads_non_const(then_expr, non_const_members, supers))
+                .or_else(|| receiver_reads_non_const(else_expr, non_const_members, supers))
         }
-        Expr::Let(_, value, body) => this_member_reads_non_const(value, non_const_members)
-            .or_else(|| this_member_reads_non_const(body, non_const_members)),
+        Expr::Let(_, value, body) => receiver_reads_non_const(value, non_const_members, supers)
+            .or_else(|| receiver_reads_non_const(body, non_const_members, supers)),
         Expr::Is(value, _) | Expr::As(value, _) | Expr::Checked(value, _) => {
-            this_member_reads_non_const(value, non_const_members)
+            receiver_reads_non_const(value, non_const_members, supers)
         }
-        Expr::Lambda(_, value) => this_member_reads_non_const(value, non_const_members),
+        Expr::Lambda(_, value) => receiver_reads_non_const(value, non_const_members, supers),
         Expr::Unop(_, value)
         | Expr::Throw(value)
         | Expr::TemplateLocals(_, value)
@@ -2904,9 +3053,11 @@ pub(super) fn this_member_reads_non_const(
         | Expr::Constraint(value, _)
         | Expr::Read(value, _)
         | Expr::ReadOrNull(value, _)
-        | Expr::ReadGlob(value, _) => this_member_reads_non_const(value, non_const_members),
+        | Expr::ReadGlob(value, _) => receiver_reads_non_const(value, non_const_members, supers),
         Expr::StringInterpolation(parts) => parts.iter().find_map(|part| match part {
-            StringInterpPart::Expr(expr) => this_member_reads_non_const(expr, non_const_members),
+            StringInterpPart::Expr(expr) => {
+                receiver_reads_non_const(expr, non_const_members, supers)
+            }
             StringInterpPart::Literal(_) => None,
         }),
         // New and anonymous-object bodies create their own receivers, but
@@ -2914,7 +3065,7 @@ pub(super) fn this_member_reads_non_const(
         Expr::New(_, entries, _) | Expr::InferredNew(_, entries) | Expr::ObjectBody(entries) => {
             body_headers(entries)
                 .into_iter()
-                .find_map(|expr| this_member_reads_non_const(expr, non_const_members))
+                .find_map(|expr| receiver_reads_non_const(expr, non_const_members, false))
         }
         _ => None,
     }
@@ -3408,6 +3559,6 @@ pub(super) fn headers_name_a_member(entries: &[Entry]) -> bool {
         let mut refs = HashSet::default();
         super::analysis::collect_expr_refs(expr, &mut refs, &HashSet::default());
         refs.iter()
-            .any(|name| &**name == "this" || declares(entries, name))
+            .any(|name| &**name == "this" || &**name == "outer" || declares(entries, name))
     })
 }

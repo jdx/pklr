@@ -1584,11 +1584,9 @@ fn same_value(a: &Value, b: &Value) -> bool {
 /// amendment resolve names in the scope where the amendment was declared.
 /// Both scopes keep which of their names were declared in a body, so an entry's
 /// inherited members still resolve after those names.
-pub(super) fn mapping_amendment_scopes(
-    captured: &ScopeMap,
-    captured_declared: &NameSet,
-    current: &Scope,
-) -> (Scope, Scope) {
+pub(super) fn mapping_amendment_scopes(source: &ObjectSource, current: &Scope) -> (Scope, Scope) {
+    let captured = source.scope();
+    let captured_declared = source.scope_declared();
     let current_declared = current.flatten_declared();
     let mut inherited = Scope::default();
     for (key, value) in captured {
@@ -1623,6 +1621,9 @@ pub(super) fn mapping_amendment_scopes(
     for (key, ty) in current.flatten_type_aliases() {
         amendment.set_type_alias(key, ty);
     }
+    // The inherited entries' headers read what they did where they were
+    // written.
+    inherited.generator_header = source.scope_header().0.clone();
     (inherited, amendment)
 }
 
