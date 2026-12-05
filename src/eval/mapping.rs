@@ -1899,7 +1899,9 @@ fn in_local_order(entries: &[Entry]) -> Vec<&Entry> {
             }
             let mut names = HashSet::default();
             if let Some(value) = &prop.value {
-                collect_unshadowed_names(value, &mut names);
+                // Not a name the value binds itself, as a parameter or a
+                // `let` or `for` variable.
+                collect_expr_refs(value, &mut names, &HashSet::default());
             }
             let mut reads: Vec<usize> = names
                 .iter()
