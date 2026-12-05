@@ -665,6 +665,14 @@ impl Scope {
         }
     }
 
+    /// Poison `name`, dropping any value this level holds for it.
+    pub(super) fn fail(&mut self, name: Name, message: String) {
+        if self.vars.contains_key(&*name) {
+            Arc::make_mut(&mut self.vars).shift_remove(&*name);
+        }
+        self.poison(name, message);
+    }
+
     pub(super) fn poison(&mut self, name: impl Into<Name>, message: String) {
         Arc::make_mut(&mut self.poisoned).insert(name.into(), message);
     }

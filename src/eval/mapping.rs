@@ -1961,7 +1961,9 @@ type LateValue = (Name, std::result::Result<Value, String>);
 fn bind_late(scope: &mut Scope, (name, value): &LateValue) {
     match value {
         Ok(value) => scope.declare(name, value.clone()),
-        Err(message) => scope.poison(name.clone(), message.clone()),
+        // The value it had before goes too: a capture of the scope would
+        // otherwise still hold it.
+        Err(message) => scope.fail(name.clone(), message.clone()),
     }
 }
 
