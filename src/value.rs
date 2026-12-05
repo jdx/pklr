@@ -622,6 +622,11 @@ impl ListValue {
         Arc::make_mut(&mut self.items)[index] = function;
     }
 
+    /// Whether `other` holds the very same items, not merely equal ones.
+    pub(crate) fn shares_items(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.items, &other.items)
+    }
+
     pub(crate) fn layers(&self) -> Option<&Arc<ListLayers>> {
         self.layers.as_ref()
     }

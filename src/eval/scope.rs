@@ -383,6 +383,27 @@ impl Scope {
         scope.generator_header = Some(Arc::new(header));
     }
 
+    /// Takes the elements out of the listing each level holds as `this`, for a
+    /// scope that is kept until it is given a `this` of its own.
+    pub(super) fn forget_listing_this(&mut self) {
+        if matches!(self.vars.get("this"), Some(Value::List(_))) {
+            self.set("this", Value::Null);
+        }
+        if let Some(parent) = &mut self.parent
+            && parent.holds_listing_this()
+        {
+            Arc::make_mut(parent).forget_listing_this();
+        }
+    }
+
+    fn holds_listing_this(&self) -> bool {
+        matches!(self.vars.get("this"), Some(Value::List(_)))
+            || self
+                .parent
+                .as_ref()
+                .is_some_and(|parent| parent.holds_listing_this())
+    }
+
     pub(super) fn child(&self) -> Self {
         Self {
             type_namespace: self.type_namespace.clone(),
