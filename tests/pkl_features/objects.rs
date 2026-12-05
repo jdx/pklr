@@ -10298,3 +10298,11 @@ fn a_generator_body_waits_for_a_waiting_property_read_through_this() {
         assert_eq!(eval(&src)["x"], expected, "{body}");
     }
 }
+
+#[test]
+fn a_listing_element_function_sees_later_elements_through_a_name_for_this() {
+    // Verified against pkl 0.33.1.
+    let src = "local l = new Listing { let (t = this) () -> t[1] + this[2]; 5; 6 }\n\
+               y = l[0].apply()\n";
+    assert_eq!(eval(src)["y"], 11);
+}
