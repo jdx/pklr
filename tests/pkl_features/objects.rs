@@ -9882,3 +9882,111 @@ fn a_mapping_value_replacing_an_inherited_entry_cannot_read_it() {
         }
     }
 }
+
+#[test]
+fn an_amendment_replays_headers_reading_this_or_outer() {
+    // Verified against pkl 0.33.1.
+    let root = |leaf: &str| {
+        format!(
+            "local root = new Dynamic {{\n  k = \"root\"\n  mid = new Dynamic {{\n    k = \"mid\"\n    leaf = {leaf}\n  }}\n}}\n"
+        )
+    };
+    for (leaf, amendment, expected) in [
+        (
+            "new Dynamic { [outer.k] = 1 }",
+            "{ x = 2 }",
+            serde_json::json!({"root": 1, "x": 2}),
+        ),
+        (
+            "new Mapping<String, Int> { [outer.k] = 1 }",
+            "{ [\"x\"] = 2 }",
+            serde_json::json!({"root": 1, "x": 2}),
+        ),
+        (
+            "new Listing { when (outer.k == \"root\") { 1 } }",
+            "{ 2 }",
+            serde_json::json!([1, 2]),
+        ),
+        (
+            "new Dynamic { when (outer.k == \"root\") { a = 1 } }",
+            "{ x = 2 }",
+            serde_json::json!({"a": 1, "x": 2}),
+        ),
+    ] {
+        let src = format!("{}y = (root.mid.leaf) {amendment}\n", root(leaf));
+        assert_eq!(eval(&src)["y"], expected, "{src}");
+    }
+    for mapping in ["new Mapping<String, Int>", "new Mapping"] {
+        let src = format!(
+            "local holder = new Dynamic {{ k = \"a\"; m = {mapping} {{ [this.k] = 1 }} }}\n\
+             local other = new Dynamic {{ k = \"q\"; n = (holder.m) {{ [this.k] = 2 }} }}\n\
+             y = other.n\n"
+        );
+        assert_eq!(
+            eval(&src)["y"],
+            serde_json::json!({"a": 1, "q": 2}),
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn amending_a_failed_inherited_mapping_entry_keeps_its_failure() {
+    // Verified against pkl 0.33.1.
+    for (ty, entry) in [
+        (
+            "<String, Listing<Int>>",
+            "[\"bad\"] { when (throw(\"boom\")) { 1 } }",
+        ),
+        ("<String, Listing<Int>>", "[\"bad\"] = throw(\"boom\")"),
+        ("<String, Dynamic>", "[\"bad\"] = throw(\"boom\")"),
+    ] {
+        let head = format!(
+            "local base = new Mapping{ty} {{ {entry} }}\n\
+             local m = (base) {{ [\"bad\"] {{ 2 }} }}\n"
+        );
+        assert_eq!(
+            eval(&format!("{head}y = m.length\n"))["y"],
+            serde_json::json!(1)
+        );
+        let error = eval_fails(&format!("{head}y = m[\"bad\"]\n"));
+        assert!(error.contains("boom"), "{head}: {error}");
+    }
+    let replaced = "local base = new Mapping<String, Listing<Int>> { [\"bad\"] = throw(\"boom\") }\n\
+                    y = ((base) { [\"bad\"] = new { 2 } })[\"bad\"]\n";
+    assert_eq!(eval(replaced)["y"], serde_json::json!([2]));
+}
+
+#[test]
+fn a_quoted_constrained_abstract_type_has_no_default() {
+    // Verified against pkl 0.33.1.
+    for ty in ["`Abs`(true)", "*`Abs`(true)|Int"] {
+        let src = format!("abstract class Abs {{}}\nclass Z {{ x: {ty} }}\ny = new Z {{}}.x\n");
+        let error = eval_fails(&src);
+        assert!(error.contains("value is undefined"), "{src}: {error}");
+    }
+}
+
+#[test]
+fn an_element_waits_for_what_a_later_body_adds_to_a_member() {
+    // Verified against pkl 0.33.1.
+    let head = "local base = new Dynamic { m = new Dynamic {} }\n";
+    for (body, y) in [
+        ("this.m.z; when (true) { m { z = 1 } }", 1),
+        ("m.z; when (true) { m { z = 1 } }", 1),
+        ("this.m.z + 1; when (true) { m { z = 1 } }", 2),
+    ] {
+        let src = format!("{head}local d = (base) {{ {body} }}\ny = d[0]\n");
+        assert_eq!(eval(&src)["y"], serde_json::json!(y), "{src}");
+    }
+    let nested = "local base = new Dynamic { m = new Dynamic { n = new Dynamic {} } }\n\
+                  local d = (base) { this.m.n.z; when (true) { m { n { z = 1 } } } }\n\
+                  y = d[0]\n";
+    assert_eq!(eval(nested)["y"], serde_json::json!(1));
+    // An amendment that never runs leaves the failure on the element alone.
+    let src = format!(
+        "{head}local d = (base) {{ this.m.z; when (false) {{ m {{ z = 1 }} }}; w = 2 }}\ny = d.w\n"
+    );
+    assert_eq!(eval(&src)["y"], serde_json::json!(2));
+    assert!(eval_fails(&format!("{src}z = d[0]\n")).contains("Cannot find property `z`"));
+}

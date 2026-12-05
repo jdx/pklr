@@ -171,6 +171,13 @@ impl Evaluator {
         if super::entries_mention(entries, "outer") {
             let mut with_outer = scope.child();
             super::entries::bind_outer(&mut with_outer, scope, entries, &[]);
+            // The headers are written around the body, with its `outer`.
+            with_outer.generator_header = Some(
+                scope
+                    .generator_header
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(scope.clone())),
+            );
             return self.eval_listing_inner(entries, &with_outer, depth, items, elem_class, None);
         }
         self.eval_listing_inner(entries, scope, depth, items, elem_class, None)
@@ -186,6 +193,7 @@ impl Evaluator {
         enclosing: Option<Enclosing<'_>>,
     ) -> Result<()> {
         let mut listing_scope = scope.open_body();
+        listing_scope.keeps_header |= super::entries::headers_name_a_member(entries);
         // The listing's `default`, which an untyped `new { ... }` element
         // amends and the body may read.
         let listing_default = match scope.get(LISTING_DEFAULT) {
