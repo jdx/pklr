@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [7.0.0](https://github.com/jdx/pklr/compare/v6.1.0...v7.0.0) - 2026-12-05
+
+### Fixed
+
+- *(eval)* [**breaking**] evaluate object bodies lazily and reject reads that pkl rejects ([#547](https://github.com/jdx/pklr/pull/547))
+- *(eval)* resolve reads and imported classes correctly under symlinked directories ([#529](https://github.com/jdx/pklr/pull/529))
+- *(eval)* fail class members only when read, and keep them through toMap and toDynamic ([#525](https://github.com/jdx/pklr/pull/525))
+- *(eval)* build entries amended into an inherited constrained Mapping ([#524](https://github.com/jdx/pklr/pull/524))
+- *(eval)* check an inherited type against a nearer module's public alias, not a farther base's local one ([#512](https://github.com/jdx/pklr/pull/512))
+- *(eval)* keep a module's local members out of modules that amend or extend it ([#511](https://github.com/jdx/pklr/pull/511))
+- *(eval)* reject a same-named class from another module in a typed Mapping ([#510](https://github.com/jdx/pklr/pull/510))
+- *(eval)* clean up package extraction directories ([#503](https://github.com/jdx/pklr/pull/503))
+
+### Other
+
+- build release binaries with one codegen unit for stable benchmark counts ([#543](https://github.com/jdx/pklr/pull/543))
+- give each test temp dir a unique name ([#528](https://github.com/jdx/pklr/pull/528))
+- *(deps)* lock file maintenance ([#522](https://github.com/jdx/pklr/pull/522))
+- *(deps)* lock file maintenance ([#519](https://github.com/jdx/pklr/pull/519))
+- *(deps)* update rust crate zip to v9.8.1 ([#515](https://github.com/jdx/pklr/pull/515))
+- raise MSRV to 1.89 so zip 9.8 can update ([#517](https://github.com/jdx/pklr/pull/517))
+- *(deps)* lock file maintenance ([#516](https://github.com/jdx/pklr/pull/516))
+
 ## [6.1.0](https://github.com/jdx/pklr/compare/v6.0.4...v6.1.0) - 2026-11-27
 
 ### Added
