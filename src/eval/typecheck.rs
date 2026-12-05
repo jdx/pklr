@@ -248,9 +248,11 @@ impl Evaluator {
             let alias_scope = alias_scope.as_ref().unwrap_or(scope);
             return self.selects_external_map(&alias, alias_scope, seen);
         }
-        name == "Map"
-            && !matches!(resolve_dotted(scope, name),
-                Some(Value::Object(_, Some(source))) if source.kind == ObjectKind::Class)
+        // `base.Map`, through an import of `pkl:base`, is the built-in too.
+        stdlib_qualified_member(scope, name) == Some("Map")
+            || (name == "Map"
+                && !matches!(resolve_dotted(scope, name),
+                    Some(Value::Object(_, Some(source))) if source.kind == ObjectKind::Class))
     }
 
     /// Whether a type the union marks with `*` is nullable, directly or behind
@@ -1780,6 +1782,10 @@ pub(super) enum UnionAmendState {
     NullDefault(String),
     /// The type starts from the built-in `Map`, which no body amends.
     ExternalMap,
+    /// A `Map` type a parent class set to an explicit `null`: a body amends
+    /// the null into a Dynamic, which the type rejects. Holds the type
+    /// without its `?`, for the error message.
+    NullMap(String),
 }
 
 /// The type `Int` when `name` is `base.Int` and `base` is the import of

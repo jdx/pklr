@@ -10663,3 +10663,78 @@ fn a_map_alias_of_the_declaring_module_cannot_be_amended() {
     let error = pklr::eval_to_json(&main).unwrap_err().to_string();
     assert!(error.contains("external class `Map`"), "{error}");
 }
+
+#[test]
+fn a_qualified_map_type_cannot_be_amended() {
+    let error = eval_fails(
+        r#"
+import "pkl:base"
+class A { x: base.Map<String, Int> }
+y = new A { x { ["b"] = 2 } }.x
+"#,
+    );
+    assert!(error.contains("external class `Map`"), "{error}");
+}
+
+#[test]
+fn a_map_a_parent_set_to_null_amends_into_a_dynamic_the_type_rejects() {
+    let error = eval_fails(
+        r#"
+open class P { x: Map? = null }
+class A extends P { x { a = 1 } }
+y = new A {}.x
+"#,
+    );
+    assert!(
+        error.contains("Expected value of type `Map`, but got type `Dynamic`"),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_inherited_map_alias_is_judged_where_it_was_declared() {
+    // Verified against pkl 0.33.1: the importer's `T` does not change what the
+    // parent declared, in either direction.
+    let temp = TestTempDir::new("pklr_test_inherited_map_alias");
+    let dir = temp.path();
+    let main = dir.join("main.pkl");
+    for (declared, importer, rejected) in [
+        ("*Map|Dynamic", "Dynamic", true),
+        ("Dynamic", "*Map|Dynamic", false),
+    ] {
+        std::fs::write(
+            dir.join("lib.pkl"),
+            format!("typealias T = {declared}\nopen class A {{ x: T? }}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            &main,
+            format!(
+                "import \"lib.pkl\"\ntypealias T = {importer}\nclass B extends lib.A {{ x {{ a = 1 }} }}\ny = new B {{}}.x.a\n"
+            ),
+        )
+        .unwrap();
+        match pklr::eval_to_json(&main) {
+            Ok(value) => assert!(!rejected && value["y"] == 1, "{declared}: {value}"),
+            Err(error) => {
+                let error = error.to_string();
+                assert!(
+                    rejected && error.contains("external class `Map`"),
+                    "{declared}: {error}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_object_a_parent_holds_in_a_map_union_can_still_be_amended() {
+    let json = eval(
+        r#"
+open class P { x: *Map|Dynamic = new Dynamic { b = 2 } }
+class A extends P { x { a = 1 } }
+y = new A {}.x.a
+"#,
+    );
+    assert_eq!(json["y"], 1);
+}
