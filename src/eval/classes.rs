@@ -824,8 +824,14 @@ impl Evaluator {
                         typed.push(entry.clone());
                         continue;
                     }
-                    let declared = display_type_expr(ty);
-                    state = UnionAmendState::NullMap(declared.trim_end_matches('?').to_string());
+                    // pkl names the type without its own `?`; one written
+                    // on an alternative of a union stays.
+                    let declared = match ty {
+                        crate::parser::TypeExpr::Nullable(inner) => display_type_expr(inner),
+                        crate::parser::TypeExpr::Union(_) => display_type_expr(ty),
+                        _ => display_type_expr(ty).trim_end_matches('?').to_string(),
+                    };
+                    state = UnionAmendState::NullMap(declared);
                 }
                 if matches!(
                     state,
