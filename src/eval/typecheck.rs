@@ -152,7 +152,7 @@ impl Evaluator {
 
     /// Whether the type a union marks with `*` is known to supply no default
     /// value: a standard library type other than `Listing`, `Mapping` and
-    /// `Dynamic` (`Int`, `Duration`, `Map<K, V>`, ...), directly or behind
+    /// `Dynamic` and `Map` (`Int`, `Duration`, `Pair`, ...), directly or behind
     /// aliases. A class, or a type this cannot resolve, counts as supplying
     /// one.
     fn selected_type_lacks_default(
@@ -210,7 +210,6 @@ impl Evaluator {
                 | "DataSize"
                 | "Pair"
                 | "Regex"
-                | "Map"
                 | "List"
                 | "Set"
                 | "Collection"
@@ -221,6 +220,37 @@ impl Evaluator {
                 | "Typed"
                 | "Class"
         ) || name.starts_with("Function")
+    }
+
+    /// Whether the value a property declared `ty` starts from is the built-in
+    /// `Map`: `ty` names it, or marks it with `*`, directly or behind aliases.
+    pub(super) fn selects_external_map(
+        &mut self,
+        ty: &TypeExpr,
+        scope: &Scope,
+        seen: &mut Vec<String>,
+    ) -> bool {
+        let name = match ty {
+            TypeExpr::Named(name) => name.trim_start_matches('*'),
+            TypeExpr::Constrained(base, _, form) => constrained_name(base, *form).0,
+            TypeExpr::Generic(name, _) => name.as_str(),
+            TypeExpr::Union(variants) => {
+                return variants
+                    .iter()
+                    .find(|variant| is_default_type(variant))
+                    .is_some_and(|marked| self.selects_external_map(marked, scope, seen));
+            }
+            TypeExpr::Nullable(inner) => return self.selects_external_map(inner, scope, seen),
+        };
+        let name = name.trim_end_matches('?');
+        let name = name.split('<').next().unwrap_or(name);
+        if let Some((alias, alias_scope)) = self.resolve_unvisited_alias(name, scope, seen) {
+            let alias_scope = alias_scope.as_ref().unwrap_or(scope);
+            return self.selects_external_map(&alias, alias_scope, seen);
+        }
+        name == "Map"
+            && !matches!(resolve_dotted(scope, name),
+                Some(Value::Object(_, Some(source))) if source.kind == ObjectKind::Class)
     }
 
     /// Whether a type the union marks with `*` is nullable, directly or behind
