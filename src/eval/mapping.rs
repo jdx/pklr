@@ -1741,21 +1741,29 @@ impl Evaluator {
                     Some((key, None)) => usize::from(map.shift_remove(key).is_some()),
                     None => 0,
                 };
+                // Where the entry's keys go, once what held their place is gone.
+                let start = position - held;
                 let before = map.len();
                 if !retrying {
                     eval_entry(self, entry, map, defined_keys)?;
                 } else if let Some(replaced) = attempt(self, entry, map, defined_keys)? {
-                    if matches!(replaced, Some((_, None))) {
-                        map.move_index(map.len() - 1, position.min(map.len() - 1));
+                    let again = map.len() - before;
+                    for offset in 0..again {
+                        let from = before + offset;
+                        map.move_index(from, (start + offset).min(from));
                     }
+                    waiting[at].1 = start + again;
                     waiting[at].2 = replaced;
+                    for (_, later, _) in &mut waiting[at + 1..] {
+                        *later = *later + again - held;
+                    }
                     at += 1;
                     continue;
                 }
                 let added = map.len() - before;
                 for offset in 0..added {
                     let from = before + offset;
-                    map.move_index(from, (position + offset).min(from));
+                    map.move_index(from, (start + offset).min(from));
                 }
                 waiting.remove(at);
                 for (_, later, _) in &mut waiting[at..] {

@@ -10205,3 +10205,15 @@ fn a_listing_local_keeps_an_element_no_generator_amends() {
         assert_eq!(eval(&src)["y"], expected, "{generator}");
     }
 }
+
+#[test]
+fn a_waiting_mapping_entry_keeps_its_place_among_the_keys() {
+    // Verified against pkl 0.33.1.
+    let src = "local m = new Mapping { [\"a\"] = this[\"k\"]; [\"b\"] = 1; [\"c\"] = 2; [\"k\"] = 5 }\n\
+               local n = new Mapping { [\"z\"] = 0; [\"a\"] = this[\"k\"]; [\"b\"] = this[\"c\"]; [\"d\"] = 3; [\"c\"] = 2; [\"k\"] = 5 }\n\
+               y = m.keys.toList().join(\",\")\n\
+               w = n.keys.toList().join(\",\")\n";
+    let out = eval(src);
+    assert_eq!(out["y"], "a,b,c,k");
+    assert_eq!(out["w"], "z,a,b,d,c,k");
+}
