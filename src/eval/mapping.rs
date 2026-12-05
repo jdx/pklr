@@ -1778,7 +1778,7 @@ impl Evaluator {
         // An inherited entry that a later one replaces is unread by those
         // before, which wait for the replacement.
         let mut unreplaced = if bind_mapping_this && !map.is_empty() {
-            self.hide_replaced_entries(entries, &late, map)
+            self.hide_replaced_entries(entries, &late, map, &entry_scope, depth)
         } else {
             Vec::new()
         };
@@ -2023,14 +2023,16 @@ impl Evaluator {
         entries: &[Entry],
         late: &LateLocals<'_>,
         map: &mut ObjectMap,
+        scope: &Scope,
+        depth: usize,
     ) -> Vec<(usize, Arc<str>, Value)> {
         let mut hidden = Vec::new();
         let mut read = false;
         for (index, entry) in entries.iter().enumerate() {
             if read
-                && let Entry::DynProperty(Expr::String(written), value) = entry
+                && let Entry::DynProperty(key, value) = entry
                 && !matches!(value, Expr::ObjectBody(_))
-                && let written = Value::String(written.clone())
+                && let Some(written) = self.replaced_key(key, scope, depth)
                 && let Ok(key) = value_to_key(&written)
                 && let Some(key) = equivalent_mapping_key(map, &key)
             {
@@ -2043,21 +2045,30 @@ impl Evaluator {
                     hidden.push((index, key, inherited));
                 }
             }
-            // A local reads nothing until an entry reads it.
-            let local = matches!(entry, Entry::Property(prop)
-                if has_modifier(&prop.modifiers, Modifier::Local));
-            if !local && entry_reads_late(entry, late) {
-                // A spread cannot wait for the replacement.
-                if !matches!(
-                    entry,
-                    Entry::DynProperty(..) | Entry::ForGenerator(..) | Entry::WhenGenerator(..)
-                ) {
-                    break;
-                }
-                read = true;
+            // A spread cannot wait for the replacement, and a local reads nothing
+            // until an entry reads it.
+            if matches!(entry, Entry::Spread(..)) && entry_reads_late(entry, late) {
+                break;
             }
+            read |= matches!(
+                entry,
+                Entry::DynProperty(..) | Entry::ForGenerator(..) | Entry::WhenGenerator(..)
+            ) && entry_reads_late(entry, late);
         }
         hidden
+    }
+
+    /// The key `expr` writes, if finding it out ahead of its entry shows
+    /// nothing. A failure is left for the entry to raise.
+    fn replaced_key(&mut self, expr: &Expr, scope: &Scope, depth: usize) -> Option<Value> {
+        if let Expr::String(written) = expr {
+            return Some(Value::String(written.clone()));
+        }
+        if super::analysis::expr_mentions(expr, "trace") || mapping_entry_mentions_this(expr) {
+            return None;
+        }
+        self.eval_expr(expr, &scope.header_for(expr), depth + 1)
+            .ok()
     }
 }
 
