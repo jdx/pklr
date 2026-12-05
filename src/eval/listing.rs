@@ -318,11 +318,15 @@ impl Evaluator {
                         items.push(self.defer_listing_element(element)?)
                     }
                 }
-                Entry::Elem(expr) => {
-                    let (expr, elem_scope) = typed_listing_elem(expr, &listing_scope, elem_class);
+                Entry::Elem(value) => {
+                    let (expr, elem_scope) = typed_listing_elem(value, &listing_scope, elem_class);
                     let element = self.eval_expr(&expr, &elem_scope, depth + 1);
                     if reads_this && is_pending_element(&element, may_add) {
-                        waiting.push((items.len(), expr, forget_this(elem_scope)));
+                        waiting.push((
+                            items.len(),
+                            expr,
+                            queued_scope(value, &listing_scope, elem_class),
+                        ));
                         items.push(Value::Failed(PENDING_ELEMENT.into()));
                     } else {
                         if reads_this && is_function_of_this(&element, &elem_scope) {
@@ -374,11 +378,16 @@ impl Evaluator {
                     } else {
                         // A replacement `new { ... }` is an element of the
                         // declared class too.
+                        let original = value;
                         let (value, elem_scope) =
                             typed_listing_elem(value, &listing_scope, elem_class);
                         let element = self.eval_expr(&value, &elem_scope, depth + 1);
                         if reads_this && is_pending_element(&element, may_add) {
-                            waiting.push((index, value, forget_this(elem_scope)));
+                            waiting.push((
+                                index,
+                                value,
+                                queued_scope(original, &listing_scope, elem_class),
+                            ));
                             items[index] = Value::Failed(PENDING_ELEMENT.into());
                             continue;
                         }
@@ -600,6 +609,12 @@ fn is_function_of_this(element: &Result<Value>, scope: &Scope) -> bool {
         return false;
     };
     matches!(env.get("this"), Some(Value::List(captured)) if captured.shares_items(this))
+}
+
+/// The scope element `expr` of a body in `listing_scope` is tried again in. It
+/// holds no elements, at any level.
+fn queued_scope(expr: &Expr, listing_scope: &Scope, elem_class: Option<&Arc<Value>>) -> Scope {
+    typed_listing_elem(expr, &forget_this(listing_scope.clone()), elem_class).1
 }
 
 /// `scope` without the elements `this` holds in it: a scope kept for later gets
