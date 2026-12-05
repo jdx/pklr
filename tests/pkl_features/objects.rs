@@ -10807,3 +10807,30 @@ y = new B {}.x.b
     );
     assert_eq!(json["y"], 2);
 }
+
+#[test]
+fn an_imported_parent_null_map_union_is_judged_where_it_was_declared() {
+    // Verified against pkl 0.33.1.
+    let temp = TestTempDir::new("pklr_test_imported_parent_null_map_union");
+    let dir = temp.path();
+    std::fs::write(
+        dir.join("lib.pkl"),
+        "typealias T = *Map|Dynamic(a == want)\nconst want = 1\nopen class P { x: T? = null }\n",
+    )
+    .unwrap();
+    let main = dir.join("main.pkl");
+    std::fs::write(
+        &main,
+        "import \"lib.pkl\"\nclass A extends lib.P { x { a = 1 } }\ny = new A {}.x.a\n",
+    )
+    .unwrap();
+    assert_eq!(pklr::eval_to_json(&main).unwrap()["y"], 1);
+}
+
+#[test]
+fn a_marked_quoted_alias_name_ending_in_a_question_mark_stays_a_name() {
+    // Verified against pkl 0.33.1.
+    let source = "typealias `Int?` = String\nx: *`Int?`|Boolean = ";
+    assert_eq!(eval(&format!("{source}\"ok\"\n"))["x"], "ok");
+    eval_fails(&format!("{source}3\n"));
+}

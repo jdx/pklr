@@ -1761,9 +1761,13 @@ fn is_untyped_dynamic(val: &Value) -> bool {
 /// The type a union's default alternative stands for when its name keeps type
 /// arguments or a `?` (`*Listing<Int>` and `*Map?` are stored as written): the
 /// `*` marks the default and is not part of the type.
-pub(super) fn unmarked_generic(name: &str) -> Option<crate::parser::TypeExpr> {
+pub(super) fn unmarked_generic(name: &str, scope: &Scope) -> Option<crate::parser::TypeExpr> {
     let plain = name.strip_prefix('*')?;
-    (plain.contains('<') || plain.ends_with('?'))
+    // A quoted name may end in `?` itself, which a declaration of it shows.
+    let nullable = plain.ends_with('?')
+        && alias_of(scope, plain).is_none()
+        && resolve_dotted(scope, plain).is_none();
+    (plain.contains('<') || nullable)
         .then(|| crate::parser::parse_type_name(plain).ok())
         .flatten()
 }
@@ -1772,7 +1776,7 @@ pub(super) fn type_is_runtime_checkable(ty: &crate::parser::TypeExpr, scope: &Sc
     use crate::parser::TypeExpr;
     match ty {
         TypeExpr::Named(name) => {
-            if let Some(unmarked) = unmarked_generic(name) {
+            if let Some(unmarked) = unmarked_generic(name, scope) {
                 return type_is_runtime_checkable(&unmarked, scope);
             }
             let runtime_name = name.strip_prefix('*').unwrap_or(name);
