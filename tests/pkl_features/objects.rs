@@ -9728,3 +9728,56 @@ fn a_mapping_answers_its_lookups() {
     let result = eval(src);
     assert_eq!((&result["y"], &result["z"]), (&3.into(), &true.into()));
 }
+
+#[test]
+fn a_nested_element_waits_for_an_enclosing_generator_to_amend() {
+    // Verified against pkl 0.33.1.
+    for (element, amendment, read) in [
+        ("n = new Dynamic { m.z }", "m { z = 1 }", "d.n[0]"),
+        (
+            "n = new Dynamic { m[\"k\"] }",
+            "m { [\"k\"] = 1 }",
+            "d.n[0]",
+        ),
+        ("n = new Listing { m.z }", "m { z = 1 }", "d.n[0]"),
+        ("n { m.z }", "m { z = 1 }", "d.n[0]"),
+    ] {
+        let src = format!(
+            "local base = new Dynamic {{ m = new Dynamic {{}} }}\n\
+             local d = (base) {{ {element}; when (true) {{ {amendment} }} }}\ny = {read}\n"
+        );
+        assert_eq!(eval(&src)["y"], 1, "{src}");
+        // Left unamended, only reading the element fails.
+        let src = format!(
+            "local base = new Dynamic {{ m = new Dynamic {{}} }}\n\
+             local d = (base) {{ {element}; when (false) {{ {amendment} }}; other = 2 }}\n\
+             y = d.other\n"
+        );
+        assert_eq!(eval(&src)["y"], 2, "{src}");
+    }
+}
+
+#[test]
+fn a_mapping_lookup_reads_only_the_entries_it_reaches() {
+    // Verified against pkl 0.33.1.
+    let src = "local m = new Mapping { [\"a\"] = 1; [\"b\"] = throw(\"entry\") }\n\
+               y = m.containsValue(1)\n";
+    assert_eq!(eval(src)["y"], true);
+    let base = "local m = new Mapping { [\"a\"] = 1; [\"b\"] = throw(\"entry\") }\n";
+    for (read, reported) in [
+        ("m.containsValue(2)", "entry"),
+        ("m.fold(0, (acc, k, v) -> throw(\"operator\"))", "operator"),
+        ("m.fold(0, (acc, k, v) -> acc + v)", "entry"),
+    ] {
+        let message = eval_fails(&format!("{base}y = {read}\n"));
+        assert!(message.contains(reported), "{read}: {message}");
+    }
+}
+
+#[test]
+fn a_marked_quoted_alias_keeps_its_default() {
+    // Verified against pkl 0.33.1.
+    let src =
+        "typealias `Int<X>` = Dynamic\nclass Z { x: *`Int<X>`(true)|String }\ny = new Z {}.x\n";
+    assert_eq!(eval(src)["y"], serde_json::json!({}));
+}
