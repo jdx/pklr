@@ -10797,3 +10797,16 @@ fn a_marked_quoted_alias_name_ending_in_a_question_mark_stays_a_name() {
     assert_eq!(eval(&format!("{source}\"ok\"\n"))["x"], "ok");
     eval_fails(&format!("{source}3\n"));
 }
+
+#[test]
+fn an_instance_can_amend_what_a_subclass_built_from_a_parent_null() {
+    // Verified against pkl 0.33.1.
+    let json = eval(
+        r#"
+open class P { x: (*Map|Dynamic)? = null }
+open class A extends P { x { a = 1 } }
+y = new A { x { b = 2 } }.x
+"#,
+    );
+    assert_eq!(json["y"], serde_json::json!({"a": 1, "b": 2}));
+}

@@ -78,12 +78,10 @@ impl Evaluator {
         // declared type.
         if prop.value.is_none()
             && let (Some(ty), Some(body), Some(value)) = (&prop.type_ann, &prop.body, &result)
-            && recorded_union_amend(scope, &prop.name, ty, body)
-                == Some(UnionAmendState::ParentNull)
+            && let Some((_, declaring)) = self.parent_null_scopes.get(&union_body_identity(body))
         {
-            let declaring = self.parent_null_scopes.get(&union_body_identity(body));
-            let declaring = declaring.map(|(_, declaring)| declaring.clone());
-            self.check_declared_value(value, ty, declaring.as_ref().unwrap_or(scope), depth)?;
+            let declaring = declaring.clone();
+            self.check_declared_value(value, ty, &declaring, depth)?;
         }
         // The members of a declared `Listing` or `Mapping` that an amendment
         // body makes are checked as they are read too. Only a type of built-in
@@ -232,16 +230,24 @@ impl Evaluator {
             // A member that holds no value starts from its declared type, and
             // a default read from that type here is not the one the declaration
             // gives when its names mean something else in this scope.
-            let recorded = prop
-                .type_ann
-                .as_ref()
-                .and_then(|ty| recorded_union_amend(scope, &prop.name, ty, body));
+            // A body amending a parent's `null` is known by itself: a later
+            // amendment of the same member records its own state under the name.
+            let from_parent_null = self
+                .parent_null_scopes
+                .contains_key(&union_body_identity(body));
+            let recorded = if from_parent_null {
+                Some(UnionAmendState::ParentNull)
+            } else {
+                prop.type_ann
+                    .as_ref()
+                    .and_then(|ty| recorded_union_amend(scope, &prop.name, ty, body))
+            };
             let unheld = scoped.is_none_or(is_null_value);
             let declared_map = unheld && matches!(recorded, Some(UnionAmendState::ExternalMap));
             // The `null` a parent set is not in scope here, and the type's own
             // default must not stand in for it. Amending `null` amends an empty
             // `Dynamic`.
-            let from_null = if unheld && matches!(recorded, Some(UnionAmendState::ParentNull)) {
+            let from_null = if unheld && from_parent_null {
                 let empty = Expr::New(Some("Dynamic".to_string()), Vec::new().into(), Vec::new());
                 Some(self.eval_expr(&empty, scope, depth)?)
             } else {
