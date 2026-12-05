@@ -321,10 +321,14 @@ impl Evaluator {
                         let source_body_members =
                             src_entries.iter().filter_map(entry_member_name).collect();
                         let deprecated = collect_deprecated(&src_entries);
+                        // An amendment replays the entry headers where they
+                        // were written.
+                        let mut body_scope = scope.open_body();
+                        body_scope.keeps_header = super::entries::headers_name_a_member(entries);
                         let source = ObjectSource {
                             entries: src_entries.into(),
                             captured: SourceScope::lazy(
-                                scope,
+                                &body_scope,
                                 vec![name_of("outer"), name_of("this")],
                                 vec!["outer", "this"],
                             ),

@@ -353,7 +353,7 @@ impl Evaluator {
                     // type-aware evaluator so single-type and union mappings both keep
                     // mapping defaults plus converter type metadata after amendment.
                     let (inherited_scope, mut amendment_scope) =
-                        mapping_amendment_scopes(src.scope(), src.scope_declared(), scope);
+                        mapping_amendment_scopes(src, scope);
                     amendment_scope.set(
                         "super",
                         Value::Object(Arc::clone(existing_map), Some(Arc::clone(src))),
@@ -3326,6 +3326,6 @@ pub(super) fn headers_name_a_member(entries: &[Entry]) -> bool {
         let mut refs = HashSet::default();
         super::analysis::collect_expr_refs(expr, &mut refs, &HashSet::default());
         refs.iter()
-            .any(|name| &**name == "this" || declares(entries, name))
+            .any(|name| &**name == "this" || &**name == "outer" || declares(entries, name))
     })
 }

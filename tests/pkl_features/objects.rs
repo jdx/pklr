@@ -9596,3 +9596,50 @@ fn a_function_in_a_constraint_reads_the_complete_map() {
         assert_eq!(eval(&src)["y"], true, "{src}");
     }
 }
+
+#[test]
+fn an_amendment_replays_headers_reading_this_or_outer() {
+    // Verified against pkl 0.33.1.
+    let root = |leaf: &str| {
+        format!(
+            "local root = new Dynamic {{\n  k = \"root\"\n  mid = new Dynamic {{\n    k = \"mid\"\n    leaf = {leaf}\n  }}\n}}\n"
+        )
+    };
+    for (leaf, amendment, expected) in [
+        (
+            "new Dynamic { [outer.k] = 1 }",
+            "{ x = 2 }",
+            serde_json::json!({"root": 1, "x": 2}),
+        ),
+        (
+            "new Mapping<String, Int> { [outer.k] = 1 }",
+            "{ [\"x\"] = 2 }",
+            serde_json::json!({"root": 1, "x": 2}),
+        ),
+        (
+            "new Listing { when (outer.k == \"root\") { 1 } }",
+            "{ 2 }",
+            serde_json::json!([1, 2]),
+        ),
+        (
+            "new Dynamic { when (outer.k == \"root\") { a = 1 } }",
+            "{ x = 2 }",
+            serde_json::json!({"a": 1, "x": 2}),
+        ),
+    ] {
+        let src = format!("{}y = (root.mid.leaf) {amendment}\n", root(leaf));
+        assert_eq!(eval(&src)["y"], expected, "{src}");
+    }
+    for mapping in ["new Mapping<String, Int>", "new Mapping"] {
+        let src = format!(
+            "local holder = new Dynamic {{ k = \"a\"; m = {mapping} {{ [this.k] = 1 }} }}\n\
+             local other = new Dynamic {{ k = \"q\"; n = (holder.m) {{ [this.k] = 2 }} }}\n\
+             y = other.n\n"
+        );
+        assert_eq!(
+            eval(&src)["y"],
+            serde_json::json!({"a": 1, "q": 2}),
+            "{src}"
+        );
+    }
+}
