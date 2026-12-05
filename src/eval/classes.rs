@@ -1135,6 +1135,7 @@ pub(super) fn encode_union_amend(
     let (kind, union) = match state {
         UnionAmendState::NullDefault(union) => ("null", union.as_str()),
         UnionAmendState::NoDefault => ("none", ""),
+        UnionAmendState::ExternalMap => ("map", ""),
         _ => ("ok", ""),
     };
     format!(
@@ -1174,6 +1175,7 @@ pub(super) fn recorded_union_amend(
     Some(match kind {
         "null" => UnionAmendState::NullDefault(union.to_string()),
         "none" => UnionAmendState::NoDefault,
+        "map" => UnionAmendState::ExternalMap,
         _ => UnionAmendState::NotUnion,
     })
 }
