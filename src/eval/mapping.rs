@@ -1010,42 +1010,53 @@ impl Evaluator {
         // Locals reading a key not written yet, and functions reading `this`
         // or one of those, which each entry reading one evaluates again.
         let mut late_locals: Vec<(Name, Expr)> = Vec::new();
-        for entry in entries {
+        for entry in in_local_order(entries) {
             match entry {
                 Entry::Property(prop)
                     if has_modifier(&prop.modifiers, Modifier::Local) && prop.value.is_some() =>
                 {
                     let expr = prop.value.as_ref().unwrap();
-                    // Bind every local in declaration order so later locals and
-                    // entries can reference it (e.g. a non-lambda local that
-                    // calls a lambda local defined just above it).
+                    // Bind every local after the locals it reads, so later
+                    // locals and entries can reference it (e.g. a non-lambda
+                    // local that calls a lambda local).
                     let mixin = prop
                         .type_ann
                         .as_ref()
                         .and_then(|ty| crate::parser::mixin_typed_new(expr, ty));
                     let value = mixin.as_ref().unwrap_or(expr);
-                    let val = match self.eval_expr(value, &entry_scope, depth) {
+                    // Lambda evaluation only captures the current scope; it
+                    // does not run the body.
+                    let lambda = matches!(expr, crate::parser::Expr::Lambda(..));
+                    let late = bind_mapping_this && reads_late(value, &late_locals, &visible);
+                    // A local reading the `Mapping` reads it as its `this`.
+                    let this_scope = (late && !lambda)
+                        .then(|| {
+                            let late = LateLocals {
+                                scope: &entry_scope,
+                                visible: &visible,
+                                locals: &late_locals,
+                                outer,
+                            };
+                            self.mapping_this_scope(&late, map, depth)
+                        })
+                        .transpose()?;
+                    let val =
+                        self.eval_expr(value, this_scope.as_ref().unwrap_or(&entry_scope), depth);
+                    if late {
+                        late_locals.push((prop.name.clone(), value.clone()));
+                    }
+                    match val {
                         Err(Error::Eval(message))
-                            if bind_mapping_this
-                                && super::entries::missing_key(&message).is_some()
-                                && reads_late(value, &late_locals, &visible) =>
+                            if late && super::entries::missing_key(&message).is_some() =>
                         {
                             entry_scope.poison(prop.name.clone(), message);
-                            late_locals.push((prop.name.clone(), value.clone()));
-                            continue;
                         }
-                        val => val?,
-                    };
-                    entry_scope.declare(&prop.name, val);
-                    if matches!(expr, crate::parser::Expr::Lambda(..)) {
-                        // Lambda evaluation only captures the current scope; it
-                        // does not run the body. Bind once for declaration-order
-                        // visibility, then re-bind after properties for late
-                        // binding of overrides.
+                        val => entry_scope.declare(&prop.name, val?),
+                    }
+                    if lambda {
+                        // Bound once for its own readers, then again after the
+                        // loop for late binding of overrides.
                         deferred_lambdas.push((prop.name.clone(), expr));
-                        if bind_mapping_this && reads_late(expr, &late_locals, &visible) {
-                            late_locals.push((prop.name.clone(), expr.clone()));
-                        }
                     }
                 }
                 Entry::Property(prop)
@@ -1688,9 +1699,9 @@ impl Evaluator {
         // A direct entry may read through `this` a key a later entry writes, so
         // one that does not find it waits for the entries after it, keeping
         // its place.
-        // Each keeps the inherited value it is replacing, if any: until it
-        // succeeds that key is unread too, so its readers wait with it.
-        type Replaced = Option<(Arc<str>, Value)>;
+        // Each keeps the inherited values it is replacing, if any: until it
+        // succeeds those keys are unread too, so their readers wait with it.
+        type Replaced = Vec<(Arc<str>, Value)>;
         let mut waiting: Vec<(&crate::parser::Entry, usize, Replaced)> = Vec::new();
         // Evaluate an entry, undoing it if it did not find a key.
         let attempt = |ev: &mut Self,
@@ -1722,14 +1733,18 @@ impl Evaluator {
             let Some(message) = missed else {
                 return Ok(None);
             };
-            let written = defined_keys.difference(&before.1).next().cloned();
+            let written: Vec<_> = defined_keys.difference(&before.1).cloned().collect();
             (*map, *defined_keys) = before;
-            let replaced = written.and_then(|key| {
-                let key = equivalent_mapping_key(map, &key)?;
-                let inherited = map.insert(key.clone(), Value::Failed(message.into()))?;
-                ev.failed_seen = true;
-                Some((key, inherited))
-            });
+            let message: Arc<str> = message.into();
+            let replaced: Replaced = written
+                .iter()
+                .filter_map(|key| {
+                    let key = equivalent_mapping_key(map, key)?;
+                    let inherited = map.insert(key.clone(), Value::Failed(message.clone()))?;
+                    Some((key, inherited))
+                })
+                .collect();
+            ev.failed_seen |= !replaced.is_empty();
             Ok(Some(replaced))
         };
         for (index, entry) in entries.iter().enumerate() {
@@ -1758,7 +1773,7 @@ impl Evaluator {
             while at < waiting.len() {
                 let (entry, position, replaced) = &waiting[at];
                 let (entry, position) = (*entry, *position);
-                if let Some((key, inherited)) = replaced {
+                for (key, inherited) in replaced {
                     map.insert(key.clone(), inherited.clone());
                 }
                 let before = map.len();
@@ -1784,6 +1799,60 @@ impl Evaluator {
         }
         Ok(())
     }
+}
+
+/// `entries`, with each `local` moved after the locals of this body it reads.
+fn in_local_order(entries: &[Entry]) -> Vec<&Entry> {
+    let locals: HashMap<&str, usize> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| match entry {
+            Entry::Property(prop)
+                if has_modifier(&prop.modifiers, Modifier::Local) && prop.value.is_some() =>
+            {
+                Some((&*prop.name, index))
+            }
+            _ => None,
+        })
+        .collect();
+    if locals.len() < 2 {
+        return entries.iter().collect();
+    }
+    let mut order = Vec::with_capacity(entries.len());
+    let mut seen = vec![false; entries.len()];
+    // A stack rather than recursion: the chain of locals can be long. The flag
+    // marks an entry whose reads are already ahead of it.
+    let mut stack = Vec::new();
+    for start in 0..entries.len() {
+        stack.push((start, false));
+        while let Some((index, ready)) = stack.pop() {
+            if ready {
+                order.push(&entries[index]);
+                continue;
+            }
+            if std::mem::replace(&mut seen[index], true) {
+                continue;
+            }
+            stack.push((index, true));
+            let Entry::Property(prop) = &entries[index] else {
+                continue;
+            };
+            if locals.get(&*prop.name) != Some(&index) {
+                continue;
+            }
+            let mut names = HashSet::default();
+            if let Some(value) = &prop.value {
+                collect_unshadowed_names(value, &mut names);
+            }
+            let mut reads: Vec<usize> = names
+                .iter()
+                .filter_map(|name| locals.get(&**name).copied())
+                .collect();
+            reads.sort_unstable_by(|a, b| b.cmp(a));
+            stack.extend(reads.into_iter().map(|read| (read, false)));
+        }
+    }
+    order
 }
 
 /// The late locals a `Mapping` body's entries see: its own, and those of the

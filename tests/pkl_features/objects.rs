@@ -9971,3 +9971,32 @@ fn a_mapping_generator_body_reads_enclosing_late_locals() {
         );
     }
 }
+
+#[test]
+fn a_mapping_local_may_read_one_declared_after_it() {
+    // Verified against pkl 0.33.1.
+    for (body, expected) in [
+        (
+            "local x = g.apply(1); local g = (n) -> n + 1; [\"a\"] = x",
+            serde_json::json!({"a": 2}),
+        ),
+        (
+            "local x = f.apply(); local f = () -> this[\"k\"]; [\"a\"] = x; [\"k\"] = 5",
+            serde_json::json!({"a": 5, "k": 5}),
+        ),
+        (
+            "local x = f.apply(); local f = () -> q; local q = this[\"k\"]; [\"a\"] = x; [\"k\"] = 5",
+            serde_json::json!({"a": 5, "k": 5}),
+        ),
+    ] {
+        let src = format!("y = new Mapping {{ {body} }}\n");
+        assert_eq!(eval(&src)["y"], expected, "{src}");
+    }
+}
+
+#[test]
+fn a_mapping_local_reads_the_mapping_as_this() {
+    // Verified against pkl 0.33.1.
+    let src = "y = new Mapping { [\"b\"] = 1; local x = this[\"b\"]; [\"a\"] = x }\n";
+    assert_eq!(eval(src)["y"], serde_json::json!({"b": 1, "a": 1}));
+}
