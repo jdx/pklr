@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [7.0.1](https://github.com/jdx/pklr/compare/v7.0.0...v7.0.1) - 2026-12-08
+
+### Fixed
+
+- *(deps)* update serde_json to 1.0.157 for RUSTSEC-2026-0649 and -0650 ([#548](https://github.com/jdx/pklr/pull/548))
+
+### Other
+
+- *(deps)* lock file maintenance ([#554](https://github.com/jdx/pklr/pull/554))
+- *(deps)* lock file maintenance ([#552](https://github.com/jdx/pklr/pull/552))
+
 ## [7.0.0](https://github.com/jdx/pklr/compare/v6.1.0...v7.0.0) - 2026-12-05
 
 ### Fixed
