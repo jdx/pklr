@@ -72,7 +72,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
       # Installed before the cache step so its key follows the MSRV compiler,
       # which is what both builds below use, and not the runner's stable.
       - run: rustup toolchain install 1.89.0 --profile minimal
@@ -101,7 +101,7 @@ jobs:
       # onto; the event's base.sha can be older than that.
       - name: Check for breaking API changes
         if: github.event_name == 'pull_request' && !contains(github.event.pull_request.title, '!:')
-        uses: obi1kenobi/cargo-semver-checks-action@6b69fcf40e9b5fb17adeb57e4b6ecd020649a239 # v2
+        uses: obi1kenobi/cargo-semver-checks-action@ca1782ea2c032f531b2c3fc696c447fa4962536d # v2
         with:
           baseline-rev: HEAD^1
   lint:
@@ -113,7 +113,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
       - run: mise x hk -- hk check --all
         env:
           JACTIONLINT_ONLINE: 1
