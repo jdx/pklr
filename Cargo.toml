@@ -41,7 +41,7 @@ async = ["http", "reqwest"]
 external-readers = ["native-io", "dep:rmpv"]
 
 [dependencies]
-fancy-regex = { version = "0.20", optional = true }
+fancy-regex = { version = "0.21", optional = true }
 indexmap    = { version = "2", optional = true }
 libm        = "0.2.16"
 md-5       = { version = "0.11", optional = true }
