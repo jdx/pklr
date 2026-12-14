@@ -245,11 +245,13 @@ fn reqwest_only_accepts_a_configured_private_ca() {
     let server = std::thread::spawn(move || {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let certificate =
             CertificateDer::from_pem_slice(PRIVATE_CA_SERVER_CERTIFICATE.as_bytes()).unwrap();
         let key = PrivateKeyDer::from_pem_slice(PRIVATE_CA_SERVER_KEY.as_bytes()).unwrap();
-        let config = rustls::ServerConfig::builder()
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(vec![certificate], key)
             .unwrap();
