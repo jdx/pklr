@@ -28,7 +28,7 @@ jobs:
       # Restores target/ and the registry from the last push to main, and saves
       # only on pushes to main. Each job has its own cache-generation because
       # the generated key does not name the job.
-      - uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
+      - uses: jdx/mr-boxington-action@3f106fb3da31d787c9c05b5b3fdb3f9b4ffca0b6 # v1.10.0
         with:
           cache-generation: test-v1
       - run: cargo test
@@ -57,7 +57,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
+      - uses: jdx/mr-boxington-action@3f106fb3da31d787c9c05b5b3fdb3f9b4ffca0b6 # v1.10.0
         with:
           cache-generation: windows-v1
       - run: cargo test --all-features --lib file_uri_path_preserves_unc_authority
@@ -72,11 +72,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
       # Installed before the cache step so its key follows the MSRV compiler,
       # which is what both builds below use, and not the runner's stable.
       - run: rustup toolchain install 1.89.0 --profile minimal
-      - uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
+      - uses: jdx/mr-boxington-action@3f106fb3da31d787c9c05b5b3fdb3f9b4ffca0b6 # v1.10.0
         with:
           toolchain: "1.89.0"
           cache-generation: msrv-v1
@@ -113,7 +113,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
       - run: mise x hk -- hk check --all
         env:
           JACTIONLINT_ONLINE: 1
