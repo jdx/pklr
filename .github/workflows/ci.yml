@@ -27,10 +27,12 @@ jobs:
           persist-credentials: false
       # Restores target/ and the registry from the last push to main, and saves
       # only on pushes to main. Each job has its own cache-generation because
-      # the generated key does not name the job.
+      # the generated key does not name the job. test-v2 leaves behind the
+      # test-v1 entry, which grew to 7 GB before the action dropped unused
+      # build units and took longer to restore and save than the job has.
       - uses: jdx/mr-boxington-action@3f106fb3da31d787c9c05b5b3fdb3f9b4ffca0b6 # v1.10.0
         with:
-          cache-generation: test-v1
+          cache-generation: test-v2
       - run: cargo test
       - run: cargo test --all-features
       - run: cargo test --no-default-features --features native-io
