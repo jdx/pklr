@@ -4,7 +4,7 @@ name: perf-pr-report
 # default branch with a write token and executes nothing from the pull request.
 
 # checks out and runs nothing from the pull request
-# jactionlint ignore=dangerous-triggers
+# arbitre ignore=dangerous-triggers
 on:
   workflow_run:
     workflows: [perf-pr]
