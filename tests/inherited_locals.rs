@@ -669,3 +669,32 @@ fn failed_static_base_local_still_shadows_child_local() {
     );
     assert!(error.contains("boom"), "{error}");
 }
+
+#[test]
+fn sibling_and_recursive_late_local_functions_do_not_capture_caller_params_or_peer_errors() {
+    let value = evals(
+        "late-fn-param-and-error-isolation",
+        "name: String = \"default\"\n\
+         local suffix = \"!\"\n\
+         local bad = throw(\"boom\")\n\
+         local function g() = name + suffix\n\
+         local function f(suffix) = g()\n\
+         local function even(n, suffix) = if (n == 0) name + suffix else odd(n - 1)\n\
+         local function odd(n) = if (n == 0) name + suffix else even(n - 1, \"?\")\n\
+         local function safe(n) = if (n == 0) name else unsafe(n - 1)\n\
+         local function unsafe(n) = if (n == 0) bad else safe(n - 1)\n\
+         sibling = f(\"?\")\n\
+         cyclic = even(1, \"?\")\n\
+         isolated = safe(0)\n",
+        "amends \"Base.pkl\"\nname = \"set\"\n",
+    );
+    assert_eq!(
+        value,
+        serde_json::json!({
+            "name": "set",
+            "sibling": "set!",
+            "cyclic": "set!",
+            "isolated": "set",
+        })
+    );
+}
