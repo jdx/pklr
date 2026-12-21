@@ -905,12 +905,17 @@ fn union_body_amendment_with_nested_locals_and_later_layer_composes_without_dupl
                  local prefix = \"child_p:\"\n\
                  obj { items { \"two\" } }\n",
             ),
-            ("child.pkl", "amends \"Third.pkl\"\nname = \"set\"\n"),
+            (
+                "Fourth.pkl",
+                "amends \"Third.pkl\"\n\
+                 obj { items { \"three\" } }\n",
+            ),
+            ("child.pkl", "amends \"Fourth.pkl\"\nname = \"set\"\n"),
         ],
     )
     .expect("evaluation failed");
     assert_eq!(
         value,
-        serde_json::json!({"name": "set", "obj": {"items": ["p:set", "two"]}})
+        serde_json::json!({"name": "set", "obj": {"items": ["p:set", "two", "three"]}})
     );
 }

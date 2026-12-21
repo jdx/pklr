@@ -131,7 +131,7 @@ impl Evaluator {
             }
             if let Expr::Binop(BinOp::Add, left, right) = expr
                 && let Some((overlay_entries, layers)) = peel_overlay_body(right)
-                && peel_overlay_body(left).is_some()
+                && starts_with_overlay_body(left)
             {
                 let base_prop = Property {
                     value: Some((**left).clone()),
@@ -3657,6 +3657,15 @@ fn restore_this_order(cx: &BodyContext, st: &mut BodyState, before: &BodyState) 
 
 /// The failed members of the receiver of a generator body written in `scope`:
 /// those already kept, and those still waiting for a retry.
+fn starts_with_overlay_body(expr: &Expr) -> bool {
+    match expr {
+        Expr::Binop(BinOp::Add, left, right) => {
+            peel_overlay_body(right).is_some() && starts_with_overlay_body(left)
+        }
+        other => peel_overlay_body(other).is_some(),
+    }
+}
+
 fn receiver_failures(scope: &Scope, members: &ReceiverMembers<'_>) -> ObjectMap {
     let mut failures = scope.this_failures();
     failures.retain(|name, _| !members.own.contains_key(&**name));
