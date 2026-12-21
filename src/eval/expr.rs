@@ -1331,7 +1331,7 @@ impl Evaluator {
                 .filter(|&k| on_cycle[k])
                 .map(|k| {
                     let prop = &locals[lambda_indices[k]];
-                    let refs = property_reference_names(prop);
+                    let refs = property_and_type_reference_names(prop);
                     let env: Vec<(Name, Value)> = refs
                         .into_iter()
                         .filter(|name| {
@@ -1389,7 +1389,10 @@ impl Evaluator {
                             eval_scope.set(&prop.name, val.clone());
                             local_scope.set(&prop.name, val);
                         }
-                        Err(Error::Eval(msg)) => local_scope.poison(prop.name.clone(), msg),
+                        Err(Error::Eval(msg)) => {
+                            eval_scope.poison(prop.name.clone(), msg.clone());
+                            local_scope.poison(prop.name.clone(), msg);
+                        }
                         Err(err) => return Err(err),
                     }
                 }
@@ -1421,11 +1424,15 @@ impl Evaluator {
         let non_lambda_indices: Vec<usize> = (0..locals.len())
             .filter(|&i| !locals[i].value.as_ref().is_some_and(is_lambda_expr))
             .collect();
+        let lambda_names: HashSet<&str> = lambda_indices
+            .iter()
+            .map(|&i| locals[i].name.as_ref())
+            .collect();
         let non_lambda_order: Vec<usize> = if non_lambda_indices.len() > 1 {
             let nl_count = non_lambda_indices.len();
             let mut nl_adj = vec![Vec::<usize>::new(); nl_count];
             for (a, &ai) in non_lambda_indices.iter().enumerate() {
-                let refs = property_reference_names(&locals[ai]);
+                let refs = property_and_type_reference_names(&locals[ai]);
                 for (b, &bi) in non_lambda_indices.iter().enumerate() {
                     if a != b && refs.contains(&locals[bi].name) {
                         nl_adj[a].push(b);
@@ -1454,6 +1461,15 @@ impl Evaluator {
                     continue;
                 }
                 let prop = &locals[i];
+                if !lambdas_bound
+                    && !lambda_names.is_empty()
+                    && property_and_type_reference_names(prop)
+                        .iter()
+                        .any(|r| lambda_names.contains(r.as_ref()))
+                {
+                    remaining = true;
+                    continue;
+                }
                 match eval_non_lambda(self, prop, &local_scope) {
                     Ok(Some(val)) => {
                         if matches!(val, Value::Lambda(..)) && !lambda_holding_locals.contains(&i) {

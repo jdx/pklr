@@ -1451,19 +1451,36 @@ impl Evaluator {
                     (None, Some(prop_body)) if !dynamic.is_empty() => {
                         let refs = property_reference_names(prop);
                         if dynamic.iter().any(|l| refs.contains(&l.name)) {
-                            let base_expr = match &prop.type_ann {
+                            match &prop.type_ann {
+                                None => Arc::new(Property {
+                                    value: Some(with_template_locals(
+                                        locals,
+                                        dynamic,
+                                        prop,
+                                        Expr::New(None, prop_body.clone(), Vec::new()),
+                                    )),
+                                    body: None,
+                                    ..(**prop).clone()
+                                }),
                                 Some(ty)
                                     if super::types::inferred_new_type(ty, &scope, 0).is_ok() =>
                                 {
-                                    Expr::InferredNew(ty.clone(), prop_body.clone())
+                                    Arc::new(Property {
+                                        value: Some(with_template_locals(
+                                            locals,
+                                            dynamic,
+                                            prop,
+                                            Expr::InferredNew(ty.clone(), prop_body.clone()),
+                                        )),
+                                        body: None,
+                                        ..(**prop).clone()
+                                    })
                                 }
-                                _ => Expr::New(None, prop_body.clone(), Vec::new()),
-                            };
-                            Arc::new(Property {
-                                value: Some(with_template_locals(locals, dynamic, prop, base_expr)),
-                                body: None,
-                                ..(**prop).clone()
-                            })
+                                Some(_) => Arc::new(Property {
+                                    body: Some(wrap_body_late_locals(prop_body, locals, dynamic)),
+                                    ..(**prop).clone()
+                                }),
+                            }
                         } else {
                             prop.clone()
                         }

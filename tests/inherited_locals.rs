@@ -799,3 +799,86 @@ fn explicit_throw_in_late_local_type_annotation_is_reported() {
     );
     assert!(error.contains("boom"), "{error}");
 }
+
+#[test]
+fn nullable_and_invalid_union_body_amendments_keep_union_semantics() {
+    let value = eval(
+        "nullable-union-body-late-local",
+        &[
+            (
+                "Grand.pkl",
+                "name: String = \"base\"\nobj: (Dynamic|Int)?\n",
+            ),
+            (
+                "Mid.pkl",
+                "amends \"Grand.pkl\"\nlocal copy = name\nobj { v = copy }\n",
+            ),
+            ("child.pkl", "amends \"Mid.pkl\"\nname = \"set\"\n"),
+        ],
+    )
+    .expect("evaluation failed");
+    assert_eq!(
+        value,
+        serde_json::json!({"name": "set", "obj": {"v": "set"}})
+    );
+
+    let error = eval(
+        "invalid-union-body-late-local",
+        &[
+            (
+                "Grand.pkl",
+                "name: String = \"base\"\nobj: Dynamic|String\n",
+            ),
+            (
+                "Mid.pkl",
+                "amends \"Grand.pkl\"\nlocal copy = name\nobj { v = copy }\n",
+            ),
+            ("child.pkl", "amends \"Mid.pkl\"\nname = \"set\"\n"),
+        ],
+    )
+    .expect_err("non-nullable union without default must fail");
+    assert!(
+        error.contains("no selected default")
+            || error.contains("undefined")
+            || error.contains("Cannot"),
+        "{error}"
+    );
+}
+
+#[test]
+fn late_local_function_type_annotation_dependencies_and_sibling_poison() {
+    let value = evals(
+        "late-local-fn-ann-dep",
+        "n = 3\n\
+         local expected = n\n\
+         local f: Function0<Int>(expected == 3) = () -> n\n\
+         result = f.apply()\n",
+        "amends \"Base.pkl\"\n",
+    );
+    assert_eq!(value, serde_json::json!({"n": 3, "result": 3}));
+
+    let error = fails(
+        "late-local-fn-sibling-poison",
+        "name = \"base\"\n\
+         local f: Int = () -> name\n\
+         local function g() = f.apply()\n\
+         res = g()\n",
+        "amends \"Base.pkl\"\nlocal function f() = \"child\"\n",
+    );
+    assert!(error.contains("Expected value of type `Int`"), "{error}");
+}
+
+#[test]
+fn catch_or_null_of_late_local_function_waits_for_lambda_binding() {
+    let value = evals(
+        "catch-or-null-waits-for-lambda",
+        "import \"pkl:test\"\n\
+         name = \"base\"\n\
+         local y = name\n\
+         local a = test.catchOrNull(() -> f())\n\
+         local function f() = y\n\
+         result = a ?? \"ok\"\n",
+        "amends \"Base.pkl\"\nname = \"set\"\n",
+    );
+    assert_eq!(value, serde_json::json!({"name": "set", "result": "ok"}));
+}

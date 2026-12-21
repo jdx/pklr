@@ -1223,6 +1223,19 @@ pub(super) fn property_reference_names(prop: &Property) -> HashSet<Name> {
     refs
 }
 
+/// Like [`property_reference_names`], plus any free references in `prop.type_ann`.
+pub(super) fn property_and_type_reference_names(prop: &Property) -> HashSet<Name> {
+    let mut refs = property_reference_names(prop);
+    if let Some(ty) = &prop.type_ann {
+        let mut type_refs = Names::default();
+        collect_type_refs(ty, &mut type_refs, &Names::default(), None, None);
+        refs.extend(type_refs.values);
+        refs.extend(type_refs.types);
+        collect_sibling_field_refs_type_in(ty, &mut refs, false);
+    }
+    refs
+}
+
 /// The longest chain of forward references among `late`, the properties a
 /// module evaluates, in this order, on every late-binding pass.
 ///
