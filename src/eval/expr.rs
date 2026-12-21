@@ -1224,7 +1224,22 @@ impl Evaluator {
         // Helper: bind every local function using a scope without temporary
         // pending-lambda poisons so `throw_failed_reads` never bakes a
         // temporary missing-name error into a self- or mutually-recursive
-        // function's body.
+        // function's body. Recursive / mutually-recursive local functions wrap
+        // their body in `LateLocals` so recursion works to arbitrary depth
+        // without stale captures or leaking child locals.
+        let rec_props: Vec<Arc<Property>> = lambda_indices
+            .iter()
+            .filter(|&&i| {
+                let target = &locals[i].name;
+                lambda_indices.iter().any(|&j| {
+                    locals[j]
+                        .value
+                        .as_ref()
+                        .is_some_and(|expr| expr_mentions(expr, target))
+                })
+            })
+            .map(|&i| Arc::clone(&locals[i]))
+            .collect();
         let bind_lambdas =
             |this: &mut Self, local_scope: &mut Scope, lambda_indices: &[usize]| -> Result<()> {
                 if lambda_indices.is_empty() {
@@ -1240,7 +1255,16 @@ impl Evaluator {
                 for &i in lambda_indices {
                     let prop = &locals[i];
                     if let Some(expr) = &prop.value {
-                        match this.eval_expr(expr, &eval_scope, depth) {
+                        let wrapped;
+                        let eval_expr = if !rec_props.is_empty()
+                            && rec_props.iter().any(|rp| expr_mentions(expr, &rp.name))
+                        {
+                            wrapped = wrap_lambda_body(expr, &rec_props);
+                            &wrapped
+                        } else {
+                            expr
+                        };
+                        match this.eval_expr(eval_expr, &eval_scope, depth) {
                             Ok(val) => local_scope.set(&prop.name, val),
                             Err(Error::Eval(msg)) => local_scope.poison(prop.name.clone(), msg),
                             Err(err) => return Err(err),
@@ -1316,20 +1340,9 @@ impl Evaluator {
             }
         }
         // Final lambda bind pass so lambdas capture all settled non-lambda
-        // locals (and a second pass for self- or mutually-recursive lambdas),
-        // then refresh any local that saved a function value.
+        // locals, then refresh any local that saved a function value.
         if !lambda_indices.is_empty() {
             bind_lambdas(self, &mut local_scope, &lambda_indices)?;
-            let needs_recursive_rebind = lambda_indices.len() > 1
-                || lambda_indices.iter().any(|&i| {
-                    let prop = &locals[i];
-                    prop.value
-                        .as_ref()
-                        .is_some_and(|expr| expr_mentions(expr, &prop.name))
-                });
-            if needs_recursive_rebind {
-                bind_lambdas(self, &mut local_scope, &lambda_indices)?;
-            }
             for &i in &lambda_holding_locals {
                 let prop = &locals[i];
                 if let Ok(Some(val)) = eval_non_lambda(self, prop, &local_scope) {
@@ -1349,6 +1362,36 @@ impl Evaluator {
             return Ok(template_scope);
         }
         Ok(local_scope)
+    }
+}
+
+fn wrap_lambda_body(expr: &Expr, rec_props: &[Arc<Property>]) -> Expr {
+    match expr {
+        Expr::Lambda(params, body) => {
+            let visible: Vec<Arc<Property>> = rec_props
+                .iter()
+                .filter(|prop| !params.iter().any(|p| p.as_str() == prop.name.as_ref()))
+                .cloned()
+                .collect();
+            if visible.is_empty() {
+                expr.clone()
+            } else {
+                Expr::Lambda(
+                    Arc::clone(params),
+                    Arc::new(Expr::LateLocals(
+                        crate::parser::LateLocalBindings(Arc::new(visible)),
+                        Box::new((**body).clone()),
+                    )),
+                )
+            }
+        }
+        Expr::TemplateLocals(locals, inner) => {
+            Expr::TemplateLocals(locals.clone(), Box::new(wrap_lambda_body(inner, rec_props)))
+        }
+        Expr::LateLocals(locals, inner) => {
+            Expr::LateLocals(locals.clone(), Box::new(wrap_lambda_body(inner, rec_props)))
+        }
+        other => other.clone(),
     }
 }
 

@@ -636,13 +636,24 @@ fn aliased_and_recursive_late_local_functions_work() {
          local alias = f\n\
          local suffix = name\n\
          local function count(n) = if (n <= 0) name else count(n - 1) + \"!\"\n\
+         local function even(n) = if (n == 0) name + \":even\" else odd(n - 1)\n\
+         local function odd(n) = if (n == 0) name + \":odd\" else even(n - 1)\n\
          res = alias()\n\
-         rec = count(2)\n",
-        "amends \"Base.pkl\"\nname = \"set\"\n",
+         rec = count(8)\n\
+         par = even(8)\n",
+        "amends \"Base.pkl\"\n\
+         name = \"set\"\n\
+         local function count(n) = \"child\"\n\
+         local function odd(n) = \"child\"\n",
     );
     assert_eq!(
         value,
-        serde_json::json!({"name": "set", "res": "set", "rec": "set!!"})
+        serde_json::json!({
+            "name": "set",
+            "res": "set",
+            "rec": "set!!!!!!!!",
+            "par": "set:even",
+        })
     );
 }
 
