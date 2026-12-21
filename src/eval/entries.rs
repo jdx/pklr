@@ -110,6 +110,43 @@ impl Evaluator {
         require_union_default: bool,
     ) -> Result<Option<Value>> {
         if let Some(expr) = &prop.value {
+            // A body-amendment property wrapped with module locals (e.g. a
+            // union-typed body amendment from an amended module) evaluates its
+            // module locals in the outer module scope, then runs the normal
+            // `prop.body` path unchanged.
+            if let Some((body, layers)) = peel_overlay_body(expr) {
+                let overlay_scope = self.eval_local_layers(&layers, scope, depth)?;
+                let body_scope = overlay_scope.as_ref().unwrap_or(scope);
+                let unwrapped = Property {
+                    value: None,
+                    body: Some(body.clone()),
+                    ..prop.clone()
+                };
+                return self.eval_property_unchecked(
+                    &unwrapped,
+                    body_scope,
+                    depth,
+                    require_union_default,
+                );
+            }
+            if let Expr::Binop(BinOp::Add, left, right) = expr
+                && let Some((overlay_entries, layers)) = peel_overlay_body(right)
+                && starts_with_overlay_body(left)
+            {
+                let base_prop = Property {
+                    value: Some((**left).clone()),
+                    ..prop.clone()
+                };
+                if let Some(base) =
+                    self.eval_property_unchecked(&base_prop, scope, depth, require_union_default)?
+                {
+                    let overlay_scope = self.eval_local_layers(&layers, scope, depth)?;
+                    let overlay_scope = overlay_scope.as_ref().unwrap_or(scope);
+                    return self
+                        .eval_value_amendment(base, overlay_entries, overlay_scope, depth)
+                        .map(Some);
+                }
+            }
             // `x: T = new { ... }` amends T's default, so an untyped `new`
             // takes its parent from the declared type.
             let mut value = match &prop.type_ann {
@@ -3138,6 +3175,16 @@ fn receiver_reads_non_const(
             receiver_reads_non_const(value, non_const_members, supers)
         }
         Expr::Lambda(_, value) => receiver_reads_non_const(value, non_const_members, supers),
+        Expr::LateLocals(locals, value) => locals
+            .0
+            .iter()
+            .find_map(|local| {
+                local
+                    .value
+                    .as_ref()
+                    .and_then(|expr| receiver_reads_non_const(expr, non_const_members, supers))
+            })
+            .or_else(|| receiver_reads_non_const(value, non_const_members, supers)),
         Expr::Unop(_, value)
         | Expr::Throw(value)
         | Expr::TemplateLocals(_, value)
@@ -3610,6 +3657,15 @@ fn restore_this_order(cx: &BodyContext, st: &mut BodyState, before: &BodyState) 
 
 /// The failed members of the receiver of a generator body written in `scope`:
 /// those already kept, and those still waiting for a retry.
+fn starts_with_overlay_body(expr: &Expr) -> bool {
+    match expr {
+        Expr::Binop(BinOp::Add, left, right) => {
+            peel_overlay_body(right).is_some() && starts_with_overlay_body(left)
+        }
+        other => peel_overlay_body(other).is_some(),
+    }
+}
+
 fn receiver_failures(scope: &Scope, members: &ReceiverMembers<'_>) -> ObjectMap {
     let mut failures = scope.this_failures();
     failures.retain(|name, _| !members.own.contains_key(&**name));

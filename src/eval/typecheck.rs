@@ -1516,6 +1516,20 @@ pub(super) fn with_constraint_receiver(constraint: &Expr, scope: &Scope) -> Opti
             Expr::ReadGlob(value, module_path) => {
                 Expr::ReadGlob(go(value, bound), module_path.clone())
             }
+            Expr::TemplateLocals(locals, inner) => {
+                let before = bound.len();
+                bound.extend(locals.0.iter().map(|(name, _)| name.to_string()));
+                let inner = go(inner, bound);
+                bound.truncate(before);
+                Expr::TemplateLocals(locals.clone(), inner)
+            }
+            Expr::LateLocals(locals, inner) => {
+                let before = bound.len();
+                bound.extend(locals.0.iter().map(|prop| prop.name.to_string()));
+                let inner = go(inner, bound);
+                bound.truncate(before);
+                Expr::LateLocals(locals.clone(), inner)
+            }
             // Object bodies and `new` establish their own implicit receivers.
             other => other.clone(),
         }
@@ -1617,6 +1631,17 @@ pub(super) fn type_constraint_has_explicit_throw(
                     local_scope.set(name, value.clone());
                 }
                 expr_has_throw(inner, &local_scope, captured, seen)
+            }
+            Expr::LateLocals(locals, inner) => {
+                locals.0.iter().any(|prop| {
+                    prop.value
+                        .as_ref()
+                        .is_some_and(|expr| expr_has_throw(expr, scope, captured, seen))
+                        || prop
+                            .type_ann
+                            .as_ref()
+                            .is_some_and(|ty| visit(ty, scope, &mut HashSet::default()))
+                }) || expr_has_throw(inner, scope, captured, seen)
             }
             Expr::Ident(_) => static_value(expr, scope, captured)
                 .is_some_and(|value| lambda_has_throw(value, scope, seen)),

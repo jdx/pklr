@@ -233,6 +233,24 @@ pub(super) fn collect_expr_import_field_uses(
             body_shadows.extend(params.iter().map(nm));
             collect_expr_import_field_uses(value, uses, &body_shadows);
         }
+        Expr::LateLocals(locals, value) => {
+            let mut body_shadows = shadows.clone();
+            for local in locals.0.iter() {
+                body_shadows.insert(local.name.clone());
+            }
+            for local in locals.0.iter() {
+                if let Some(expr) = &local.value {
+                    collect_expr_import_field_uses(expr, uses, &body_shadows);
+                }
+                if let Some(body) = &local.body {
+                    collect_entry_import_field_uses(body, uses, &body_shadows);
+                }
+                if let Some(ty) = &local.type_ann {
+                    collect_type_import_field_uses(ty, uses, &body_shadows);
+                }
+            }
+            collect_expr_import_field_uses(value, uses, &body_shadows);
+        }
         Expr::Unop(_, value)
         | Expr::Throw(value)
         | Expr::TemplateLocals(_, value)
@@ -1132,6 +1150,34 @@ fn collect_sibling_field_refs_expr_in(
             include_this,
             shadowed && !params.iter().any(|param| param == "module"),
         ),
+        Expr::LateLocals(locals, body) => {
+            // A local named `module` shadows the module only when its value is
+            // certainly not the module, as the `let` arm does.
+            let local_shadows_module = locals.0.iter().fold(shadowed, |outer, local| {
+                if &*local.name == "module" {
+                    local
+                        .value
+                        .as_ref()
+                        .is_some_and(|value| is_proven_non_module(value, outer))
+                } else {
+                    outer
+                }
+            });
+            for local in locals.0.iter() {
+                if let Some(expr) = &local.value {
+                    collect_sibling_field_refs_expr_in(
+                        expr,
+                        refs,
+                        include_this,
+                        local_shadows_module,
+                    );
+                }
+                if let Some(ty) = &local.type_ann {
+                    collect_sibling_field_refs_type_in(ty, refs, local_shadows_module);
+                }
+            }
+            collect_sibling_field_refs_expr_in(body, refs, include_this, local_shadows_module);
+        }
         Expr::Unop(_, body)
         | Expr::Throw(body)
         | Expr::TemplateLocals(_, body)
@@ -1173,6 +1219,19 @@ pub(super) fn property_reference_names(prop: &Property) -> HashSet<Name> {
     if let Some(body) = &prop.body {
         collect_entry_refs(body, &mut refs, &shadows);
         collect_sibling_field_refs_entries(body, &mut refs);
+    }
+    refs
+}
+
+/// Like [`property_reference_names`], plus any free references in `prop.type_ann`.
+pub(super) fn property_and_type_reference_names(prop: &Property) -> HashSet<Name> {
+    let mut refs = property_reference_names(prop);
+    if let Some(ty) = &prop.type_ann {
+        let mut type_refs = Names::default();
+        collect_type_refs(ty, &mut type_refs, &Names::default(), None, None);
+        refs.extend(type_refs.values);
+        refs.extend(type_refs.types);
+        collect_sibling_field_refs_type_in(ty, &mut refs, false);
     }
     refs
 }
@@ -2002,6 +2061,14 @@ fn collect_field_names_expr(expr: &Expr, out: &mut HashSet<Name>) {
             collect_field_names_expr(body, out);
         }
         Expr::Lambda(_, value) => collect_field_names_expr(value, out),
+        Expr::LateLocals(locals, value) => {
+            for local in locals.0.iter() {
+                if let Some(expr) = &local.value {
+                    collect_field_names_expr(expr, out);
+                }
+            }
+            collect_field_names_expr(value, out);
+        }
         Expr::Is(value, _)
         | Expr::As(value, _)
         | Expr::Checked(value, _)
@@ -2594,6 +2661,24 @@ fn collect_expr_refs_in(
             body_shadows.values.extend(params.iter().map(nm));
             collect_expr_refs_in(value, refs, &body_shadows, aliases, definitions);
         }
+        Expr::LateLocals(locals, value) => {
+            let mut body_shadows = shadows.clone();
+            for local in locals.0.iter() {
+                body_shadows.values.insert(local.name.clone());
+            }
+            for local in locals.0.iter() {
+                if let Some(expr) = &local.value {
+                    collect_expr_refs_in(expr, refs, &body_shadows, aliases, definitions);
+                }
+                if let Some(body) = &local.body {
+                    collect_entry_refs_in(body, refs, &body_shadows, aliases, definitions);
+                }
+                if let Some(ty) = &local.type_ann {
+                    collect_type_refs(ty, refs, &body_shadows, aliases, definitions);
+                }
+            }
+            collect_expr_refs_in(value, refs, &body_shadows, aliases, definitions);
+        }
         Expr::Unop(_, value)
         | Expr::Throw(value)
         | Expr::TemplateLocals(_, value)
@@ -2793,6 +2878,20 @@ pub(super) fn collect_unshadowed_names(expr: &Expr, names: &mut HashSet<Name>) {
             collect_unshadowed_type_names(ty, names);
         }
         Expr::Lambda(_, value) => collect_unshadowed_names(value, names),
+        Expr::LateLocals(locals, value) => {
+            for local in locals.0.iter() {
+                if let Some(expr) = &local.value {
+                    collect_unshadowed_names(expr, names);
+                }
+                if let Some(body) = &local.body {
+                    collect_unshadowed_entry_names(body, names);
+                }
+                if let Some(ty) = &local.type_ann {
+                    collect_unshadowed_type_names(ty, names);
+                }
+            }
+            collect_unshadowed_names(value, names);
+        }
         Expr::Unop(_, value)
         | Expr::Throw(value)
         | Expr::TemplateLocals(_, value)
@@ -3030,6 +3129,18 @@ pub(super) fn expr_mentions<N: Needle + ?Sized>(expr: &Expr, name: &N) -> bool {
             expr_mentions(value, name) || type_mentions(ty, name)
         }
         Expr::Lambda(_, value) => expr_mentions(value, name),
+        Expr::LateLocals(locals, value) => {
+            locals.0.iter().any(|local| {
+                local
+                    .value
+                    .as_ref()
+                    .is_some_and(|expr| expr_mentions(expr, name))
+                    || local
+                        .type_ann
+                        .as_ref()
+                        .is_some_and(|ty| type_mentions(ty, name))
+            }) || expr_mentions(value, name)
+        }
         Expr::Unop(_, value)
         | Expr::Throw(value)
         | Expr::TemplateLocals(_, value)
@@ -3082,6 +3193,14 @@ pub(super) fn mapping_entry_mentions_this(expr: &Expr) -> bool {
         Expr::New(..) | Expr::InferredNew(..) | Expr::ObjectBody(..) => false,
         Expr::Is(value, _) | Expr::As(value, _) | Expr::Checked(value, _) => {
             mapping_entry_mentions_this(value)
+        }
+        Expr::LateLocals(locals, value) => {
+            locals.0.iter().any(|local| {
+                local
+                    .value
+                    .as_ref()
+                    .is_some_and(mapping_entry_mentions_this)
+            }) || mapping_entry_mentions_this(value)
         }
         Expr::Unop(_, value)
         | Expr::Throw(value)
@@ -3213,6 +3332,14 @@ impl InstanceReads {
                 self.expr(value, depth)
             }
             Expr::Lambda(_, value) => self.expr(value, depth),
+            Expr::LateLocals(locals, value) => {
+                for local in locals.0.iter() {
+                    if let Some(expr) = &local.value {
+                        self.expr(expr, depth);
+                    }
+                }
+                self.expr(value, depth);
+            }
             Expr::Unop(_, value)
             | Expr::Throw(value)
             | Expr::TemplateLocals(_, value)

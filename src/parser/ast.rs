@@ -354,7 +354,8 @@ pub(crate) fn has_untyped_result_new(expr: &Expr) -> bool {
         Expr::Let(_, _, body)
         | Expr::Trace(body, _)
         | Expr::Constraint(body, _)
-        | Expr::TemplateLocals(_, body) => has_untyped_result_new(body),
+        | Expr::TemplateLocals(_, body)
+        | Expr::LateLocals(_, body) => has_untyped_result_new(body),
         _ => false,
     }
 }
@@ -393,7 +394,8 @@ pub(crate) fn rewrite_untyped_result_new(expr: &mut Expr, rewrite: &mut impl FnM
         Expr::Let(_, _, body)
         | Expr::Trace(body, _)
         | Expr::Constraint(body, _)
-        | Expr::TemplateLocals(_, body) => rewrite_untyped_result_new(body, rewrite),
+        | Expr::TemplateLocals(_, body)
+        | Expr::LateLocals(_, body) => rewrite_untyped_result_new(body, rewrite),
         _ => {}
     }
 }
@@ -469,6 +471,11 @@ pub enum Expr {
     /// the module's `local` bindings shadow whatever an amending module
     /// declared under the same names while the expression is evaluated.
     TemplateLocals(LocalBindings, Box<Expr>),
+    /// An expression written in a module whose `local` properties or methods
+    /// depend on members that an amending or extending module may override.
+    /// Those `local` declarations are evaluated against the amended module's
+    /// scope before evaluating the inner expression.
+    LateLocals(LateLocalBindings, Box<Expr>),
 }
 
 /// The values of a module's `local` members, captured when the module's
@@ -477,6 +484,17 @@ pub enum Expr {
 pub struct LocalBindings(pub std::sync::Arc<Vec<(std::sync::Arc<str>, crate::value::Value)>>);
 
 impl PartialEq for LocalBindings {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// A module's `local` property and method declarations that must be evaluated
+/// late against the amending or extending module's scope.
+#[derive(Debug, Clone)]
+pub struct LateLocalBindings(pub std::sync::Arc<Vec<std::sync::Arc<Property>>>);
+
+impl PartialEq for LateLocalBindings {
     fn eq(&self, other: &Self) -> bool {
         std::sync::Arc::ptr_eq(&self.0, &other.0)
     }

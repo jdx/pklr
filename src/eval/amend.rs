@@ -1254,7 +1254,7 @@ impl Evaluator {
         let Expr::Binop(BinOp::Add, left, right) = expr else {
             return self.eval_expr(expr, scope, depth);
         };
-        let Some((overlay_entries, locals)) = overlay_body(right) else {
+        let Some((overlay_entries, layers)) = peel_overlay_body(right) else {
             return self.eval_expr(expr, scope, depth);
         };
         let mut base = if matches!(**left, Expr::Binop(BinOp::Add, ..)) {
@@ -1268,13 +1268,7 @@ impl Evaluator {
             _ => None,
         };
         apply_mapping_type_annotation(&mut base, Some(resolved.as_ref().unwrap_or(ty)), scope);
-        let overlay_scope = locals.map(|locals| {
-            let mut overlay_scope = scope.child();
-            for (name, value) in locals.0.iter() {
-                overlay_scope.set(name, value.clone());
-            }
-            overlay_scope
-        });
+        let overlay_scope = self.eval_local_layers(&layers, scope, depth)?;
         let scope = overlay_scope.as_ref().unwrap_or(scope);
         self.eval_value_amendment(base, overlay_entries, scope, depth)
     }
@@ -2044,62 +2038,323 @@ pub(super) fn push_base_property(inherited: &mut Vec<Arc<Property>>, prop: &Arc<
 /// the same as evaluating the body over that object again.
 pub(super) fn builds_amendable_object(expr: &Expr) -> bool {
     match expr {
-        Expr::New(..) | Expr::InferredNew(..) => true,
-        Expr::TemplateLocals(_, inner) | Expr::Checked(inner, _) => builds_amendable_object(inner),
+        Expr::New(..) | Expr::InferredNew(..) | Expr::ObjectBody(..) => true,
+        Expr::TemplateLocals(_, inner) | Expr::LateLocals(_, inner) | Expr::Checked(inner, _) => {
+            builds_amendable_object(inner)
+        }
         Expr::Binop(BinOp::Add, left, right) => {
-            overlay_body(right).is_some() && builds_amendable_object(left)
+            peel_overlay_body(right).is_some() && builds_amendable_object(left)
         }
         _ => false,
     }
 }
 
-/// The body of an amendment's right operand, and the template locals it was
-/// written under, if any.
-pub(super) fn overlay_body(expr: &Expr) -> Option<(&Body, Option<&LocalBindings>)> {
-    match expr {
-        Expr::ObjectBody(body) => Some((body, None)),
-        Expr::TemplateLocals(locals, inner) => match inner.as_ref() {
-            Expr::ObjectBody(body) => Some((body, Some(locals))),
-            _ => None,
-        },
-        _ => None,
+/// One wrapper layer of module locals around an expression.
+pub(super) enum LocalLayer<'a> {
+    Static(&'a LocalBindings),
+    Late(&'a LateLocalBindings),
+}
+
+/// Peel any number of nested `TemplateLocals` and `LateLocals` layers around
+/// an `Expr::ObjectBody`, returning the inner body and the layers from
+/// outermost to innermost.
+pub(super) fn peel_overlay_body<'a>(mut expr: &'a Expr) -> Option<(&'a Body, Vec<LocalLayer<'a>>)> {
+    let mut layers = Vec::new();
+    loop {
+        match expr {
+            Expr::ObjectBody(body) => return Some((body, layers)),
+            Expr::TemplateLocals(locals, inner) => {
+                layers.push(LocalLayer::Static(locals));
+                expr = inner;
+            }
+            Expr::LateLocals(late, inner) => {
+                layers.push(LocalLayer::Late(late));
+                expr = inner;
+            }
+            _ => return None,
+        }
     }
 }
 
-/// The `local` members of a module, as the bindings its own expressions need
-/// to keep reading when an amending module declares a local of the same name.
-pub(super) fn module_local_bindings(body: &[Entry], scope: &Scope) -> Option<LocalBindings> {
-    let locals: Vec<(Name, Value)> = body
+/// Partition a module's `local` properties and methods into:
+/// 1. static bindings whose values cannot change when the module is amended,
+/// 2. late-bound declarations whose bodies depend on members an amending or
+///    extending module may override (or that failed to evaluate in this module),
+/// 3. the set of dynamic local names.
+pub(super) fn partition_module_locals(
+    body: &[Entry],
+    late_inherited_properties: &[Arc<Property>],
+    scope: &Scope,
+    super_bound: bool,
+) -> (Option<LocalBindings>, Vec<Arc<Property>>, HashSet<Arc<str>>) {
+    let local_props: Vec<&Arc<Property>> = body
         .iter()
         .filter_map(|entry| match entry {
             Entry::Property(prop)
-                if has_modifier(&prop.modifiers, Modifier::Local) && prop.value.is_some() =>
+                if has_modifier(&prop.modifiers, Modifier::Local)
+                    && (prop.value.is_some() || prop.type_ann.is_some()) =>
             {
-                Some((prop.name.clone(), scope.get(&prop.name)?.clone()))
+                Some(prop)
             }
             _ => None,
         })
         .collect();
-    (!locals.is_empty()).then(|| LocalBindings(Arc::new(locals)))
+    if local_props.is_empty() {
+        return (None, Vec::new(), HashSet::default());
+    }
+    let mut mutable_names: HashSet<Name> = HashSet::default();
+    for prop in late_inherited_properties {
+        mutable_names.insert(prop.name.clone());
+    }
+    for entry in body {
+        if let Entry::Property(prop) = entry
+            && !has_modifier(&prop.modifiers, Modifier::Local)
+            && &*prop.name != "output"
+        {
+            mutable_names.insert(prop.name.clone());
+        }
+    }
+    for special in ["this", "module", "outer", DYNAMIC_SIBLING_REF] {
+        mutable_names.insert(Name::from(special));
+    }
+    let prop_refs: Vec<HashSet<Name>> = local_props
+        .iter()
+        .map(|prop| property_and_type_reference_names(prop))
+        .collect();
+    let mut dynamic_names: HashSet<Arc<str>> = HashSet::default();
+    for (prop, refs) in local_props.iter().zip(&prop_refs) {
+        if refs.iter().any(|r| mutable_names.contains(r)) {
+            dynamic_names.insert(prop.name.clone());
+        }
+    }
+    loop {
+        let before = dynamic_names.len();
+        for (prop, refs) in local_props.iter().zip(&prop_refs) {
+            if !dynamic_names.contains(&prop.name) && refs.iter().any(|r| dynamic_names.contains(r))
+            {
+                dynamic_names.insert(prop.name.clone());
+            }
+        }
+        if dynamic_names.len() == before {
+            break;
+        }
+    }
+    let mut static_locals: Vec<(Name, Value)> = Vec::new();
+    let mut late_locals: Vec<Arc<Property>> = Vec::new();
+    let super_val = super_bound
+        .then(|| scope.get("super"))
+        .flatten()
+        .filter(|base| matches!(base, Value::Object(..)));
+    for prop in local_props {
+        if dynamic_names.contains(&prop.name) {
+            let prop = match (&prop.value, super_val) {
+                (Some(value), Some(base)) if property_reads_module_super(prop) => {
+                    let bindings = LocalBindings(Arc::new(vec![(nm("super"), base.clone())]));
+                    Arc::new(Property {
+                        value: Some(Expr::TemplateLocals(bindings, Box::new(value.clone()))),
+                        ..(**prop).clone()
+                    })
+                }
+                _ => (*prop).clone(),
+            };
+            late_locals.push(prop);
+        } else if let Some(val) = scope.get(&prop.name) {
+            static_locals.push((prop.name.clone(), val.clone()));
+        } else if let Some(msg) = scope.poison_of(&prop.name) {
+            // Preserve a failed static local's error as a `Throw` so it still
+            // shadows any same-named child local if read, without re-evaluating
+            // its expression against child-only bindings.
+            dynamic_names.insert(prop.name.clone());
+            late_locals.push(Arc::new(Property {
+                value: Some(Expr::Throw(Box::new(Expr::String(msg.clone().into())))),
+                body: None,
+                type_ann: None,
+                ..(**prop).clone()
+            }));
+        }
+    }
+    let static_bindings =
+        (!static_locals.is_empty()).then(|| LocalBindings(Arc::new(static_locals)));
+    (static_bindings, late_locals, dynamic_names)
 }
 
-/// Wrap `expr` so it sees `locals` when `prop` reads one of them.
+/// Collect the transitive closure of `late_locals` referenced by `refs`,
+/// preserving declaration order.
+fn needed_late_locals(refs: &HashSet<Name>, late_locals: &[Arc<Property>]) -> Vec<Arc<Property>> {
+    if late_locals.is_empty() {
+        return Vec::new();
+    }
+    let mut needed: HashSet<Name> = late_locals
+        .iter()
+        .filter(|local| refs.contains(&local.name))
+        .map(|local| local.name.clone())
+        .collect();
+    if needed.is_empty() {
+        return Vec::new();
+    }
+    loop {
+        let before = needed.len();
+        for local in late_locals {
+            if needed.contains(&local.name) {
+                for r in property_and_type_reference_names(local) {
+                    if late_locals.iter().any(|l| l.name == r) {
+                        needed.insert(r);
+                    }
+                }
+            }
+        }
+        if needed.len() == before {
+            break;
+        }
+    }
+    late_locals
+        .iter()
+        .filter(|local| needed.contains(&local.name))
+        .cloned()
+        .collect()
+}
+
+/// Wrap `expr` so it sees any late-bound and static `local` members of its
+/// declaring module that `refs` (directly or transitively) reads.
+pub(super) fn wrap_expr_with_module_locals(
+    static_locals: Option<&LocalBindings>,
+    late_locals: &[Arc<Property>],
+    refs: &HashSet<Name>,
+    mut expr: Expr,
+) -> Expr {
+    let needed_late = needed_late_locals(refs, late_locals);
+    let needs_static = static_locals.is_some_and(|locals| {
+        locals.0.iter().any(|(name, _)| refs.contains(name))
+            || needed_late.iter().any(|local| {
+                let local_refs = property_and_type_reference_names(local);
+                locals.0.iter().any(|(name, _)| local_refs.contains(name))
+            })
+    });
+    if !needed_late.is_empty() {
+        expr = Expr::LateLocals(LateLocalBindings(Arc::new(needed_late)), Box::new(expr));
+    }
+    if needs_static && let Some(locals) = static_locals {
+        expr = Expr::TemplateLocals(locals.clone(), Box::new(expr));
+    }
+    expr
+}
+
+/// Wrap `expr` so it sees `static_locals` and `late_locals` when `prop` reads
+/// one of them.
 pub(super) fn with_template_locals(
-    locals: Option<&LocalBindings>,
+    static_locals: Option<&LocalBindings>,
+    late_locals: &[Arc<Property>],
     prop: &Property,
     expr: Expr,
 ) -> Expr {
-    match locals {
-        Some(locals)
-            if {
-                let refs = property_reference_names(prop);
-                locals.0.iter().any(|(name, _)| refs.contains(name))
-            } =>
-        {
-            Expr::TemplateLocals(locals.clone(), Box::new(expr))
-        }
-        _ => expr,
+    if static_locals.is_none() && late_locals.is_empty() {
+        return expr;
     }
+    let refs = property_reference_names(prop);
+    wrap_expr_with_module_locals(static_locals, late_locals, &refs, expr)
+}
+
+/// `ty` with any constraint that reads a late-bound module `local` wrapped in
+/// `LateLocals` (and any static `local`s it also reads), or `None` if no
+/// constraint reads one.
+pub(super) fn wrap_type_late_locals(
+    ty: &TypeExpr,
+    static_locals: Option<&LocalBindings>,
+    late_locals: &[Arc<Property>],
+) -> Option<TypeExpr> {
+    if late_locals.is_empty() {
+        return None;
+    }
+    match ty {
+        TypeExpr::Constrained(base, constraint, form) => {
+            let mut refs = HashSet::default();
+            collect_expr_refs(constraint, &mut refs, &HashSet::default());
+            let needed = needed_late_locals(&refs, late_locals);
+            if needed.is_empty() {
+                return None;
+            }
+            let late_bindings = LateLocalBindings(Arc::new(needed));
+            let static_used = static_locals.filter(|locals| {
+                locals.0.iter().any(|(name, _)| refs.contains(name))
+                    || late_bindings.0.iter().any(|local| {
+                        let local_refs = property_and_type_reference_names(local);
+                        locals.0.iter().any(|(name, _)| local_refs.contains(name))
+                    })
+            });
+            Some(TypeExpr::Constrained(
+                base.clone(),
+                Box::new(wrap_constraint_late_locals(
+                    constraint,
+                    static_used,
+                    &late_bindings,
+                )),
+                *form,
+            ))
+        }
+        TypeExpr::Nullable(inner) => wrap_type_late_locals(inner, static_locals, late_locals)
+            .map(|inner| TypeExpr::Nullable(Box::new(inner))),
+        TypeExpr::Union(alternatives) => {
+            wrap_type_list_late_locals(alternatives, static_locals, late_locals)
+                .map(TypeExpr::Union)
+        }
+        TypeExpr::Generic(name, args) => {
+            wrap_type_list_late_locals(args, static_locals, late_locals)
+                .map(|args| TypeExpr::Generic(name.clone(), args))
+        }
+        _ => None,
+    }
+}
+
+fn wrap_constraint_late_locals(
+    constraint: &Expr,
+    static_locals: Option<&LocalBindings>,
+    late_locals: &LateLocalBindings,
+) -> Expr {
+    let wrap = |expr: &Expr| {
+        let wrapped = Expr::LateLocals(late_locals.clone(), Box::new(expr.clone()));
+        match static_locals {
+            Some(locals) => Expr::TemplateLocals(locals.clone(), Box::new(wrapped)),
+            None => wrapped,
+        }
+    };
+    match constraint {
+        Expr::Constraint(inner, text) => Expr::Constraint(Box::new(wrap(inner)), text.clone()),
+        Expr::Binop(BinOp::And, left, right) => Expr::Binop(
+            BinOp::And,
+            Box::new(wrap_constraint_late_locals(
+                left,
+                static_locals,
+                late_locals,
+            )),
+            Box::new(wrap_constraint_late_locals(
+                right,
+                static_locals,
+                late_locals,
+            )),
+        ),
+        other => wrap(other),
+    }
+}
+
+fn wrap_type_list_late_locals(
+    types: &[TypeExpr],
+    static_locals: Option<&LocalBindings>,
+    late_locals: &[Arc<Property>],
+) -> Option<Vec<TypeExpr>> {
+    let wrapped: Vec<Option<TypeExpr>> = types
+        .iter()
+        .map(|ty| wrap_type_late_locals(ty, static_locals, late_locals))
+        .collect();
+    if wrapped.iter().all(Option::is_none) {
+        return None;
+    }
+    Some(
+        types
+            .iter()
+            .zip(wrapped)
+            .map(|(orig, next)| next.unwrap_or_else(|| orig.clone()))
+            .collect(),
+    )
 }
 
 /// Replace the base members that `body` overrides with `null`, so building the
@@ -2205,7 +2460,9 @@ pub(super) fn without_overridden_members(base: &Expr, body: &Body) -> Expr {
 pub(super) fn builds_mapping(expr: &Expr) -> bool {
     match expr {
         Expr::New(type_name, ..) => type_name.as_deref() == Some("Mapping"),
-        Expr::TemplateLocals(_, inner) | Expr::Checked(inner, _) => builds_mapping(inner),
+        Expr::TemplateLocals(_, inner) | Expr::LateLocals(_, inner) | Expr::Checked(inner, _) => {
+            builds_mapping(inner)
+        }
         Expr::Binop(BinOp::Add, left, _) => builds_mapping(left),
         _ => false,
     }
@@ -2224,8 +2481,10 @@ pub(super) fn collect_prunable_layers<'a>(expr: &'a Expr, layers: &mut Vec<&'a B
                     None | Some("Dynamic" | "Mapping" | "Listing")
                 )
         }
-        Expr::TemplateLocals(_, inner) => collect_prunable_layers(inner, layers),
-        Expr::Binop(BinOp::Add, left, right) => match overlay_body(right) {
+        Expr::TemplateLocals(_, inner) | Expr::LateLocals(_, inner) => {
+            collect_prunable_layers(inner, layers)
+        }
+        Expr::Binop(BinOp::Add, left, right) => match peel_overlay_body(right) {
             Some((body, _)) => {
                 layers.push(body);
                 collect_prunable_layers(left, layers)
@@ -2244,17 +2503,26 @@ pub(super) fn rebuild_layers(expr: &Expr, blank: &dyn Fn(&Body) -> Body) -> Expr
         Expr::TemplateLocals(locals, inner) => {
             Expr::TemplateLocals(locals.clone(), Box::new(rebuild_layers(inner, blank)))
         }
+        Expr::LateLocals(locals, inner) => {
+            Expr::LateLocals(locals.clone(), Box::new(rebuild_layers(inner, blank)))
+        }
         Expr::Binop(BinOp::Add, left, right) => {
-            let right = match right.as_ref() {
-                Expr::ObjectBody(body) => Expr::ObjectBody(blank(body)),
-                Expr::TemplateLocals(locals, inner) => match inner.as_ref() {
-                    Expr::ObjectBody(body) => Expr::TemplateLocals(
-                        locals.clone(),
-                        Box::new(Expr::ObjectBody(blank(body))),
-                    ),
-                    _ => right.as_ref().clone(),
-                },
-                _ => right.as_ref().clone(),
+            let right = match peel_overlay_body(right) {
+                Some((body, layers)) => {
+                    let mut inner = Expr::ObjectBody(blank(body));
+                    for layer in layers.into_iter().rev() {
+                        inner = match layer {
+                            LocalLayer::Static(locals) => {
+                                Expr::TemplateLocals(locals.clone(), Box::new(inner))
+                            }
+                            LocalLayer::Late(late) => {
+                                Expr::LateLocals(late.clone(), Box::new(inner))
+                            }
+                        };
+                    }
+                    inner
+                }
+                None => right.as_ref().clone(),
             };
             Expr::Binop(
                 BinOp::Add,
@@ -2273,13 +2541,15 @@ pub(super) fn rebuild_layers(expr: &Expr, blank: &dyn Fn(&Body) -> Body) -> Expr
 /// the amendment keeps the base expression and layers its body on top of it:
 /// evaluating the result later rebuilds the object in the final scope.
 ///
-/// `locals` are the `local` members of the module declaring `prop`, which its
-/// body keeps reading even where an amending module declares the same names.
-/// `scope` resolves the type aliases of the member's declared type.
+/// `locals` and `late_locals` are the `local` members of the module declaring
+/// `prop`, which its body keeps reading even where an amending module declares
+/// the same names. `scope` resolves the type aliases of the member's declared
+/// type.
 pub(super) fn compose_amended_object(
     inherited: &Arc<Property>,
     prop: &Arc<Property>,
     locals: Option<&LocalBindings>,
+    late_locals: &[Arc<Property>],
     scope: &Scope,
 ) -> Arc<Property> {
     if let (None, Some(earlier), Some(body), None) =
@@ -2301,7 +2571,8 @@ pub(super) fn compose_amended_object(
             }
             _ => Expr::New(None, earlier.clone(), Vec::new()),
         };
-        let overlay = with_template_locals(locals, prop, Expr::ObjectBody(body.clone()));
+        let overlay =
+            with_template_locals(locals, late_locals, prop, Expr::ObjectBody(body.clone()));
         return Arc::new(Property {
             type_ann: prop.type_ann.clone().or_else(|| inherited.type_ann.clone()),
             value: Some(Expr::Binop(BinOp::Add, Box::new(base), Box::new(overlay))),
@@ -2312,16 +2583,57 @@ pub(super) fn compose_amended_object(
     let (Some(base), Some(body), None) = (&inherited.value, &prop.body, &prop.value) else {
         // A body amending a member declared with only a type keeps that type,
         // so evaluating the member anew builds the declared class.
-        if let (None, None, Some(ty), None, None) = (
+        if let (None, None, Some(ty), None) = (
             &inherited.value,
             &inherited.body,
             &inherited.type_ann,
             &prop.value,
-            &prop.type_ann,
-        ) && prop.body.is_some()
+        ) && let Some(body) = &prop.body
+        {
+            let eff_ty = prop.type_ann.as_ref().unwrap_or(ty);
+            if !late_locals.is_empty()
+                && late_locals
+                    .iter()
+                    .any(|l| property_reference_names(prop).contains(&l.name))
+            {
+                if super::types::inferred_new_type(eff_ty, scope, 0).is_ok() {
+                    let base_expr = Expr::InferredNew(eff_ty.clone(), body.clone());
+                    return Arc::new(Property {
+                        type_ann: Some(eff_ty.clone()),
+                        value: Some(with_template_locals(locals, late_locals, prop, base_expr)),
+                        body: None,
+                        ..(**prop).clone()
+                    });
+                }
+                return Arc::new(Property {
+                    type_ann: Some(eff_ty.clone()),
+                    value: Some(with_template_locals(
+                        locals,
+                        late_locals,
+                        prop,
+                        Expr::ObjectBody(body.clone()),
+                    )),
+                    body: None,
+                    ..(**prop).clone()
+                });
+            }
+            if prop.type_ann.is_none() {
+                return Arc::new(Property {
+                    type_ann: Some(ty.clone()),
+                    ..(**prop).clone()
+                });
+            }
+        }
+        if let Some(value) = &prop.value
+            && (locals.is_some() || !late_locals.is_empty())
         {
             return Arc::new(Property {
-                type_ann: Some(ty.clone()),
+                value: Some(with_template_locals(
+                    locals,
+                    late_locals,
+                    prop,
+                    value.clone(),
+                )),
                 ..(**prop).clone()
             });
         }
@@ -2336,7 +2648,7 @@ pub(super) fn compose_amended_object(
     } else {
         base.clone()
     };
-    let overlay = with_template_locals(locals, prop, Expr::ObjectBody(body.clone()));
+    let overlay = with_template_locals(locals, late_locals, prop, Expr::ObjectBody(body.clone()));
     // The type arguments of `new Listing<T> { ... }` keep checking the original
     // entries, as pkl does; the overlay's own entries stay outside the check.
     let value = Expr::Binop(BinOp::Add, Box::new(base), Box::new(overlay));

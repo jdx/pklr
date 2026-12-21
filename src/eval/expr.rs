@@ -977,6 +977,10 @@ impl Evaluator {
                 }
                 self.eval_expr(inner, &template_scope, depth)
             }
+            Expr::LateLocals(locals, inner) => {
+                let template_scope = self.eval_late_locals(&locals.0, scope, depth)?;
+                self.eval_expr(inner, &template_scope, depth)
+            }
             Expr::Throw(msg_expr) => {
                 let msg = self.eval_expr(msg_expr, scope, depth + 1)?;
                 Err(Error::Eval(value_to_display(&msg)))
@@ -1074,7 +1078,7 @@ impl Evaluator {
     ) -> Result<Value> {
         // Special case: object amendment `base + ObjectBody(entries)`
         if let BinOp::Add = op
-            && let Some((overlay_entries, locals)) = overlay_body(right)
+            && let Some((overlay_entries, layers)) = peel_overlay_body(right)
         {
             let base = match self.eval_expr(left, scope, depth + 1) {
                 // A member amended by several bodies that nothing defines
@@ -1090,13 +1094,7 @@ impl Evaluator {
                 }
                 other => other?,
             };
-            let overlay_scope = locals.map(|locals| {
-                let mut overlay_scope = scope.child();
-                for (name, value) in locals.0.iter() {
-                    overlay_scope.set(name, value.clone());
-                }
-                overlay_scope
-            });
+            let overlay_scope = self.eval_local_layers(&layers, scope, depth)?;
             let scope = overlay_scope.as_ref().unwrap_or(scope);
             if let Value::Lambda(params, ..) = &base {
                 return Ok(amended_function(params.len(), base, overlay_entries, scope));
@@ -1166,6 +1164,393 @@ impl Evaluator {
             }
             _ => apply_binop(op, l, r),
         }
+    }
+
+    /// Evaluate a sequence of `TemplateLocals` / `LateLocals` layers from
+    /// outermost to innermost, returning `None` if `layers` is empty.
+    pub(super) fn eval_local_layers(
+        &mut self,
+        layers: &[LocalLayer<'_>],
+        scope: &Scope,
+        depth: usize,
+    ) -> Result<Option<Scope>> {
+        if layers.is_empty() {
+            return Ok(None);
+        }
+        let mut current = scope.clone();
+        for layer in layers {
+            current = match layer {
+                LocalLayer::Static(locals) => {
+                    let mut next = current.child();
+                    for (name, value) in locals.0.iter() {
+                        next.set(name, value.clone());
+                    }
+                    next
+                }
+                LocalLayer::Late(late) => self.eval_late_locals(&late.0, &current, depth)?,
+            };
+        }
+        Ok(Some(current))
+    }
+
+    /// Evaluate a module's late-bound `local` properties and methods against
+    /// `scope` (the amended module's scope), returning a child scope with
+    /// those locals bound (and any failed locals poisoned so they only error
+    /// if actually read).
+    pub(super) fn eval_late_locals(
+        &mut self,
+        locals: &[Arc<Property>],
+        scope: &Scope,
+        depth: usize,
+    ) -> Result<Scope> {
+        let mut local_scope = scope.child();
+        // Module-level `local` declarations see the module as `this`, even
+        // when evaluated inside a type constraint where `scope`'s `this` is
+        // the checked value.
+        let receiver_differs = match (scope.get("module"), scope.get("this")) {
+            (Some(module_val), Some(this_val)) => match (module_val, this_val) {
+                (Value::Object(m, _), Value::Object(t, _)) => !Arc::ptr_eq(m, t),
+                _ => true,
+            },
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if receiver_differs && let Some(module_val) = scope.get("module") {
+            local_scope.set("this", module_val.clone());
+            // A constraint scope also binds the checked value's `length` and
+            // `isEmpty` directly on the same scope level as `this`. Restore
+            // those names from the enclosing module scope (unless shadowed by
+            // a nearer `TemplateLocals` binding) so module locals see the
+            // module's properties instead of the checked value's.
+            let mut level = Some(scope);
+            let mut shadowed_nearer = [false; 2];
+            const CONSTRAINT_KEYS: [&str; 2] = ["length", "isEmpty"];
+            while let Some(cur) = level {
+                if cur.vars.contains_key("this") {
+                    for (idx, key) in CONSTRAINT_KEYS.iter().enumerate() {
+                        if !shadowed_nearer[idx] && cur.vars.contains_key(*key) {
+                            match cur.parent.as_deref().and_then(|parent| parent.get(key)) {
+                                Some(val) => local_scope.set(key, val.clone()),
+                                None => local_scope.poison(
+                                    Name::from(*key),
+                                    format!("Cannot find property `{key}`."),
+                                ),
+                            }
+                        }
+                    }
+                    break;
+                }
+                for (idx, key) in CONSTRAINT_KEYS.iter().enumerate() {
+                    if cur.vars.contains_key(*key) || cur.poisoned.contains_key(*key) {
+                        shadowed_nearer[idx] = true;
+                    }
+                }
+                level = cur.parent.as_deref();
+            }
+        }
+        // Hide any same-named bindings from the amending module while these
+        // locals evaluate, so forward references among them never read a
+        // child's local by mistake.
+        for prop in locals {
+            local_scope.poison(
+                prop.name.clone(),
+                format!("Cannot find property `{}`.", prop.name),
+            );
+        }
+        let mut done = vec![false; locals.len()];
+        let mut lambda_indices = Vec::new();
+        let mut lambda_holding_locals = Vec::new();
+        for (i, prop) in locals.iter().enumerate() {
+            if prop.value.as_ref().is_some_and(is_lambda_expr) {
+                lambda_indices.push(i);
+            }
+        }
+        // Helper: bind every local function using a scope without temporary
+        // pending-lambda poisons so `throw_failed_reads` never bakes a
+        // temporary missing-name error into a self- or mutually-recursive
+        // function's body. Non-cyclic local functions are bound in topological
+        // order; only functions on a call cycle wrap their evaluated lambda
+        // body in `LateLocals` with their lexical free variables pinned in
+        // `TemplateLocals` so recursion works to arbitrary depth without
+        // capturing caller parameters or inheriting unrelated sibling errors.
+        let lambda_count = lambda_indices.len();
+        let mut adj = vec![Vec::<usize>::new(); lambda_count];
+        for (a, &ai) in lambda_indices.iter().enumerate() {
+            if let Some(expr) = &locals[ai].value {
+                for (b, &bi) in lambda_indices.iter().enumerate() {
+                    if expr_mentions(expr, &locals[bi].name) {
+                        adj[a].push(b);
+                    }
+                }
+            }
+        }
+        let mut on_cycle = vec![false; lambda_count];
+        for start in 0..lambda_count {
+            let mut visited = vec![false; lambda_count];
+            let mut stack: Vec<usize> = adj[start].clone();
+            while let Some(node) = stack.pop() {
+                if node == start {
+                    on_cycle[start] = true;
+                    break;
+                }
+                if !visited[node] {
+                    visited[node] = true;
+                    stack.extend(adj[node].iter().copied());
+                }
+            }
+        }
+        // Order lambdas so callees are bound before callers when acyclic.
+        let mut bind_order = Vec::with_capacity(lambda_count);
+        let mut visited = vec![false; lambda_count];
+        fn topo_visit(
+            node: usize,
+            adj: &[Vec<usize>],
+            visited: &mut [bool],
+            order: &mut Vec<usize>,
+        ) {
+            if visited[node] {
+                return;
+            }
+            visited[node] = true;
+            for &next in &adj[node] {
+                topo_visit(next, adj, visited, order);
+            }
+            order.push(node);
+        }
+        for i in 0..lambda_count {
+            topo_visit(i, &adj, &mut visited, &mut bind_order);
+        }
+        let cyclic_names: HashSet<Name> = (0..lambda_count)
+            .filter(|&k| on_cycle[k])
+            .map(|k| locals[lambda_indices[k]].name.clone())
+            .collect();
+        let bind_lambdas = |this: &mut Self,
+                            local_scope: &mut Scope,
+                            lambda_indices: &[usize]|
+         -> Result<()> {
+            if lambda_indices.is_empty() {
+                return Ok(());
+            }
+            let mut eval_scope = local_scope.clone();
+            for &i in lambda_indices {
+                let name = &locals[i].name;
+                if eval_scope.get(name).is_none() {
+                    Arc::make_mut(&mut eval_scope.poisoned).shift_remove(name.as_ref());
+                }
+            }
+            // Pin each cyclic local function's settled lexical free
+            // variables so re-evaluating it inside a caller's parameter
+            // scope never captures caller parameters.
+            let rec_props: Vec<Arc<Property>> = (0..lambda_count)
+                .filter(|&k| on_cycle[k])
+                .map(|k| {
+                    let prop = &locals[lambda_indices[k]];
+                    let refs = property_and_type_reference_names(prop);
+                    let env: Vec<(Name, Value)> = refs
+                        .into_iter()
+                        .filter(|name| {
+                            !cyclic_names.contains(name)
+                                && !matches!(name.as_ref(), "this" | "module" | "outer" | "super")
+                        })
+                        .filter_map(|name| {
+                            let val = local_scope.get(&name)?;
+                            Some((name, val.clone()))
+                        })
+                        .collect();
+                    match (&prop.value, env.is_empty()) {
+                        (Some(value), false) => Arc::new(Property {
+                            value: Some(Expr::TemplateLocals(
+                                LocalBindings(Arc::new(env)),
+                                Box::new(value.clone()),
+                            )),
+                            ..(**prop).clone()
+                        }),
+                        _ => Arc::clone(prop),
+                    }
+                })
+                .collect();
+            for &pos in &bind_order {
+                let i = lambda_indices[pos];
+                let prop = &locals[i];
+                if let Some(expr) = &prop.value {
+                    match this.eval_expr(expr, &eval_scope, depth).and_then(|val| {
+                        match &prop.type_ann {
+                            Some(ty) => this.check_local_value(val, ty, &eval_scope, depth),
+                            None => Ok(val),
+                        }
+                    }) {
+                        Ok(mut val) => {
+                            if on_cycle[pos]
+                                && let Value::Lambda(params, body, captured) = val
+                            {
+                                let visible: Vec<Arc<Property>> = rec_props
+                                    .iter()
+                                    .filter(|rp| {
+                                        !params.iter().any(|p| p.as_str() == rp.name.as_ref())
+                                    })
+                                    .cloned()
+                                    .collect();
+                                let body = if visible.is_empty() {
+                                    body
+                                } else {
+                                    Arc::new(Expr::LateLocals(
+                                        crate::parser::LateLocalBindings(Arc::new(visible)),
+                                        Box::new((*body).clone()),
+                                    ))
+                                };
+                                val = Value::Lambda(params, body, captured);
+                            }
+                            eval_scope.set(&prop.name, val.clone());
+                            local_scope.set(&prop.name, val);
+                        }
+                        Err(Error::Eval(msg)) => {
+                            eval_scope.poison(prop.name.clone(), msg.clone());
+                            local_scope.poison(prop.name.clone(), msg);
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            Ok(())
+        };
+        let eval_non_lambda =
+            |this: &mut Self, prop: &Property, local_scope: &Scope| -> Result<Option<Value>> {
+                if let Some(value_expr) = &prop.value {
+                    let mixin = prop
+                        .type_ann
+                        .as_ref()
+                        .and_then(|ty| crate::parser::mixin_typed_new(value_expr, ty));
+                    this.eval_expr(mixin.as_ref().unwrap_or(value_expr), local_scope, depth)
+                        .and_then(|value| match &prop.type_ann {
+                            Some(ty) => this.check_local_value(value, ty, local_scope, depth),
+                            None => Ok(value),
+                        })
+                        .map(Some)
+                } else {
+                    this.eval_property_with(prop, local_scope, depth, true)
+                }
+            };
+        // Evaluate non-lambda locals in dependency order before binding
+        // lambdas so forward references settle before any caller (such as
+        // `test.catchOrNull(() -> b)`) observes a temporary poison. Once
+        // non-lambda locals stop making progress, bind lambdas and continue
+        // for any non-lambda locals that call or alias a lambda.
+        let non_lambda_indices: Vec<usize> = (0..locals.len())
+            .filter(|&i| !locals[i].value.as_ref().is_some_and(is_lambda_expr))
+            .collect();
+        let lambda_names: HashSet<&str> = lambda_indices
+            .iter()
+            .map(|&i| locals[i].name.as_ref())
+            .collect();
+        let non_lambda_order: Vec<usize> = if non_lambda_indices.len() > 1 {
+            let nl_count = non_lambda_indices.len();
+            let mut nl_adj = vec![Vec::<usize>::new(); nl_count];
+            for (a, &ai) in non_lambda_indices.iter().enumerate() {
+                let refs = property_and_type_reference_names(&locals[ai]);
+                for (b, &bi) in non_lambda_indices.iter().enumerate() {
+                    if a != b && refs.contains(&locals[bi].name) {
+                        nl_adj[a].push(b);
+                    }
+                }
+            }
+            let mut nl_order = Vec::with_capacity(nl_count);
+            let mut nl_visited = vec![false; nl_count];
+            for i in 0..nl_count {
+                topo_visit(i, &nl_adj, &mut nl_visited, &mut nl_order);
+            }
+            nl_order
+                .into_iter()
+                .map(|pos| non_lambda_indices[pos])
+                .collect()
+        } else {
+            non_lambda_indices
+        };
+        let mut lambdas_bound = false;
+        let max_passes = locals.len() + 2;
+        for _ in 0..max_passes {
+            let mut progress = false;
+            let mut remaining = false;
+            for &i in &non_lambda_order {
+                if done[i] {
+                    continue;
+                }
+                let prop = &locals[i];
+                if !lambdas_bound
+                    && !lambda_names.is_empty()
+                    && property_and_type_reference_names(prop)
+                        .iter()
+                        .any(|r| lambda_names.contains(r.as_ref()))
+                {
+                    remaining = true;
+                    continue;
+                }
+                match eval_non_lambda(self, prop, &local_scope) {
+                    Ok(Some(val)) => {
+                        if matches!(val, Value::Lambda(..)) && !lambda_holding_locals.contains(&i) {
+                            lambda_holding_locals.push(i);
+                        }
+                        local_scope.set(&prop.name, val);
+                        done[i] = true;
+                        progress = true;
+                    }
+                    Ok(None) => {
+                        done[i] = true;
+                    }
+                    Err(Error::Eval(msg)) => {
+                        local_scope.poison(prop.name.clone(), msg);
+                        remaining = true;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            if !progress {
+                if !lambdas_bound && !lambda_indices.is_empty() {
+                    bind_lambdas(self, &mut local_scope, &lambda_indices)?;
+                    lambdas_bound = true;
+                    if remaining {
+                        continue;
+                    }
+                }
+                break;
+            }
+            if lambdas_bound {
+                bind_lambdas(self, &mut local_scope, &lambda_indices)?;
+            }
+            if !remaining {
+                break;
+            }
+        }
+        // Final lambda bind pass so lambdas capture all settled non-lambda
+        // locals, then refresh any local that saved a function value.
+        if !lambda_indices.is_empty() {
+            bind_lambdas(self, &mut local_scope, &lambda_indices)?;
+            for &i in &lambda_holding_locals {
+                let prop = &locals[i];
+                if let Ok(Some(val)) = eval_non_lambda(self, prop, &local_scope) {
+                    local_scope.set(&prop.name, val);
+                }
+            }
+        }
+        if receiver_differs {
+            let mut template_scope = scope.child();
+            for prop in locals {
+                if let Some(val) = local_scope.get(&prop.name) {
+                    template_scope.set(&prop.name, val.clone());
+                } else if let Some(msg) = local_scope.poison_of(&prop.name) {
+                    template_scope.poison(prop.name.clone(), msg.clone());
+                }
+            }
+            return Ok(template_scope);
+        }
+        Ok(local_scope)
+    }
+}
+
+fn is_lambda_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Lambda(..) => true,
+        Expr::TemplateLocals(_, inner) | Expr::LateLocals(_, inner) => is_lambda_expr(inner),
+        _ => false,
     }
 }
 

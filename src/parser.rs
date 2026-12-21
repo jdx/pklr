@@ -13,8 +13,9 @@ mod validate;
 
 pub use ast::BaseForm;
 pub use ast::{
-    Annotation, BinOp, Body, Entry, Expr, ForGenerator, GenericAlias, Import, LocalBindings,
-    Modifier, Module, Property, StringInterpPart, TraceSite, TypeExpr, UnOp, WhenGenerator,
+    Annotation, BinOp, Body, Entry, Expr, ForGenerator, GenericAlias, Import, LateLocalBindings,
+    LocalBindings, Modifier, Module, Property, StringInterpPart, TraceSite, TypeExpr, UnOp,
+    WhenGenerator,
 };
 pub(crate) use ast::{BodylessMethod, Declaration, MethodSignature, SourcePos};
 use ast::{
