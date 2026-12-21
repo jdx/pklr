@@ -1151,7 +1151,18 @@ fn collect_sibling_field_refs_expr_in(
             shadowed && !params.iter().any(|param| param == "module"),
         ),
         Expr::LateLocals(locals, body) => {
-            let local_shadows_module = shadowed || locals.0.iter().any(|l| &*l.name == "module");
+            // A local named `module` shadows the module only when its value is
+            // certainly not the module, as the `let` arm does.
+            let local_shadows_module = locals.0.iter().fold(shadowed, |outer, local| {
+                if &*local.name == "module" {
+                    local
+                        .value
+                        .as_ref()
+                        .is_some_and(|value| is_proven_non_module(value, outer))
+                } else {
+                    outer
+                }
+            });
             for local in locals.0.iter() {
                 if let Some(expr) = &local.value {
                     collect_sibling_field_refs_expr_in(

@@ -698,3 +698,104 @@ fn sibling_and_recursive_late_local_functions_do_not_capture_caller_params_or_pe
         })
     );
 }
+
+#[test]
+fn constraint_late_local_reads_module_length_not_checked_receiver_length() {
+    let base = "length = 3\n\
+                local expected = length\n\
+                checked: Dynamic(this.v == expected) = new { v = length }\n";
+    let value = evals(
+        "constraint-module-length-ok",
+        base,
+        "amends \"Base.pkl\"\nchecked = new { v = 3 }\n",
+    );
+    assert_eq!(value, serde_json::json!({"length": 3, "checked": {"v": 3}}));
+    let error = fails(
+        "constraint-module-length-fail",
+        base,
+        "amends \"Base.pkl\"\nchecked = new { v = 1 }\n",
+    );
+    assert!(error.contains("violated"), "{error}");
+}
+
+#[test]
+fn late_local_lambda_type_annotation_is_checked() {
+    let value = evals(
+        "late-local-lambda-type-check",
+        "import \"pkl:test\"\n\
+         name = \"base\"\n\
+         local f: Int = () -> name\n\
+         res = test.catchOrNull(() -> f)\n",
+        "amends \"Base.pkl\"\nname = \"set\"\n",
+    );
+    let res = value.get("res").and_then(|v| v.as_str());
+    assert!(
+        res.is_some_and(|msg| msg.contains("Expected value of type `Int`")),
+        "expected type error string, got {value}"
+    );
+}
+
+#[test]
+fn late_local_non_lambda_evaluates_in_dependency_order_for_catch_or_null() {
+    let value = evals(
+        "late-local-dep-order-catch",
+        "import \"pkl:test\"\n\
+         name = \"base\"\n\
+         local a = test.catchOrNull(() -> b)\n\
+         local b = name\n\
+         result = a ?? \"ok\"\n",
+        "amends \"Base.pkl\"\nname = \"set\"\n",
+    );
+    assert_eq!(value, serde_json::json!({"name": "set", "result": "ok"}));
+}
+
+#[test]
+fn narrowed_import_tracks_dependency_through_local_module_alias() {
+    let value = eval(
+        "narrowed-local-module-alias",
+        &[
+            (
+                "Base.pkl",
+                "name: String = \"default\"\n\
+                 local `module` = this\n\
+                 result = `module`.name\n",
+            ),
+            ("Mid.pkl", "amends \"Base.pkl\"\nname = \"set\"\n"),
+            ("child.pkl", "import \"Mid.pkl\"\nx = Mid.result\n"),
+        ],
+    )
+    .expect("evaluation failed");
+    assert_eq!(value, serde_json::json!({"x": "set"}));
+}
+
+#[test]
+fn typed_body_amendment_in_mid_module_keeps_late_locals() {
+    let value = eval(
+        "typed-body-late-local",
+        &[
+            ("Grand.pkl", "name: String = \"base\"\nobj: Dynamic\n"),
+            (
+                "Mid.pkl",
+                "amends \"Grand.pkl\"\nlocal copy = name\nobj { v = copy }\n",
+            ),
+            ("child.pkl", "amends \"Mid.pkl\"\nname = \"set\"\n"),
+        ],
+    )
+    .expect("evaluation failed");
+    assert_eq!(
+        value,
+        serde_json::json!({"name": "set", "obj": {"v": "set"}})
+    );
+}
+
+#[test]
+fn explicit_throw_in_late_local_type_annotation_is_reported() {
+    let error = fails(
+        "late-local-type-ann-throw",
+        "flag = false\n\
+         local expected: Int(if (flag) throw(\"boom\") else true) = if (flag) 2 else 1\n\
+         checked: Dynamic(this.v == expected) = new { v = 1 }\n",
+        "amends \"Base.pkl\"\nflag = true\nchecked = new { v = 2 }\n",
+    );
+    assert!(error.contains("boom"), "{error}");
+}

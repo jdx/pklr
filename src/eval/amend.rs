@@ -2588,18 +2588,37 @@ pub(super) fn compose_amended_object(
     let (Some(base), Some(body), None) = (&inherited.value, &prop.body, &prop.value) else {
         // A body amending a member declared with only a type keeps that type,
         // so evaluating the member anew builds the declared class.
-        if let (None, None, Some(ty), None, None) = (
+        if let (None, None, Some(ty), None) = (
             &inherited.value,
             &inherited.body,
             &inherited.type_ann,
             &prop.value,
-            &prop.type_ann,
-        ) && prop.body.is_some()
+        ) && let Some(body) = &prop.body
         {
-            return Arc::new(Property {
-                type_ann: Some(ty.clone()),
-                ..(**prop).clone()
-            });
+            let eff_ty = prop.type_ann.as_ref().unwrap_or(ty);
+            if !late_locals.is_empty()
+                && late_locals
+                    .iter()
+                    .any(|l| property_reference_names(prop).contains(&l.name))
+            {
+                let base_expr = if super::types::inferred_new_type(eff_ty, scope, 0).is_ok() {
+                    Expr::InferredNew(eff_ty.clone(), body.clone())
+                } else {
+                    Expr::New(None, body.clone(), Vec::new())
+                };
+                return Arc::new(Property {
+                    type_ann: Some(eff_ty.clone()),
+                    value: Some(with_template_locals(locals, late_locals, prop, base_expr)),
+                    body: None,
+                    ..(**prop).clone()
+                });
+            }
+            if prop.type_ann.is_none() {
+                return Arc::new(Property {
+                    type_ann: Some(ty.clone()),
+                    ..(**prop).clone()
+                });
+            }
         }
         if let Some(value) = &prop.value
             && (locals.is_some() || !late_locals.is_empty())

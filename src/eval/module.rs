@@ -1448,16 +1448,19 @@ impl Evaluator {
                             ..(**prop).clone()
                         })
                     }
-                    (None, Some(prop_body)) if !dynamic.is_empty() && prop.type_ann.is_none() => {
+                    (None, Some(prop_body)) if !dynamic.is_empty() => {
                         let refs = property_reference_names(prop);
                         if dynamic.iter().any(|l| refs.contains(&l.name)) {
+                            let base_expr = match &prop.type_ann {
+                                Some(ty)
+                                    if super::types::inferred_new_type(ty, &scope, 0).is_ok() =>
+                                {
+                                    Expr::InferredNew(ty.clone(), prop_body.clone())
+                                }
+                                _ => Expr::New(None, prop_body.clone(), Vec::new()),
+                            };
                             Arc::new(Property {
-                                value: Some(with_template_locals(
-                                    locals,
-                                    dynamic,
-                                    prop,
-                                    Expr::New(None, prop_body.clone(), Vec::new()),
-                                )),
+                                value: Some(with_template_locals(locals, dynamic, prop, base_expr)),
                                 body: None,
                                 ..(**prop).clone()
                             })

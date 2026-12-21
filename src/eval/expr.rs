@@ -1203,6 +1203,36 @@ impl Evaluator {
         };
         if receiver_differs && let Some(module_val) = scope.get("module") {
             local_scope.set("this", module_val.clone());
+            // A constraint scope also binds the checked value's `length` and
+            // `isEmpty` directly on the same scope level as `this`. Restore
+            // those names from the enclosing module scope (unless shadowed by
+            // a nearer `TemplateLocals` binding) so module locals see the
+            // module's properties instead of the checked value's.
+            let mut level = Some(scope);
+            let mut shadowed_nearer = [false; 2];
+            const CONSTRAINT_KEYS: [&str; 2] = ["length", "isEmpty"];
+            while let Some(cur) = level {
+                if cur.vars.contains_key("this") {
+                    for (idx, key) in CONSTRAINT_KEYS.iter().enumerate() {
+                        if !shadowed_nearer[idx] && cur.vars.contains_key(*key) {
+                            match cur.parent.as_deref().and_then(|parent| parent.get(key)) {
+                                Some(val) => local_scope.set(key, val.clone()),
+                                None => local_scope.poison(
+                                    Name::from(*key),
+                                    format!("Cannot find property `{key}`."),
+                                ),
+                            }
+                        }
+                    }
+                    break;
+                }
+                for (idx, key) in CONSTRAINT_KEYS.iter().enumerate() {
+                    if cur.vars.contains_key(*key) || cur.poisoned.contains_key(*key) {
+                        shadowed_nearer[idx] = true;
+                    }
+                }
+                level = cur.parent.as_deref();
+            }
         }
         // Hide any same-named bindings from the amending module while these
         // locals evaluate, so forward references among them never read a
@@ -1329,7 +1359,12 @@ impl Evaluator {
                 let i = lambda_indices[pos];
                 let prop = &locals[i];
                 if let Some(expr) = &prop.value {
-                    match this.eval_expr(expr, &eval_scope, depth) {
+                    match this.eval_expr(expr, &eval_scope, depth).and_then(|val| {
+                        match &prop.type_ann {
+                            Some(ty) => this.check_local_value(val, ty, &eval_scope, depth),
+                            None => Ok(val),
+                        }
+                    }) {
                         Ok(mut val) => {
                             if on_cycle[pos]
                                 && let Value::Lambda(params, body, captured) = val
@@ -1378,19 +1413,47 @@ impl Evaluator {
                     this.eval_property_with(prop, local_scope, depth, true)
                 }
             };
-        // Evaluate non-lambda locals before binding lambdas so lambdas capture
-        // settled non-lambda dependencies instead of temporary poisons. Once
+        // Evaluate non-lambda locals in dependency order before binding
+        // lambdas so forward references settle before any caller (such as
+        // `test.catchOrNull(() -> b)`) observes a temporary poison. Once
         // non-lambda locals stop making progress, bind lambdas and continue
         // for any non-lambda locals that call or alias a lambda.
+        let non_lambda_indices: Vec<usize> = (0..locals.len())
+            .filter(|&i| !locals[i].value.as_ref().is_some_and(is_lambda_expr))
+            .collect();
+        let non_lambda_order: Vec<usize> = if non_lambda_indices.len() > 1 {
+            let nl_count = non_lambda_indices.len();
+            let mut nl_adj = vec![Vec::<usize>::new(); nl_count];
+            for (a, &ai) in non_lambda_indices.iter().enumerate() {
+                let refs = property_reference_names(&locals[ai]);
+                for (b, &bi) in non_lambda_indices.iter().enumerate() {
+                    if a != b && refs.contains(&locals[bi].name) {
+                        nl_adj[a].push(b);
+                    }
+                }
+            }
+            let mut nl_order = Vec::with_capacity(nl_count);
+            let mut nl_visited = vec![false; nl_count];
+            for i in 0..nl_count {
+                topo_visit(i, &nl_adj, &mut nl_visited, &mut nl_order);
+            }
+            nl_order
+                .into_iter()
+                .map(|pos| non_lambda_indices[pos])
+                .collect()
+        } else {
+            non_lambda_indices
+        };
         let mut lambdas_bound = false;
         let max_passes = locals.len() + 2;
         for _ in 0..max_passes {
             let mut progress = false;
             let mut remaining = false;
-            for (i, prop) in locals.iter().enumerate() {
-                if done[i] || prop.value.as_ref().is_some_and(is_lambda_expr) {
+            for &i in &non_lambda_order {
+                if done[i] {
                     continue;
                 }
+                let prop = &locals[i];
                 match eval_non_lambda(self, prop, &local_scope) {
                     Ok(Some(val)) => {
                         if matches!(val, Value::Lambda(..)) && !lambda_holding_locals.contains(&i) {

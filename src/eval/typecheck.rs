@@ -1637,6 +1637,10 @@ pub(super) fn type_constraint_has_explicit_throw(
                     prop.value
                         .as_ref()
                         .is_some_and(|expr| expr_has_throw(expr, scope, captured, seen))
+                        || prop
+                            .type_ann
+                            .as_ref()
+                            .is_some_and(|ty| visit(ty, scope, &mut HashSet::default()))
                 }) || expr_has_throw(inner, scope, captured, seen)
             }
             Expr::Ident(_) => static_value(expr, scope, captured)
