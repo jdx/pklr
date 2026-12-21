@@ -604,3 +604,57 @@ fn undefined_base_local_does_not_resolve_child_only_local() {
     );
     assert!(error.contains("Cannot find property"), "{error}");
 }
+
+#[test]
+fn bare_field_in_inherited_constraint_with_late_local_checks_receiver() {
+    let base = "name: String = \"default\"\n\
+                local expected = name\n\
+                checked: Dynamic(v == expected) = new { v = name }\n";
+    let value = evals(
+        "bare-field-constraint-ok",
+        base,
+        "amends \"Base.pkl\"\nname = \"set\"\nchecked = new { v = \"set\" }\n",
+    );
+    assert_eq!(
+        value,
+        serde_json::json!({"name": "set", "checked": {"v": "set"}})
+    );
+    let error = fails(
+        "bare-field-constraint-fail",
+        base,
+        "amends \"Base.pkl\"\nname = \"set\"\nchecked = new { v = \"wrong\" }\n",
+    );
+    assert!(error.contains("violated"), "{error}");
+}
+
+#[test]
+fn aliased_and_recursive_late_local_functions_work() {
+    let value = evals(
+        "aliased-and-recursive-late-fn",
+        "name: String\n\
+         local function f() = suffix\n\
+         local alias = f\n\
+         local suffix = name\n\
+         local function count(n) = if (n <= 0) name else count(n - 1) + \"!\"\n\
+         res = alias()\n\
+         rec = count(2)\n",
+        "amends \"Base.pkl\"\nname = \"set\"\n",
+    );
+    assert_eq!(
+        value,
+        serde_json::json!({"name": "set", "res": "set", "rec": "set!!"})
+    );
+}
+
+#[test]
+fn failed_static_base_local_still_shadows_child_local() {
+    let error = fails(
+        "failed-static-local-shadows-child",
+        "flag = false\n\
+         local bad = throw(\"boom\")\n\
+         local copy = if (flag) bad else \"ok\"\n\
+         result = copy\n",
+        "amends \"Base.pkl\"\nflag = true\nlocal bad = \"child\"\n",
+    );
+    assert!(error.contains("boom"), "{error}");
+}

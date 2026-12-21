@@ -2169,6 +2169,17 @@ pub(super) fn partition_module_locals(
             late_locals.push(prop);
         } else if let Some(val) = scope.get(&prop.name) {
             static_locals.push((prop.name.clone(), val.clone()));
+        } else if let Some(msg) = scope.poison_of(&prop.name) {
+            // Preserve a failed static local's error as a `Throw` so it still
+            // shadows any same-named child local if read, without re-evaluating
+            // its expression against child-only bindings.
+            dynamic_names.insert(prop.name.clone());
+            late_locals.push(Arc::new(Property {
+                value: Some(Expr::Throw(Box::new(Expr::String(msg.clone().into())))),
+                body: None,
+                type_ann: None,
+                ..(**prop).clone()
+            }));
         }
     }
     let static_bindings =

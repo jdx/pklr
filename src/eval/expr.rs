@@ -1215,25 +1215,63 @@ impl Evaluator {
         }
         let mut done = vec![false; locals.len()];
         let mut lambda_indices = Vec::new();
+        let mut lambda_holding_locals = Vec::new();
         for (i, prop) in locals.iter().enumerate() {
             if prop.value.as_ref().is_some_and(is_lambda_expr) {
                 lambda_indices.push(i);
             }
         }
-        // First bind lambdas once so non-lambda locals can call them in
-        // declaration order, then converge non-lambda locals in dependency
-        // order, then re-bind lambdas so they capture all settled locals.
-        for &i in &lambda_indices {
-            let prop = &locals[i];
-            if let Some(expr) = &prop.value {
-                match self.eval_expr(expr, &local_scope, depth) {
-                    Ok(val) => local_scope.set(&prop.name, val),
-                    Err(Error::Eval(msg)) => local_scope.poison(prop.name.clone(), msg),
-                    Err(err) => return Err(err),
+        // Helper: bind every local function using a scope without temporary
+        // pending-lambda poisons so `throw_failed_reads` never bakes a
+        // temporary missing-name error into a self- or mutually-recursive
+        // function's body.
+        let bind_lambdas =
+            |this: &mut Self, local_scope: &mut Scope, lambda_indices: &[usize]| -> Result<()> {
+                if lambda_indices.is_empty() {
+                    return Ok(());
                 }
-            }
-        }
-        let max_passes = locals.len().max(1);
+                let mut eval_scope = local_scope.clone();
+                for &i in lambda_indices {
+                    let name = &locals[i].name;
+                    if eval_scope.get(name).is_none() {
+                        Arc::make_mut(&mut eval_scope.poisoned).shift_remove(name.as_ref());
+                    }
+                }
+                for &i in lambda_indices {
+                    let prop = &locals[i];
+                    if let Some(expr) = &prop.value {
+                        match this.eval_expr(expr, &eval_scope, depth) {
+                            Ok(val) => local_scope.set(&prop.name, val),
+                            Err(Error::Eval(msg)) => local_scope.poison(prop.name.clone(), msg),
+                            Err(err) => return Err(err),
+                        }
+                    }
+                }
+                Ok(())
+            };
+        let eval_non_lambda =
+            |this: &mut Self, prop: &Property, local_scope: &Scope| -> Result<Option<Value>> {
+                if let Some(value_expr) = &prop.value {
+                    let mixin = prop
+                        .type_ann
+                        .as_ref()
+                        .and_then(|ty| crate::parser::mixin_typed_new(value_expr, ty));
+                    this.eval_expr(mixin.as_ref().unwrap_or(value_expr), local_scope, depth)
+                        .and_then(|value| match &prop.type_ann {
+                            Some(ty) => this.check_local_value(value, ty, local_scope, depth),
+                            None => Ok(value),
+                        })
+                        .map(Some)
+                } else {
+                    this.eval_property_with(prop, local_scope, depth, true)
+                }
+            };
+        // Evaluate non-lambda locals before binding lambdas so lambdas capture
+        // settled non-lambda dependencies instead of temporary poisons. Once
+        // non-lambda locals stop making progress, bind lambdas and continue
+        // for any non-lambda locals that call or alias a lambda.
+        let mut lambdas_bound = false;
+        let max_passes = locals.len() + 2;
         for _ in 0..max_passes {
             let mut progress = false;
             let mut remaining = false;
@@ -1241,22 +1279,11 @@ impl Evaluator {
                 if done[i] || prop.value.as_ref().is_some_and(is_lambda_expr) {
                     continue;
                 }
-                let result = if let Some(value_expr) = &prop.value {
-                    let mixin = prop
-                        .type_ann
-                        .as_ref()
-                        .and_then(|ty| crate::parser::mixin_typed_new(value_expr, ty));
-                    self.eval_expr(mixin.as_ref().unwrap_or(value_expr), &local_scope, depth)
-                        .and_then(|value| match &prop.type_ann {
-                            Some(ty) => self.check_local_value(value, ty, &local_scope, depth),
-                            None => Ok(value),
-                        })
-                        .map(Some)
-                } else {
-                    self.eval_property_with(prop, &local_scope, depth, true)
-                };
-                match result {
+                match eval_non_lambda(self, prop, &local_scope) {
                     Ok(Some(val)) => {
+                        if matches!(val, Value::Lambda(..)) && !lambda_holding_locals.contains(&i) {
+                            lambda_holding_locals.push(i);
+                        }
                         local_scope.set(&prop.name, val);
                         done[i] = true;
                         progress = true;
@@ -1271,33 +1298,42 @@ impl Evaluator {
                     Err(err) => return Err(err),
                 }
             }
-            if progress && !lambda_indices.is_empty() {
-                for &i in &lambda_indices {
-                    let prop = &locals[i];
-                    if let Some(expr) = &prop.value {
-                        match self.eval_expr(expr, &local_scope, depth) {
-                            Ok(val) => local_scope.set(&prop.name, val),
-                            Err(Error::Eval(msg)) => local_scope.poison(prop.name.clone(), msg),
-                            Err(err) => return Err(err),
-                        }
+            if !progress {
+                if !lambdas_bound && !lambda_indices.is_empty() {
+                    bind_lambdas(self, &mut local_scope, &lambda_indices)?;
+                    lambdas_bound = true;
+                    if remaining {
+                        continue;
                     }
                 }
+                break;
             }
-            if !remaining || !progress {
+            if lambdas_bound {
+                bind_lambdas(self, &mut local_scope, &lambda_indices)?;
+            }
+            if !remaining {
                 break;
             }
         }
-        // If there are multiple local functions, one final re-bind lets
-        // mutually recursive local functions see each other.
-        if lambda_indices.len() > 1 {
-            for &i in &lambda_indices {
+        // Final lambda bind pass so lambdas capture all settled non-lambda
+        // locals (and a second pass for self- or mutually-recursive lambdas),
+        // then refresh any local that saved a function value.
+        if !lambda_indices.is_empty() {
+            bind_lambdas(self, &mut local_scope, &lambda_indices)?;
+            let needs_recursive_rebind = lambda_indices.len() > 1
+                || lambda_indices.iter().any(|&i| {
+                    let prop = &locals[i];
+                    prop.value
+                        .as_ref()
+                        .is_some_and(|expr| expr_mentions(expr, &prop.name))
+                });
+            if needs_recursive_rebind {
+                bind_lambdas(self, &mut local_scope, &lambda_indices)?;
+            }
+            for &i in &lambda_holding_locals {
                 let prop = &locals[i];
-                if let Some(expr) = &prop.value {
-                    match self.eval_expr(expr, &local_scope, depth) {
-                        Ok(val) => local_scope.set(&prop.name, val),
-                        Err(Error::Eval(msg)) => local_scope.poison(prop.name.clone(), msg),
-                        Err(err) => return Err(err),
-                    }
+                if let Ok(Some(val)) = eval_non_lambda(self, prop, &local_scope) {
+                    local_scope.set(&prop.name, val);
                 }
             }
         }

@@ -1516,6 +1516,20 @@ pub(super) fn with_constraint_receiver(constraint: &Expr, scope: &Scope) -> Opti
             Expr::ReadGlob(value, module_path) => {
                 Expr::ReadGlob(go(value, bound), module_path.clone())
             }
+            Expr::TemplateLocals(locals, inner) => {
+                let before = bound.len();
+                bound.extend(locals.0.iter().map(|(name, _)| name.to_string()));
+                let inner = go(inner, bound);
+                bound.truncate(before);
+                Expr::TemplateLocals(locals.clone(), inner)
+            }
+            Expr::LateLocals(locals, inner) => {
+                let before = bound.len();
+                bound.extend(locals.0.iter().map(|prop| prop.name.to_string()));
+                let inner = go(inner, bound);
+                bound.truncate(before);
+                Expr::LateLocals(locals.clone(), inner)
+            }
             // Object bodies and `new` establish their own implicit receivers.
             other => other.clone(),
         }
