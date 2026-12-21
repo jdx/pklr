@@ -2132,7 +2132,7 @@ pub(super) fn partition_module_locals(
         .collect();
     let mut dynamic_names: HashSet<Arc<str>> = HashSet::default();
     for (prop, refs) in local_props.iter().zip(&prop_refs) {
-        if scope.get(&prop.name).is_none() || refs.iter().any(|r| mutable_names.contains(r)) {
+        if refs.iter().any(|r| mutable_names.contains(r)) {
             dynamic_names.insert(prop.name.clone());
         }
     }

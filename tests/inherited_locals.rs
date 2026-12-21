@@ -544,3 +544,63 @@ fn narrowed_import_of_amended_module_evaluates_late_local_dependencies() {
     .expect("evaluation failed");
     assert_eq!(value, serde_json::json!({"x": "set"}));
 }
+
+#[test]
+fn constraint_reading_late_local_with_this_uses_module_as_receiver() {
+    let base = "name: String = \"default\"\n\
+                local expected = this.name + \"!\"\n\
+                checked: Dynamic(this.v == expected) = new { v = expected }\n";
+    let value = evals(
+        "constraint-this-local-ok",
+        base,
+        "amends \"Base.pkl\"\nname = \"set\"\nchecked = new { v = \"set!\" }\n",
+    );
+    assert_eq!(
+        value,
+        serde_json::json!({"name": "set", "checked": {"v": "set!"}})
+    );
+    let error = fails(
+        "constraint-this-local-fail",
+        base,
+        "amends \"Base.pkl\"\nname = \"set\"\nchecked = new { v = \"default!\" }\n",
+    );
+    assert!(error.contains("violated"), "{error}");
+}
+
+#[test]
+fn super_reading_local_function_captures_forward_late_local() {
+    let value = eval(
+        "super-local-fn-forward",
+        &[
+            (
+                "Grand.pkl",
+                "name: String = \"grand\"\nres: String = \"\"\n",
+            ),
+            (
+                "Mid.pkl",
+                "amends \"Grand.pkl\"\n\
+                 local function combine() = super.name + \":\" + later\n\
+                 local later = name\n\
+                 res = combine()\n",
+            ),
+            ("child.pkl", "amends \"Mid.pkl\"\nname = \"final\"\n"),
+        ],
+    )
+    .expect("evaluation failed");
+    assert_eq!(
+        value,
+        serde_json::json!({"name": "final", "res": "grand:final"})
+    );
+}
+
+#[test]
+fn undefined_base_local_does_not_resolve_child_only_local() {
+    let error = fails(
+        "undef-base-local-no-child-leak",
+        "name: String = \"default\"\n\
+         local copy = bogus\n\
+         res = copy\n",
+        "amends \"Base.pkl\"\nlocal bogus = \"from_child\"\n",
+    );
+    assert!(error.contains("Cannot find property"), "{error}");
+}

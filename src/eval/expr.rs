@@ -1189,12 +1189,26 @@ impl Evaluator {
         scope: &Scope,
         depth: usize,
     ) -> Result<Scope> {
-        let mut template_scope = scope.child();
+        let mut local_scope = scope.child();
+        // Module-level `local` declarations see the module as `this`, even
+        // when evaluated inside a type constraint where `scope`'s `this` is
+        // the checked value.
+        let receiver_differs = match (scope.get("module"), scope.get("this")) {
+            (Some(module_val), Some(this_val)) => match (module_val, this_val) {
+                (Value::Object(m, _), Value::Object(t, _)) => !Arc::ptr_eq(m, t),
+                _ => true,
+            },
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if receiver_differs && let Some(module_val) = scope.get("module") {
+            local_scope.set("this", module_val.clone());
+        }
         // Hide any same-named bindings from the amending module while these
         // locals evaluate, so forward references among them never read a
         // child's local by mistake.
         for prop in locals {
-            template_scope.poison(
+            local_scope.poison(
                 prop.name.clone(),
                 format!("Cannot find property `{}`.", prop.name),
             );
@@ -1202,7 +1216,7 @@ impl Evaluator {
         let mut done = vec![false; locals.len()];
         let mut lambda_indices = Vec::new();
         for (i, prop) in locals.iter().enumerate() {
-            if matches!(prop.value, Some(Expr::Lambda(..))) {
+            if prop.value.as_ref().is_some_and(is_lambda_expr) {
                 lambda_indices.push(i);
             }
         }
@@ -1212,9 +1226,9 @@ impl Evaluator {
         for &i in &lambda_indices {
             let prop = &locals[i];
             if let Some(expr) = &prop.value {
-                match self.eval_expr(expr, &template_scope, depth) {
-                    Ok(val) => template_scope.set(&prop.name, val),
-                    Err(Error::Eval(msg)) => template_scope.poison(prop.name.clone(), msg),
+                match self.eval_expr(expr, &local_scope, depth) {
+                    Ok(val) => local_scope.set(&prop.name, val),
+                    Err(Error::Eval(msg)) => local_scope.poison(prop.name.clone(), msg),
                     Err(err) => return Err(err),
                 }
             }
@@ -1224,7 +1238,7 @@ impl Evaluator {
             let mut progress = false;
             let mut remaining = false;
             for (i, prop) in locals.iter().enumerate() {
-                if done[i] || matches!(prop.value, Some(Expr::Lambda(..))) {
+                if done[i] || prop.value.as_ref().is_some_and(is_lambda_expr) {
                     continue;
                 }
                 let result = if let Some(value_expr) = &prop.value {
@@ -1232,18 +1246,18 @@ impl Evaluator {
                         .type_ann
                         .as_ref()
                         .and_then(|ty| crate::parser::mixin_typed_new(value_expr, ty));
-                    self.eval_expr(mixin.as_ref().unwrap_or(value_expr), &template_scope, depth)
+                    self.eval_expr(mixin.as_ref().unwrap_or(value_expr), &local_scope, depth)
                         .and_then(|value| match &prop.type_ann {
-                            Some(ty) => self.check_local_value(value, ty, &template_scope, depth),
+                            Some(ty) => self.check_local_value(value, ty, &local_scope, depth),
                             None => Ok(value),
                         })
                         .map(Some)
                 } else {
-                    self.eval_property_with(prop, &template_scope, depth, true)
+                    self.eval_property_with(prop, &local_scope, depth, true)
                 };
                 match result {
                     Ok(Some(val)) => {
-                        template_scope.set(&prop.name, val);
+                        local_scope.set(&prop.name, val);
                         done[i] = true;
                         progress = true;
                     }
@@ -1251,7 +1265,7 @@ impl Evaluator {
                         done[i] = true;
                     }
                     Err(Error::Eval(msg)) => {
-                        template_scope.poison(prop.name.clone(), msg);
+                        local_scope.poison(prop.name.clone(), msg);
                         remaining = true;
                     }
                     Err(err) => return Err(err),
@@ -1261,9 +1275,9 @@ impl Evaluator {
                 for &i in &lambda_indices {
                     let prop = &locals[i];
                     if let Some(expr) = &prop.value {
-                        match self.eval_expr(expr, &template_scope, depth) {
-                            Ok(val) => template_scope.set(&prop.name, val),
-                            Err(Error::Eval(msg)) => template_scope.poison(prop.name.clone(), msg),
+                        match self.eval_expr(expr, &local_scope, depth) {
+                            Ok(val) => local_scope.set(&prop.name, val),
+                            Err(Error::Eval(msg)) => local_scope.poison(prop.name.clone(), msg),
                             Err(err) => return Err(err),
                         }
                     }
@@ -1279,15 +1293,34 @@ impl Evaluator {
             for &i in &lambda_indices {
                 let prop = &locals[i];
                 if let Some(expr) = &prop.value {
-                    match self.eval_expr(expr, &template_scope, depth) {
-                        Ok(val) => template_scope.set(&prop.name, val),
-                        Err(Error::Eval(msg)) => template_scope.poison(prop.name.clone(), msg),
+                    match self.eval_expr(expr, &local_scope, depth) {
+                        Ok(val) => local_scope.set(&prop.name, val),
+                        Err(Error::Eval(msg)) => local_scope.poison(prop.name.clone(), msg),
                         Err(err) => return Err(err),
                     }
                 }
             }
         }
-        Ok(template_scope)
+        if receiver_differs {
+            let mut template_scope = scope.child();
+            for prop in locals {
+                if let Some(val) = local_scope.get(&prop.name) {
+                    template_scope.set(&prop.name, val.clone());
+                } else if let Some(msg) = local_scope.poison_of(&prop.name) {
+                    template_scope.poison(prop.name.clone(), msg.clone());
+                }
+            }
+            return Ok(template_scope);
+        }
+        Ok(local_scope)
+    }
+}
+
+fn is_lambda_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Lambda(..) => true,
+        Expr::TemplateLocals(_, inner) | Expr::LateLocals(_, inner) => is_lambda_expr(inner),
+        _ => false,
     }
 }
 
