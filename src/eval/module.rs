@@ -1962,12 +1962,19 @@ impl Evaluator {
                 // defines, directly or through an inherited one, can change
                 // what the body makes.
                 let mut fresh_scope = None;
-                if prop.value.is_none()
-                    && let Some(body) = &prop.body
+                let amendment_body = if prop.value.is_none() {
+                    prop.body.as_ref()
+                } else {
+                    prop.value
+                        .as_ref()
+                        .and_then(peel_overlay_body)
+                        .map(|(body, _)| body)
+                };
+                if let Some(body) = amendment_body
                     && entries_add_elements(body)
                     && scope.vars.contains_key(prop.name.as_ref())
                 {
-                    let reads = referenced_roots(body);
+                    let reads = property_reference_names(prop);
                     if !reads.iter().any(|name| {
                         reaches_child().contains(name)
                             || matches!(name.as_ref(), "this" | "module" | "super" | "outer")

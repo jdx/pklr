@@ -1078,7 +1078,7 @@ impl Evaluator {
     ) -> Result<Value> {
         // Special case: object amendment `base + ObjectBody(entries)`
         if let BinOp::Add = op
-            && let Some((overlay_entries, locals, late_locals)) = overlay_body(right)
+            && let Some((overlay_entries, layers)) = peel_overlay_body(right)
         {
             let base = match self.eval_expr(left, scope, depth + 1) {
                 // A member amended by several bodies that nothing defines
@@ -1094,21 +1094,8 @@ impl Evaluator {
                 }
                 other => other?,
             };
-            let static_scope = locals.map(|locals| {
-                let mut overlay_scope = scope.child();
-                for (name, value) in locals.0.iter() {
-                    overlay_scope.set(name, value.clone());
-                }
-                overlay_scope
-            });
-            let base_overlay_scope = static_scope.as_ref().unwrap_or(scope);
-            let late_scope = match late_locals {
-                Some(late_locals) => {
-                    Some(self.eval_late_locals(&late_locals.0, base_overlay_scope, depth)?)
-                }
-                None => None,
-            };
-            let scope = late_scope.as_ref().unwrap_or(base_overlay_scope);
+            let overlay_scope = self.eval_local_layers(&layers, scope, depth)?;
+            let scope = overlay_scope.as_ref().unwrap_or(scope);
             if let Value::Lambda(params, ..) = &base {
                 return Ok(amended_function(params.len(), base, overlay_entries, scope));
             }
@@ -1177,6 +1164,33 @@ impl Evaluator {
             }
             _ => apply_binop(op, l, r),
         }
+    }
+
+    /// Evaluate a sequence of `TemplateLocals` / `LateLocals` layers from
+    /// outermost to innermost, returning `None` if `layers` is empty.
+    pub(super) fn eval_local_layers(
+        &mut self,
+        layers: &[LocalLayer<'_>],
+        scope: &Scope,
+        depth: usize,
+    ) -> Result<Option<Scope>> {
+        if layers.is_empty() {
+            return Ok(None);
+        }
+        let mut current = scope.clone();
+        for layer in layers {
+            current = match layer {
+                LocalLayer::Static(locals) => {
+                    let mut next = current.child();
+                    for (name, value) in locals.0.iter() {
+                        next.set(name, value.clone());
+                    }
+                    next
+                }
+                LocalLayer::Late(late) => self.eval_late_locals(&late.0, &current, depth)?,
+            };
+        }
+        Ok(Some(current))
     }
 
     /// Evaluate a module's late-bound `local` properties and methods against

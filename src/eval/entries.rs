@@ -114,22 +114,9 @@ impl Evaluator {
             // union-typed body amendment from an amended module) evaluates its
             // module locals in the outer module scope, then runs the normal
             // `prop.body` path unchanged.
-            if let Some((body, static_locals, late_locals)) = overlay_body(expr) {
-                let static_scope = static_locals.map(|locals| {
-                    let mut overlay_scope = scope.child();
-                    for (name, value) in locals.0.iter() {
-                        overlay_scope.set(name, value.clone());
-                    }
-                    overlay_scope
-                });
-                let base_scope = static_scope.as_ref().unwrap_or(scope);
-                let late_scope = match late_locals {
-                    Some(late_locals) => {
-                        Some(self.eval_late_locals(&late_locals.0, base_scope, depth)?)
-                    }
-                    None => None,
-                };
-                let body_scope = late_scope.as_ref().unwrap_or(base_scope);
+            if let Some((body, layers)) = peel_overlay_body(expr) {
+                let overlay_scope = self.eval_local_layers(&layers, scope, depth)?;
+                let body_scope = overlay_scope.as_ref().unwrap_or(scope);
                 let unwrapped = Property {
                     value: None,
                     body: Some(body.clone()),
@@ -141,6 +128,24 @@ impl Evaluator {
                     depth,
                     require_union_default,
                 );
+            }
+            if let Expr::Binop(BinOp::Add, left, right) = expr
+                && let Some((overlay_entries, layers)) = peel_overlay_body(right)
+                && peel_overlay_body(left).is_some()
+            {
+                let base_prop = Property {
+                    value: Some((**left).clone()),
+                    ..prop.clone()
+                };
+                if let Some(base) =
+                    self.eval_property_unchecked(&base_prop, scope, depth, require_union_default)?
+                {
+                    let overlay_scope = self.eval_local_layers(&layers, scope, depth)?;
+                    let overlay_scope = overlay_scope.as_ref().unwrap_or(scope);
+                    return self
+                        .eval_value_amendment(base, overlay_entries, overlay_scope, depth)
+                        .map(Some);
+                }
             }
             // `x: T = new { ... }` amends T's default, so an untyped `new`
             // takes its parent from the declared type.

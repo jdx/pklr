@@ -882,3 +882,35 @@ fn catch_or_null_of_late_local_function_waits_for_lambda_binding() {
     );
     assert_eq!(value, serde_json::json!({"name": "set", "result": "ok"}));
 }
+
+#[test]
+fn union_body_amendment_with_nested_locals_and_later_layer_composes_without_duplication() {
+    let value = eval(
+        "union-body-multi-layer-compose",
+        &[
+            (
+                "Grand.pkl",
+                "name: String = \"base\"\nobj: (Dynamic|Int)?\n",
+            ),
+            (
+                "Mid.pkl",
+                "amends \"Grand.pkl\"\n\
+                 local prefix = \"p:\"\n\
+                 local copy = prefix + name\n\
+                 obj { items { copy } }\n",
+            ),
+            (
+                "Third.pkl",
+                "amends \"Mid.pkl\"\n\
+                 local prefix = \"child_p:\"\n\
+                 obj { items { \"two\" } }\n",
+            ),
+            ("child.pkl", "amends \"Third.pkl\"\nname = \"set\"\n"),
+        ],
+    )
+    .expect("evaluation failed");
+    assert_eq!(
+        value,
+        serde_json::json!({"name": "set", "obj": {"items": ["p:set", "two"]}})
+    );
+}

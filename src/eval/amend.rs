@@ -1254,7 +1254,7 @@ impl Evaluator {
         let Expr::Binop(BinOp::Add, left, right) = expr else {
             return self.eval_expr(expr, scope, depth);
         };
-        let Some((overlay_entries, locals, late_locals)) = overlay_body(right) else {
+        let Some((overlay_entries, layers)) = peel_overlay_body(right) else {
             return self.eval_expr(expr, scope, depth);
         };
         let mut base = if matches!(**left, Expr::Binop(BinOp::Add, ..)) {
@@ -1268,21 +1268,8 @@ impl Evaluator {
             _ => None,
         };
         apply_mapping_type_annotation(&mut base, Some(resolved.as_ref().unwrap_or(ty)), scope);
-        let static_scope = locals.map(|locals| {
-            let mut overlay_scope = scope.child();
-            for (name, value) in locals.0.iter() {
-                overlay_scope.set(name, value.clone());
-            }
-            overlay_scope
-        });
-        let base_overlay_scope = static_scope.as_ref().unwrap_or(scope);
-        let late_scope = match late_locals {
-            Some(late_locals) => {
-                Some(self.eval_late_locals(&late_locals.0, base_overlay_scope, depth)?)
-            }
-            None => None,
-        };
-        let scope = late_scope.as_ref().unwrap_or(base_overlay_scope);
+        let overlay_scope = self.eval_local_layers(&layers, scope, depth)?;
+        let scope = overlay_scope.as_ref().unwrap_or(scope);
         self.eval_value_amendment(base, overlay_entries, scope, depth)
     }
 
@@ -2051,37 +2038,41 @@ pub(super) fn push_base_property(inherited: &mut Vec<Arc<Property>>, prop: &Arc<
 /// the same as evaluating the body over that object again.
 pub(super) fn builds_amendable_object(expr: &Expr) -> bool {
     match expr {
-        Expr::New(..) | Expr::InferredNew(..) => true,
+        Expr::New(..) | Expr::InferredNew(..) | Expr::ObjectBody(..) => true,
         Expr::TemplateLocals(_, inner) | Expr::LateLocals(_, inner) | Expr::Checked(inner, _) => {
             builds_amendable_object(inner)
         }
         Expr::Binop(BinOp::Add, left, right) => {
-            overlay_body(right).is_some() && builds_amendable_object(left)
+            peel_overlay_body(right).is_some() && builds_amendable_object(left)
         }
         _ => false,
     }
 }
 
-/// The body of an amendment's right operand, and any static or late-bound
-/// template locals it was written under.
-pub(super) fn overlay_body(
-    expr: &Expr,
-) -> Option<(&Body, Option<&LocalBindings>, Option<&LateLocalBindings>)> {
-    match expr {
-        Expr::ObjectBody(body) => Some((body, None, None)),
-        Expr::TemplateLocals(locals, inner) => match inner.as_ref() {
-            Expr::ObjectBody(body) => Some((body, Some(locals), None)),
-            Expr::LateLocals(late, inner) => match inner.as_ref() {
-                Expr::ObjectBody(body) => Some((body, Some(locals), Some(late))),
-                _ => None,
-            },
-            _ => None,
-        },
-        Expr::LateLocals(late, inner) => match inner.as_ref() {
-            Expr::ObjectBody(body) => Some((body, None, Some(late))),
-            _ => None,
-        },
-        _ => None,
+/// One wrapper layer of module locals around an expression.
+pub(super) enum LocalLayer<'a> {
+    Static(&'a LocalBindings),
+    Late(&'a LateLocalBindings),
+}
+
+/// Peel any number of nested `TemplateLocals` and `LateLocals` layers around
+/// an `Expr::ObjectBody`, returning the inner body and the layers from
+/// outermost to innermost.
+pub(super) fn peel_overlay_body<'a>(mut expr: &'a Expr) -> Option<(&'a Body, Vec<LocalLayer<'a>>)> {
+    let mut layers = Vec::new();
+    loop {
+        match expr {
+            Expr::ObjectBody(body) => return Some((body, layers)),
+            Expr::TemplateLocals(locals, inner) => {
+                layers.push(LocalLayer::Static(locals));
+                expr = inner;
+            }
+            Expr::LateLocals(late, inner) => {
+                layers.push(LocalLayer::Late(late));
+                expr = inner;
+            }
+            _ => return None,
+        }
     }
 }
 
@@ -2493,8 +2484,8 @@ pub(super) fn collect_prunable_layers<'a>(expr: &'a Expr, layers: &mut Vec<&'a B
         Expr::TemplateLocals(_, inner) | Expr::LateLocals(_, inner) => {
             collect_prunable_layers(inner, layers)
         }
-        Expr::Binop(BinOp::Add, left, right) => match overlay_body(right) {
-            Some((body, _, _)) => {
+        Expr::Binop(BinOp::Add, left, right) => match peel_overlay_body(right) {
+            Some((body, _)) => {
                 layers.push(body);
                 collect_prunable_layers(left, layers)
             }
@@ -2516,14 +2507,18 @@ pub(super) fn rebuild_layers(expr: &Expr, blank: &dyn Fn(&Body) -> Body) -> Expr
             Expr::LateLocals(locals.clone(), Box::new(rebuild_layers(inner, blank)))
         }
         Expr::Binop(BinOp::Add, left, right) => {
-            let right = match overlay_body(right) {
-                Some((body, static_locals, late_locals)) => {
+            let right = match peel_overlay_body(right) {
+                Some((body, layers)) => {
                     let mut inner = Expr::ObjectBody(blank(body));
-                    if let Some(late) = late_locals {
-                        inner = Expr::LateLocals(late.clone(), Box::new(inner));
-                    }
-                    if let Some(locals) = static_locals {
-                        inner = Expr::TemplateLocals(locals.clone(), Box::new(inner));
+                    for layer in layers.into_iter().rev() {
+                        inner = match layer {
+                            LocalLayer::Static(locals) => {
+                                Expr::TemplateLocals(locals.clone(), Box::new(inner))
+                            }
+                            LocalLayer::Late(late) => {
+                                Expr::LateLocals(late.clone(), Box::new(inner))
+                            }
+                        };
                     }
                     inner
                 }
