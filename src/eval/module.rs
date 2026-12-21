@@ -610,9 +610,13 @@ impl Evaluator {
             shadowed.push((name, value.clone()));
         }
         // The base's own `local` members are out of this module's scope, so
-        // only these bindings reach them.
+        // only these bindings reach them. Dynamic locals (which read
+        // overridable module members) are evaluated late via `Expr::LateLocals`
+        // rather than frozen to their pre-amendment values.
         for name in &base.local_names {
-            if shadowed.iter().any(|(bound, _)| **bound == **name) {
+            if base.dynamic_local_names.contains(name)
+                || shadowed.iter().any(|(bound, _)| **bound == **name)
+            {
                 continue;
             }
             if let Some(value) = base.values.get(&**name) {
@@ -1090,7 +1094,7 @@ impl Evaluator {
                 let inherited = late_inherited_properties
                     .iter()
                     .rfind(|inherited| inherited.name == prop.name && inherited.value.is_some())?;
-                let composed = compose_amended_object(inherited, prop, None, &scope);
+                let composed = compose_amended_object(inherited, prop, None, &[], &scope);
                 composed.value.is_some().then_some(composed)
             })
             .collect();
@@ -1128,6 +1132,7 @@ impl Evaluator {
         let deferred_failures = self.run_late_binding_passes(
             module,
             depth,
+            evaluated_as_base,
             &mut scope,
             &mut all_props,
             &mut out,
@@ -1417,7 +1422,8 @@ impl Evaluator {
             }))
         };
         let mut effective_late_properties = IndexMap::new();
-        let template_locals = module_local_bindings(body, &scope);
+        let (template_locals, late_locals, dynamic_local_names) =
+            partition_module_locals(body, &late_inherited_properties, &scope, super_bound);
         for (prop, inherited) in late_inherited_properties
             .iter()
             .map(|prop| (prop, true))
@@ -1432,15 +1438,45 @@ impl Evaluator {
             }))
         {
             let locals = (!inherited).then_some(template_locals.as_ref()).flatten();
+            let dynamic: &[Arc<Property>] = if inherited { &[] } else { &late_locals };
             let prop = match effective_late_properties.get(&prop.name) {
-                Some(base) => compose_amended_object(base, prop, locals, &scope),
-                None => match (&prop.value, locals) {
-                    (Some(value), Some(_)) => Arc::new(Property {
-                        value: Some(with_template_locals(locals, prop, value.clone())),
-                        ..(**prop).clone()
-                    }),
+                Some(base) => compose_amended_object(base, prop, locals, dynamic, &scope),
+                None => match (&prop.value, &prop.body) {
+                    (Some(value), _) if locals.is_some() || !dynamic.is_empty() => {
+                        Arc::new(Property {
+                            value: Some(with_template_locals(locals, dynamic, prop, value.clone())),
+                            ..(**prop).clone()
+                        })
+                    }
+                    (None, Some(prop_body)) if !dynamic.is_empty() && prop.type_ann.is_none() => {
+                        let refs = property_reference_names(prop);
+                        if dynamic.iter().any(|l| refs.contains(&l.name)) {
+                            Arc::new(Property {
+                                value: Some(with_template_locals(
+                                    locals,
+                                    dynamic,
+                                    prop,
+                                    Expr::New(None, prop_body.clone(), Vec::new()),
+                                )),
+                                body: None,
+                                ..(**prop).clone()
+                            })
+                        } else {
+                            prop.clone()
+                        }
+                    }
                     _ => prop.clone(),
                 },
+            };
+            let prop = match (&prop.type_ann, !inherited && !dynamic.is_empty()) {
+                (Some(ty), true) => match wrap_type_late_locals(ty, locals, dynamic) {
+                    Some(wrapped_ty) => Arc::new(Property {
+                        type_ann: Some(wrapped_ty),
+                        ..(*prop).clone()
+                    }),
+                    None => prop,
+                },
+                _ => prop,
             };
             // `super` in this module's own member is its base, whichever
             // module re-evaluates the member later.
@@ -1483,6 +1519,7 @@ impl Evaluator {
                 alias_definers,
                 exported_types,
                 local_names,
+                dynamic_local_names,
                 module_identities: scope.flatten_module_identities(),
                 late_properties: effective_late_properties.into_values().collect(),
                 annotations: module_annotations.clone(),
@@ -1781,6 +1818,7 @@ impl Evaluator {
         &mut self,
         module: &Module,
         depth: usize,
+        evaluated_as_base: bool,
         scope: &mut Scope,
         all_props: &mut Arc<ObjectMap>,
         out: &mut ObjectMap,
@@ -1949,7 +1987,7 @@ impl Evaluator {
                     Ok(None) => {}
                     Err(Error::Eval(message))
                         if pass < late_passes
-                            || (module_is_abstract(module)
+                            || ((module_is_abstract(module) || evaluated_as_base)
                                 && is_unresolved_template_error(&message)) =>
                     {
                         errored = true;
@@ -2035,7 +2073,7 @@ impl Evaluator {
                     Ok(None) => {}
                     Err(Error::Eval(message))
                         if pass < late_passes
-                            || (module_is_abstract(module)
+                            || ((module_is_abstract(module) || evaluated_as_base)
                                 && is_unresolved_template_error(&message)) =>
                     {
                         errored = true;
@@ -2712,7 +2750,12 @@ impl Evaluator {
                                 if !has_modifier(&prop.modifiers, Modifier::Local)
                                     && &*prop.name != "output" =>
                             {
-                                push_base_property(late_inherited_properties, prop);
+                                if !late_inherited_properties
+                                    .iter()
+                                    .any(|known| known.name == prop.name)
+                                {
+                                    push_base_property(late_inherited_properties, prop);
+                                }
                                 if let Ok(Some(value)) = self.eval_property(prop, scope, depth) {
                                     scope.set(&prop.name, value);
                                 }

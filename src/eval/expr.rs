@@ -977,6 +977,10 @@ impl Evaluator {
                 }
                 self.eval_expr(inner, &template_scope, depth)
             }
+            Expr::LateLocals(locals, inner) => {
+                let template_scope = self.eval_late_locals(&locals.0, scope, depth)?;
+                self.eval_expr(inner, &template_scope, depth)
+            }
             Expr::Throw(msg_expr) => {
                 let msg = self.eval_expr(msg_expr, scope, depth + 1)?;
                 Err(Error::Eval(value_to_display(&msg)))
@@ -1074,7 +1078,7 @@ impl Evaluator {
     ) -> Result<Value> {
         // Special case: object amendment `base + ObjectBody(entries)`
         if let BinOp::Add = op
-            && let Some((overlay_entries, locals)) = overlay_body(right)
+            && let Some((overlay_entries, locals, late_locals)) = overlay_body(right)
         {
             let base = match self.eval_expr(left, scope, depth + 1) {
                 // A member amended by several bodies that nothing defines
@@ -1090,14 +1094,21 @@ impl Evaluator {
                 }
                 other => other?,
             };
-            let overlay_scope = locals.map(|locals| {
+            let static_scope = locals.map(|locals| {
                 let mut overlay_scope = scope.child();
                 for (name, value) in locals.0.iter() {
                     overlay_scope.set(name, value.clone());
                 }
                 overlay_scope
             });
-            let scope = overlay_scope.as_ref().unwrap_or(scope);
+            let base_overlay_scope = static_scope.as_ref().unwrap_or(scope);
+            let late_scope = match late_locals {
+                Some(late_locals) => {
+                    Some(self.eval_late_locals(&late_locals.0, base_overlay_scope, depth)?)
+                }
+                None => None,
+            };
+            let scope = late_scope.as_ref().unwrap_or(base_overlay_scope);
             if let Value::Lambda(params, ..) = &base {
                 return Ok(amended_function(params.len(), base, overlay_entries, scope));
             }
@@ -1166,6 +1177,117 @@ impl Evaluator {
             }
             _ => apply_binop(op, l, r),
         }
+    }
+
+    /// Evaluate a module's late-bound `local` properties and methods against
+    /// `scope` (the amended module's scope), returning a child scope with
+    /// those locals bound (and any failed locals poisoned so they only error
+    /// if actually read).
+    pub(super) fn eval_late_locals(
+        &mut self,
+        locals: &[Arc<Property>],
+        scope: &Scope,
+        depth: usize,
+    ) -> Result<Scope> {
+        let mut template_scope = scope.child();
+        // Hide any same-named bindings from the amending module while these
+        // locals evaluate, so forward references among them never read a
+        // child's local by mistake.
+        for prop in locals {
+            template_scope.poison(
+                prop.name.clone(),
+                format!("Cannot find property `{}`.", prop.name),
+            );
+        }
+        let mut done = vec![false; locals.len()];
+        let mut lambda_indices = Vec::new();
+        for (i, prop) in locals.iter().enumerate() {
+            if matches!(prop.value, Some(Expr::Lambda(..))) {
+                lambda_indices.push(i);
+            }
+        }
+        // First bind lambdas once so non-lambda locals can call them in
+        // declaration order, then converge non-lambda locals in dependency
+        // order, then re-bind lambdas so they capture all settled locals.
+        for &i in &lambda_indices {
+            let prop = &locals[i];
+            if let Some(expr) = &prop.value {
+                match self.eval_expr(expr, &template_scope, depth) {
+                    Ok(val) => template_scope.set(&prop.name, val),
+                    Err(Error::Eval(msg)) => template_scope.poison(prop.name.clone(), msg),
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        let max_passes = locals.len().max(1);
+        for _ in 0..max_passes {
+            let mut progress = false;
+            let mut remaining = false;
+            for (i, prop) in locals.iter().enumerate() {
+                if done[i] || matches!(prop.value, Some(Expr::Lambda(..))) {
+                    continue;
+                }
+                let result = if let Some(value_expr) = &prop.value {
+                    let mixin = prop
+                        .type_ann
+                        .as_ref()
+                        .and_then(|ty| crate::parser::mixin_typed_new(value_expr, ty));
+                    self.eval_expr(mixin.as_ref().unwrap_or(value_expr), &template_scope, depth)
+                        .and_then(|value| match &prop.type_ann {
+                            Some(ty) => self.check_local_value(value, ty, &template_scope, depth),
+                            None => Ok(value),
+                        })
+                        .map(Some)
+                } else {
+                    self.eval_property_with(prop, &template_scope, depth, true)
+                };
+                match result {
+                    Ok(Some(val)) => {
+                        template_scope.set(&prop.name, val);
+                        done[i] = true;
+                        progress = true;
+                    }
+                    Ok(None) => {
+                        done[i] = true;
+                    }
+                    Err(Error::Eval(msg)) => {
+                        template_scope.poison(prop.name.clone(), msg);
+                        remaining = true;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            if progress && !lambda_indices.is_empty() {
+                for &i in &lambda_indices {
+                    let prop = &locals[i];
+                    if let Some(expr) = &prop.value {
+                        match self.eval_expr(expr, &template_scope, depth) {
+                            Ok(val) => template_scope.set(&prop.name, val),
+                            Err(Error::Eval(msg)) => template_scope.poison(prop.name.clone(), msg),
+                            Err(err) => return Err(err),
+                        }
+                    }
+                }
+            }
+            if !remaining || !progress {
+                break;
+            }
+        }
+        // If there are multiple local functions, one final re-bind lets
+        // mutually recursive local functions see each other.
+        if lambda_indices.len() > 1 {
+            for &i in &lambda_indices {
+                let prop = &locals[i];
+                if let Some(expr) = &prop.value {
+                    match self.eval_expr(expr, &template_scope, depth) {
+                        Ok(val) => template_scope.set(&prop.name, val),
+                        Err(Error::Eval(msg)) => template_scope.poison(prop.name.clone(), msg),
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+        }
+        Ok(template_scope)
     }
 }
 

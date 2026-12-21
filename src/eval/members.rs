@@ -527,6 +527,13 @@ pub(super) fn immutable_copied_member_error<'a>(
 pub(super) fn expr_reads_module_super(expr: &Expr) -> bool {
     match expr {
         Expr::Ident(name) => name == "super",
+        Expr::LateLocals(locals, value) => {
+            locals
+                .0
+                .iter()
+                .any(|local| local.value.as_ref().is_some_and(expr_reads_module_super))
+                || expr_reads_module_super(value)
+        }
         Expr::Field(value, _)
         | Expr::NullSafeField(value, _)
         | Expr::Unop(_, value)

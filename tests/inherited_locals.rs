@@ -293,3 +293,254 @@ fn a_builtin_name_does_not_hide_a_farther_local_alias() {
     .expect("evaluation failed");
     assert_eq!(value, serde_json::json!({"x": 2}));
 }
+
+#[test]
+fn amended_base_local_property_with_default_reads_amended_value() {
+    let value = evals(
+        "local-prop-default",
+        "name: String = \"default\"\n\
+         local copy: String = name\n\
+         result = new Dynamic { value = copy }\n",
+        "amends \"Base.pkl\"\nname = \"set\"\n",
+    );
+    assert_eq!(
+        value,
+        serde_json::json!({"name": "set", "result": {"value": "set"}})
+    );
+}
+
+#[test]
+fn amended_base_local_function_reads_amended_value() {
+    let value = evals(
+        "local-fn-default",
+        "name: String = \"default\"\n\
+         local function copy(): String = name\n\
+         result = new Dynamic { value = copy() }\n",
+        "amends \"Base.pkl\"\nname = \"set\"\n",
+    );
+    assert_eq!(
+        value,
+        serde_json::json!({"name": "set", "result": {"value": "set"}})
+    );
+}
+
+#[test]
+fn amended_base_local_property_without_default_reads_amended_value() {
+    let value = evals(
+        "local-prop-no-default",
+        "name: String\n\
+         local copy: String = name\n\
+         result = new Dynamic { value = copy }\n",
+        "amends \"Base.pkl\"\nname = \"set\"\n",
+    );
+    assert_eq!(
+        value,
+        serde_json::json!({"name": "set", "result": {"value": "set"}})
+    );
+}
+
+#[test]
+fn amended_base_chained_and_forward_locals_read_amended_value() {
+    let value = evals(
+        "local-chained-forward",
+        "name: String\n\
+         local b = a + \"!\"\n\
+         local a = name\n\
+         result = b\n",
+        "amends \"Base.pkl\"\nname = \"set\"\n",
+    );
+    assert_eq!(value, serde_json::json!({"name": "set", "result": "set!"}));
+}
+
+#[test]
+fn child_local_same_name_does_not_shadow_base_late_local() {
+    let value = evals(
+        "local-same-name-late",
+        "name: String = \"default\"\n\
+         local prefix = \"B:\"\n\
+         local x = prefix + name\n\
+         base_res = x\n\
+         child_res: String = \"\"\n",
+        "amends \"Base.pkl\"\n\
+         name = \"set\"\n\
+         local prefix = \"C:\"\n\
+         local x = \"child_local\"\n\
+         child_res = x\n",
+    );
+    assert_eq!(
+        value,
+        serde_json::json!({
+            "name": "set",
+            "base_res": "B:set",
+            "child_res": "child_local",
+        })
+    );
+}
+
+#[test]
+fn three_level_amends_keeps_each_modules_late_locals() {
+    let value = eval(
+        "three-level-late-locals",
+        &[
+            (
+                "Grand.pkl",
+                "name: String\n\
+                 local copy = name + \"_g\"\n\
+                 grand_res = copy\n\
+                 mid_res: String = \"\"\n",
+            ),
+            (
+                "Mid.pkl",
+                "amends \"Grand.pkl\"\n\
+                 local copy = name + \"_m\"\n\
+                 mid_res = copy\n",
+            ),
+            ("child.pkl", "amends \"Mid.pkl\"\nname = \"final\"\n"),
+        ],
+    )
+    .expect("evaluation failed");
+    assert_eq!(
+        value,
+        serde_json::json!({
+            "name": "final",
+            "grand_res": "final_g",
+            "mid_res": "final_m",
+        })
+    );
+}
+
+#[test]
+fn amended_base_public_method_calling_local_function_reads_amended_value() {
+    let value = evals(
+        "pub-fn-calls-local-fn",
+        "name: String = \"default\"\n\
+         local function f(s) = name + s\n\
+         function g() = f(\"!\")\n\
+         res: String = \"\"\n",
+        "amends \"Base.pkl\"\nname = \"set\"\nres = g()\n",
+    );
+    assert_eq!(value, serde_json::json!({"name": "set", "res": "set!"}));
+}
+
+#[test]
+fn amended_base_local_reads_this_and_module_and_local_class() {
+    let value = evals(
+        "local-this-module-class",
+        "name: String = \"default\"\n\
+         local class Box { v: String }\n\
+         local a = this.name\n\
+         local b = module.name\n\
+         local boxed = new Box { v = name }\n\
+         res = new Dynamic { x = a; y = b; z = boxed.v }\n",
+        "amends \"Base.pkl\"\nname = \"set\"\n",
+    );
+    assert_eq!(
+        value,
+        serde_json::json!({
+            "name": "set",
+            "res": {"x": "set", "y": "set", "z": "set"},
+        })
+    );
+}
+
+#[test]
+fn amended_base_constraint_reading_late_local_uses_amended_value() {
+    let base = "name: String = \"default\"\n\
+                local expected = name + \"!\"\n\
+                checked: Dynamic(this.v == expected) = new { v = expected }\n";
+    let value = evals(
+        "constraint-late-local-ok",
+        base,
+        "amends \"Base.pkl\"\nname = \"set\"\n",
+    );
+    assert_eq!(
+        value,
+        serde_json::json!({"name": "set", "checked": {"v": "set!"}})
+    );
+    let error = fails(
+        "constraint-late-local-fail",
+        base,
+        "amends \"Base.pkl\"\nname = \"set\"\nchecked = new { v = \"default!\" }\n",
+    );
+    assert!(error.contains("violated"), "{error}");
+}
+
+#[test]
+fn amended_base_local_is_not_shadowed_by_inner_object_property() {
+    let value = evals(
+        "inner-obj-shadow",
+        "name: String = \"default\"\n\
+         local copy = name\n\
+         result = new Dynamic {\n\
+           name = \"inner\"\n\
+           value = copy\n\
+         }\n",
+        "amends \"Base.pkl\"\nname = \"set\"\n",
+    );
+    assert_eq!(
+        value,
+        serde_json::json!({
+            "name": "set",
+            "result": {"name": "inner", "value": "set"},
+        })
+    );
+}
+
+#[test]
+fn child_local_shadowing_public_property_does_not_affect_base_late_local() {
+    let value = evals(
+        "child-local-shadows-public",
+        "name: String = \"default\"\n\
+         local copy = name\n\
+         res = copy\n",
+        "amends \"Base.pkl\"\nlocal name = \"local_name\"\n",
+    );
+    assert_eq!(
+        value,
+        serde_json::json!({"name": "default", "res": "default"})
+    );
+}
+
+#[test]
+fn extended_base_local_reads_overridden_value() {
+    let value = evals(
+        "extends-late-local",
+        "open module Base\n\
+         name: String = \"default\"\n\
+         local copy = name\n\
+         res = copy\n",
+        "extends \"Base.pkl\"\nname = \"set\"\n",
+    );
+    assert_eq!(value, serde_json::json!({"name": "set", "res": "set"}));
+}
+
+#[test]
+fn unused_failing_base_local_does_not_fail_amending_module() {
+    let value = evals(
+        "unused-failing-local",
+        "local bad: String = throw(\"boom\")\n\
+         name: String = \"default\"\n\
+         res = name\n",
+        "amends \"Base.pkl\"\nname = \"set\"\n",
+    );
+    assert_eq!(value, serde_json::json!({"name": "set", "res": "set"}));
+}
+
+#[test]
+fn narrowed_import_of_amended_module_evaluates_late_local_dependencies() {
+    let value = eval(
+        "narrowed-import-late-local",
+        &[
+            (
+                "Base.pkl",
+                "name: String = \"default\"\n\
+                 local copy = name\n\
+                 result = copy\n",
+            ),
+            ("Mid.pkl", "amends \"Base.pkl\"\nname = \"set\"\n"),
+            ("child.pkl", "import \"Mid.pkl\"\nx = Mid.result\n"),
+        ],
+    )
+    .expect("evaluation failed");
+    assert_eq!(value, serde_json::json!({"x": "set"}));
+}

@@ -130,6 +130,7 @@ impl AliasResolver<'_> {
             | Expr::Unop(_, value)
             | Expr::Throw(value)
             | Expr::TemplateLocals(_, value)
+            | Expr::LateLocals(_, value)
             | Expr::Trace(value, _)
             | Expr::Constraint(value, _)
             | Expr::Read(value, _)
@@ -2792,7 +2793,11 @@ fn infer_members_in(
 fn selects_untyped_new(expr: &Expr) -> bool {
     matches!(
         expr,
-        Expr::If(..) | Expr::Let(..) | Expr::Trace(..) | Expr::TemplateLocals(..)
+        Expr::If(..)
+            | Expr::Let(..)
+            | Expr::Trace(..)
+            | Expr::TemplateLocals(..)
+            | Expr::LateLocals(..)
     )
 }
 

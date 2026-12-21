@@ -1268,6 +1268,7 @@ impl Evaluator {
                                 | Expr::Let(..)
                                 | Expr::Trace(..)
                                 | Expr::TemplateLocals(..)
+                                | Expr::LateLocals(..)
                         )
                     {
                         let base = match (map.get(&storage_key), &explicit_default) {

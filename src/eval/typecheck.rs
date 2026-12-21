@@ -1618,6 +1618,13 @@ pub(super) fn type_constraint_has_explicit_throw(
                 }
                 expr_has_throw(inner, &local_scope, captured, seen)
             }
+            Expr::LateLocals(locals, inner) => {
+                locals.0.iter().any(|prop| {
+                    prop.value
+                        .as_ref()
+                        .is_some_and(|expr| expr_has_throw(expr, scope, captured, seen))
+                }) || expr_has_throw(inner, scope, captured, seen)
+            }
             Expr::Ident(_) => static_value(expr, scope, captured)
                 .is_some_and(|value| lambda_has_throw(value, scope, seen)),
             Expr::Field(value, _) | Expr::NullSafeField(value, _) => {
