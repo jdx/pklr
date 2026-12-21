@@ -1477,7 +1477,13 @@ impl Evaluator {
                                     })
                                 }
                                 Some(_) => Arc::new(Property {
-                                    body: Some(wrap_body_late_locals(prop_body, locals, dynamic)),
+                                    value: Some(with_template_locals(
+                                        locals,
+                                        dynamic,
+                                        prop,
+                                        Expr::ObjectBody(prop_body.clone()),
+                                    )),
+                                    body: None,
                                     ..(**prop).clone()
                                 }),
                             }

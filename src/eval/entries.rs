@@ -110,6 +110,38 @@ impl Evaluator {
         require_union_default: bool,
     ) -> Result<Option<Value>> {
         if let Some(expr) = &prop.value {
+            // A body-amendment property wrapped with module locals (e.g. a
+            // union-typed body amendment from an amended module) evaluates its
+            // module locals in the outer module scope, then runs the normal
+            // `prop.body` path unchanged.
+            if let Some((body, static_locals, late_locals)) = overlay_body(expr) {
+                let static_scope = static_locals.map(|locals| {
+                    let mut overlay_scope = scope.child();
+                    for (name, value) in locals.0.iter() {
+                        overlay_scope.set(name, value.clone());
+                    }
+                    overlay_scope
+                });
+                let base_scope = static_scope.as_ref().unwrap_or(scope);
+                let late_scope = match late_locals {
+                    Some(late_locals) => {
+                        Some(self.eval_late_locals(&late_locals.0, base_scope, depth)?)
+                    }
+                    None => None,
+                };
+                let body_scope = late_scope.as_ref().unwrap_or(base_scope);
+                let unwrapped = Property {
+                    value: None,
+                    body: Some(body.clone()),
+                    ..prop.clone()
+                };
+                return self.eval_property_unchecked(
+                    &unwrapped,
+                    body_scope,
+                    depth,
+                    require_union_default,
+                );
+            }
             // `x: T = new { ... }` amends T's default, so an untyped `new`
             // takes its parent from the declared type.
             let mut value = match &prop.type_ann {

@@ -776,7 +776,7 @@ fn typed_body_amendment_in_mid_module_keeps_late_locals() {
             ("Grand.pkl", "name: String = \"base\"\nobj: Dynamic\n"),
             (
                 "Mid.pkl",
-                "amends \"Grand.pkl\"\nlocal copy = name\nobj { v = copy }\n",
+                "amends \"Grand.pkl\"\nlocal copy = name\nobj { name = \"inner\"; v = copy }\n",
             ),
             ("child.pkl", "amends \"Mid.pkl\"\nname = \"set\"\n"),
         ],
@@ -784,7 +784,7 @@ fn typed_body_amendment_in_mid_module_keeps_late_locals() {
     .expect("evaluation failed");
     assert_eq!(
         value,
-        serde_json::json!({"name": "set", "obj": {"v": "set"}})
+        serde_json::json!({"name": "set", "obj": {"name": "inner", "v": "set"}})
     );
 }
 
@@ -811,7 +811,7 @@ fn nullable_and_invalid_union_body_amendments_keep_union_semantics() {
             ),
             (
                 "Mid.pkl",
-                "amends \"Grand.pkl\"\nlocal copy = name\nobj { v = copy }\n",
+                "amends \"Grand.pkl\"\nlocal copy = name\nobj { name = \"inner\"; v = copy }\n",
             ),
             ("child.pkl", "amends \"Mid.pkl\"\nname = \"set\"\n"),
         ],
@@ -819,7 +819,7 @@ fn nullable_and_invalid_union_body_amendments_keep_union_semantics() {
     .expect("evaluation failed");
     assert_eq!(
         value,
-        serde_json::json!({"name": "set", "obj": {"v": "set"}})
+        serde_json::json!({"name": "set", "obj": {"name": "inner", "v": "set"}})
     );
 
     let error = eval(

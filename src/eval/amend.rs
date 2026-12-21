@@ -2263,114 +2263,6 @@ pub(super) fn with_template_locals(
     wrap_expr_with_module_locals(static_locals, late_locals, &refs, expr)
 }
 
-/// Wrap expressions inside an object `body` so they see `static_locals` and
-/// `late_locals` while preserving `prop.body` amendment semantics (e.g. for
-/// nullable or non-nullable union types where `inferred_new_type` does not
-/// apply).
-pub(super) fn wrap_body_late_locals(
-    body: &Body,
-    static_locals: Option<&LocalBindings>,
-    late_locals: &[Arc<Property>],
-) -> Body {
-    fn wrap_expr(
-        expr: &Expr,
-        static_locals: Option<&LocalBindings>,
-        late_locals: &[Arc<Property>],
-    ) -> Expr {
-        let mut refs = HashSet::default();
-        collect_expr_refs(expr, &mut refs, &HashSet::default());
-        collect_sibling_field_refs_expr(expr, &mut refs, true);
-        wrap_expr_with_module_locals(static_locals, late_locals, &refs, expr.clone())
-    }
-    fn wrap_entry(
-        entry: &Entry,
-        static_locals: Option<&LocalBindings>,
-        late_locals: &[Arc<Property>],
-    ) -> Entry {
-        match entry {
-            Entry::Property(prop) => {
-                let mut prop = (**prop).clone();
-                if let Some(value) = prop.value.take() {
-                    prop.value = Some(wrap_expr(&value, static_locals, late_locals));
-                } else if let Some(inner_body) = prop.body.take() {
-                    prop.body = Some(wrap_body_late_locals(
-                        &inner_body,
-                        static_locals,
-                        late_locals,
-                    ));
-                }
-                if let Some(ty) = prop.type_ann.as_ref()
-                    && let Some(wrapped_ty) = wrap_type_late_locals(ty, static_locals, late_locals)
-                {
-                    prop.type_ann = Some(wrapped_ty);
-                }
-                Entry::Property(Arc::new(prop))
-            }
-            Entry::DynProperty(key, value) => {
-                let key = wrap_expr(key, static_locals, late_locals);
-                let value = match value {
-                    Expr::ObjectBody(inner) => {
-                        Expr::ObjectBody(wrap_body_late_locals(inner, static_locals, late_locals))
-                    }
-                    other => wrap_expr(other, static_locals, late_locals),
-                };
-                Entry::DynProperty(key, value)
-            }
-            Entry::Elem(expr) => Entry::Elem(wrap_expr(expr, static_locals, late_locals)),
-            Entry::Spread(expr) => Entry::Spread(wrap_expr(expr, static_locals, late_locals)),
-            Entry::Predicate(test, value) => Entry::Predicate(
-                wrap_expr(test, static_locals, late_locals),
-                wrap_expr(value, static_locals, late_locals),
-            ),
-            Entry::ForGenerator(generator) => {
-                let mut generator = generator.clone();
-                generator.collection = wrap_expr(&generator.collection, static_locals, late_locals);
-                let inner_late: Vec<Arc<Property>> = late_locals
-                    .iter()
-                    .filter(|l| {
-                        l.name.as_ref() != generator.val_var
-                            && generator.key_var.as_deref() != Some(l.name.as_ref())
-                    })
-                    .cloned()
-                    .collect();
-                generator.body = wrap_body_late_locals(&generator.body, static_locals, &inner_late);
-                Entry::ForGenerator(generator)
-            }
-            Entry::WhenGenerator(generator) => {
-                let mut generator = generator.clone();
-                generator.condition = wrap_expr(&generator.condition, static_locals, late_locals);
-                generator.body = wrap_body_late_locals(&generator.body, static_locals, late_locals);
-                generator.else_body = generator
-                    .else_body
-                    .as_ref()
-                    .map(|b| wrap_body_late_locals(b, static_locals, late_locals));
-                Entry::WhenGenerator(generator)
-            }
-            other => other.clone(),
-        }
-    }
-    let declared: HashSet<&str> = body
-        .iter()
-        .filter_map(|entry| match entry {
-            Entry::Property(prop) => Some(prop.name.as_ref()),
-            _ => None,
-        })
-        .collect();
-    let visible_late: Vec<Arc<Property>> = late_locals
-        .iter()
-        .filter(|l| !declared.contains(l.name.as_ref()))
-        .cloned()
-        .collect();
-    if visible_late.is_empty() {
-        return body.clone();
-    }
-    Arc::new(
-        body.iter()
-            .map(|entry| wrap_entry(entry, static_locals, &visible_late))
-            .collect(),
-    )
-}
-
 /// `ty` with any constraint that reads a late-bound module `local` wrapped in
 /// `LateLocals` (and any static `local`s it also reads), or `None` if no
 /// constraint reads one.
@@ -2394,7 +2286,7 @@ pub(super) fn wrap_type_late_locals(
             let static_used = static_locals.filter(|locals| {
                 locals.0.iter().any(|(name, _)| refs.contains(name))
                     || late_bindings.0.iter().any(|local| {
-                        let local_refs = property_reference_names(local);
+                        let local_refs = property_and_type_reference_names(local);
                         locals.0.iter().any(|(name, _)| local_refs.contains(name))
                     })
             });
@@ -2720,7 +2612,13 @@ pub(super) fn compose_amended_object(
                 }
                 return Arc::new(Property {
                     type_ann: Some(eff_ty.clone()),
-                    body: Some(wrap_body_late_locals(body, locals, late_locals)),
+                    value: Some(with_template_locals(
+                        locals,
+                        late_locals,
+                        prop,
+                        Expr::ObjectBody(body.clone()),
+                    )),
+                    body: None,
                     ..(**prop).clone()
                 });
             }
