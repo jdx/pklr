@@ -12,6 +12,23 @@ macro_rules! insert_name {
     }};
 }
 
+/// The member name a call may also read: a method that shares its name with a
+/// type is stored apart from it (see [`method_key`](crate::parser::method_key)),
+/// so whatever collects the names an expression reads has to add that one. Also
+/// gives the receiver of the call, if it has one.
+fn called_method_key(callee: &Expr) -> Option<(Option<&Expr>, String)> {
+    if !super::calls::method_shares_type_name() {
+        return None;
+    }
+    match callee {
+        Expr::Ident(name) => Some((None, crate::parser::method_key(name))),
+        Expr::Field(base, name) | Expr::NullSafeField(base, name) => {
+            Some((Some(base), crate::parser::method_key(name)))
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn analysis_entries_for_requested_fields(
     entries: &[Entry],
     requested_fields: Option<&HashSet<Name>>,
@@ -1113,6 +1130,13 @@ fn collect_sibling_field_refs_expr_in(
             collect_sibling_field_refs_entries_in(entries, refs, shadowed);
         }
         Expr::Call(callee, args) => {
+            if let Some((receiver, key)) = called_method_key(callee)
+                && receiver.is_none_or(|base| {
+                    is_module_sibling_ref(base, include_this) && !(shadowed && is_module_name(base))
+                })
+            {
+                insert_name!(refs, &key);
+            }
             collect_sibling_field_refs_expr_in(callee, refs, include_this, shadowed);
             for arg in args {
                 collect_sibling_field_refs_expr_in(arg, refs, include_this, shadowed);
@@ -2046,6 +2070,9 @@ fn collect_field_names_expr(expr: &Expr, out: &mut HashSet<Name>) {
             if args.iter().any(may_be_object) {
                 insert_name!(out, DYNAMIC_SIBLING_REF);
             }
+            if let Some((_, key)) = called_method_key(callee) {
+                insert_name!(out, &key);
+            }
             collect_field_names_expr(callee, out);
             for arg in args {
                 collect_field_names_expr(arg, out);
@@ -2188,6 +2215,17 @@ pub(super) fn module_evaluation_plan(entries: &[Entry]) -> EvaluationPlan {
     let deps: Vec<Vec<usize>> = (0..entries.len())
         .map(|i| {
             let mut deps = static_deps[i].clone();
+            // A class and a method stored apart from a type of its name may
+            // use each other. The class goes first: a call on one of its
+            // instances still finds the method, while the method's body and
+            // signature need the class.
+            if matches!(entries[i], Entry::ClassDef(..)) {
+                deps.retain(|&j| {
+                    let stored_apart = module_member_name(&entries[j])
+                        .is_some_and(|name| crate::parser::method_name(name) != name);
+                    !(stored_apart && reaches(j, i))
+                });
+            }
             if dynamic[i] {
                 deps.extend((0..entries.len()).filter(|&j| {
                     j != i
@@ -2636,6 +2674,12 @@ fn collect_expr_refs_in(
             collect_expr_refs_in(index, refs, shadows, aliases, definitions);
         }
         Expr::Call(callee, args) => {
+            // A method is not shadowed by a variable of its name.
+            if let Some((receiver, key)) = called_method_key(callee)
+                && receiver.is_none_or(|base| is_module_sibling_ref(base, true))
+            {
+                insert_name!(refs.values, &key);
+            }
             collect_expr_refs_in(callee, refs, shadows, aliases, definitions);
             for arg in args {
                 collect_expr_refs_in(arg, refs, shadows, aliases, definitions);
@@ -2859,6 +2903,9 @@ pub(super) fn collect_unshadowed_names(expr: &Expr, names: &mut HashSet<Name>) {
             collect_unshadowed_names(index, names);
         }
         Expr::Call(callee, args) => {
+            if let Some((None, key)) = called_method_key(callee) {
+                insert_name!(names, &key);
+            }
             collect_unshadowed_names(callee, names);
             for arg in args {
                 collect_unshadowed_names(arg, names);
@@ -3117,7 +3164,9 @@ pub(super) fn expr_mentions<N: Needle + ?Sized>(expr: &Expr, name: &N) -> bool {
             expr_mentions(base, name) || expr_mentions(index, name)
         }
         Expr::Call(callee, args) => {
-            expr_mentions(callee, name) || args.iter().any(|arg| expr_mentions(arg, name))
+            called_method_key(callee).is_some_and(|(_, key)| name.is(&key))
+                || expr_mentions(callee, name)
+                || args.iter().any(|arg| expr_mentions(arg, name))
         }
         Expr::If(cond, then_expr, else_expr) => {
             expr_mentions(cond, name)

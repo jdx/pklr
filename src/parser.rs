@@ -93,15 +93,19 @@ pub(crate) static BARE_GET_CLASS: std::sync::atomic::AtomicBool =
 pub(crate) static METHOD_SHARES_TYPE_NAME: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// What [`method_key`] adds to a name. Source cannot spell it: a NUL is not part
+/// of any identifier, quoted or not.
+const METHOD_KEY_SUFFIX: &str = "\0()";
+
 /// The member name of the method `name` when its module also declares a type
-/// called `name`. No property can be written with parentheses by accident.
+/// called `name`.
 pub(crate) fn method_key(name: &str) -> String {
-    format!("{name}()")
+    format!("{name}{METHOD_KEY_SUFFIX}")
 }
 
 /// The name a method was declared with, given its member name.
 pub(crate) fn method_name(key: &str) -> &str {
-    key.strip_suffix("()").unwrap_or(key)
+    key.strip_suffix(METHOD_KEY_SUFFIX).unwrap_or(key)
 }
 
 /// The doc comment, annotations and modifiers in front of a member.

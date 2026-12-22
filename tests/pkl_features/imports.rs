@@ -5126,3 +5126,47 @@ r = a.both(new P { s = "b" })
     let json = pklr::eval_to_json(&path).unwrap();
     assert_eq!(json["r"], serde_json::json!(["a", "b", "a"]));
 }
+
+#[test]
+fn method_sharing_a_type_name_is_found_however_it_is_reached() {
+    let dir = TestTempDir::new("method_sharing_a_type_name_is_found");
+    std::fs::write(
+        dir.path().join("lib.pkl"),
+        r#"
+class V { n: Int }
+function V(s: Int): V = new { n = s }
+bare = V(1).n
+qualified = module.V(2).n
+nullSafe = this?.V(3).n
+captured = List(4).map((x) -> V(x).n)
+"#,
+    )
+    .unwrap();
+    // Each import narrows the library to one member.
+    for (member, expected) in [
+        ("bare", serde_json::json!(1)),
+        ("qualified", serde_json::json!(2)),
+        ("nullSafe", serde_json::json!(3)),
+        ("captured", serde_json::json!([4])),
+    ] {
+        let path = dir.path().join(format!("{member}.pkl"));
+        std::fs::write(&path, format!("import \"lib.pkl\"\nr = lib.{member}\n")).unwrap();
+        assert_eq!(
+            pklr::eval_to_json(&path).unwrap()["r"],
+            expected,
+            "{member}"
+        );
+    }
+}
+
+#[test]
+fn method_sharing_a_type_name_does_not_collide_with_a_quoted_name() {
+    let dir = TestTempDir::new("method_sharing_a_type_name_quoted");
+    let path = dir.path().join("main.pkl");
+    std::fs::write(
+        &path,
+        "class V {}\nfunction V() = 0\nfunction f() = 1\nfunction `f()`() = 2\nr = f()\n",
+    )
+    .unwrap();
+    assert_eq!(pklr::eval_to_json(&path).unwrap()["r"], 1);
+}

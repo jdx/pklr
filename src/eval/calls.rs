@@ -118,16 +118,8 @@ impl Evaluator {
             for a in args {
                 evaled_args.push(self.eval_expr(a, scope, depth + 1)?);
             }
-            if method_shares_type_name()
-                && let Value::Object(members, _) = &obj
-            {
-                let key = crate::parser::method_key(method);
-                if members.contains_key(key.as_str())
-                    && let Some(result) =
-                        self.eval_object_method_call(&obj, &key, &evaled_args, depth)?
-                {
-                    return Ok(result);
-                }
+            if let Some(result) = self.shadowed_method_call(&obj, method, &evaled_args, depth)? {
+                return Ok(result);
             }
             if let Value::Lambda(..) = obj {
                 match (method.as_str(), evaled_args.as_slice()) {
@@ -204,6 +196,9 @@ impl Evaluator {
             let mut evaled_args = Vec::new();
             for a in args {
                 evaled_args.push(self.eval_expr(a, scope, depth + 1)?);
+            }
+            if let Some(result) = self.shadowed_method_call(&obj, method, &evaled_args, depth)? {
+                return Ok(result);
             }
             if let Value::Lambda(..) = obj {
                 match (method.as_str(), evaled_args.as_slice()) {
@@ -455,6 +450,26 @@ impl Evaluator {
                 return Ok(Some(func_val));
             }
             return Err(Error::Eval("cannot call non-function".into()));
+        }
+        Ok(None)
+    }
+
+    /// Call the method `method` of `obj` that is stored apart from a type of
+    /// its name, if it has one.
+    fn shadowed_method_call(
+        &mut self,
+        obj: &Value,
+        method: &str,
+        evaled_args: &[Value],
+        depth: usize,
+    ) -> Result<Option<Value>> {
+        if method_shares_type_name()
+            && let Value::Object(members, _) = obj
+        {
+            let key = crate::parser::method_key(method);
+            if members.contains_key(key.as_str()) {
+                return self.eval_object_method_call(obj, &key, evaled_args, depth);
+            }
         }
         Ok(None)
     }
