@@ -253,6 +253,9 @@ pub struct Evaluator {
     /// All extraction directories, including replaced and partial extractions.
     #[cfg(feature = "package-zip")]
     package_temp_dirs: Vec<PathBuf>,
+    /// Extraction directories of packages that may hold symbolic links.
+    #[cfg(feature = "package-zip")]
+    linked_packages: HashSet<PathBuf>,
     /// Expected metadata SHA-256 per package zip URL, from `::sha256:` URIs.
     package_checksums: HashMap<String, String>,
     /// Per zip URL, the extracted directory and checksum it was verified against.

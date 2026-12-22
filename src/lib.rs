@@ -58,6 +58,8 @@ pub struct EvalOutcome {
 /// (`env:`, `prop:`, HTTP and custom readers) are not listed, and neither are
 /// imported modules (see [`analyze_imports`]). Files inside an extracted
 /// package are not listed either, since the package version pins them.
+///
+/// A result with [`incomplete`](Self::incomplete) set should not be cached.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ResourceReads {
@@ -68,6 +70,10 @@ pub struct ResourceReads {
     /// with its own capabilities should use [`expand_glob_with`] over the file
     /// system the evaluation saw.
     pub globs: std::collections::BTreeSet<(std::path::PathBuf, String)>,
+    /// Set when a read may have depended on files that are not listed: one
+    /// through an extracted package that uses `..`, or that is in a package
+    /// holding symbolic links.
+    pub incomplete: bool,
 }
 
 /// Evaluate a Pkl file and return its contents as JSON.
