@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [7.1.0](https://github.com/jdx/pklr/compare/v7.0.2...v7.1.0) - 2026-12-22
+
+### Added
+
+- *(eval)* report the files an evaluation reads as resources ([#577](https://github.com/jdx/pklr/pull/577))
+
 ## [7.0.2](https://github.com/jdx/pklr/compare/v7.0.1...v7.0.2) - 2026-12-21
 
 ### Fixed
