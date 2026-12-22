@@ -56,11 +56,13 @@ pub struct EvalOutcome {
 /// once one of `files` is created, changed or removed, or once one of `globs`
 /// matches a different set of files. Resources that are not local files
 /// (`env:`, `prop:`, HTTP and custom readers) are not listed, and neither are
-/// imported modules (see [`analyze_imports`]).
+/// imported modules (see [`analyze_imports`]). Files inside an extracted
+/// package are not listed either, since the package version pins them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ResourceReads {
-    /// Paths looked for, including those where no file was found.
+    /// Paths looked for, including those where no file was found, such as the
+    /// earlier module path directories of a `modulepath:` read.
     pub files: std::collections::BTreeSet<std::path::PathBuf>,
     /// `read*` globs as (base directory, pattern), for [`expand_glob`].
     pub globs: std::collections::BTreeSet<(std::path::PathBuf, String)>,

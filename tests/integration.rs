@@ -1960,3 +1960,33 @@ many = read*("data/*.json").length
     assert_eq!(pklr::expand_glob(base, pattern).unwrap().len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn resource_reads_include_every_module_path_candidate() {
+    let dir = std::env::temp_dir().join(format!("pklr_modulepath_reads_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("a")).unwrap();
+    std::fs::create_dir_all(dir.join("b")).unwrap();
+    std::fs::write(dir.join("b/data.txt"), "b").unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let module = dir.join("main.pkl");
+    std::fs::write(
+        &module,
+        r#"
+found = read("modulepath:/data.txt").text
+absent = read?("modulepath:/absent.txt")
+"#,
+    )
+    .unwrap();
+
+    let (outcome, reads) = pklr::EvaluatorBuilder::new()
+        .module_path([dir.join("a"), dir.join("b")])
+        .eval_with_resource_reads(&module)
+        .unwrap();
+
+    assert_eq!(outcome.json["found"], "b");
+    let expected =
+        ["a/absent.txt", "a/data.txt", "b/absent.txt", "b/data.txt"].map(|name| dir.join(name));
+    assert_eq!(reads.files, expected.into_iter().collect());
+    let _ = std::fs::remove_dir_all(&dir);
+}

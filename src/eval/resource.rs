@@ -31,7 +31,7 @@ impl Evaluator {
         // Recorded before the lookup, so that a missing file is reported too:
         // creating it changes what the evaluation sees.
         if let Target::File { path, .. } = &target {
-            self.resource_reads.files.insert(path.clone());
+            self.record_resource_file(path);
         }
         let cache_key = target.cache_key();
         if let Some(value) = self.resource_cache.get(&cache_key) {
@@ -216,6 +216,40 @@ impl Evaluator {
         }
     }
 
+    /// Reports `path` as looked for, under an absolute spelling. Files inside
+    /// an extracted package are left out: their directory is removed with the
+    /// evaluator, and the package's version already pins their contents.
+    pub(super) fn record_resource_file(&mut self, path: &Path) {
+        let path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            // Not by canonicalizing `path`, which fails for a missing file.
+            self.host_absolute_path(PathBuf::from(".")).join(path)
+        };
+        let path = absolute_clean(&path);
+        if !self.in_extracted_package(&path) {
+            self.resource_reads.files.insert(path);
+        }
+    }
+
+    fn in_extracted_package(&mut self, path: &Path) -> bool {
+        #[cfg(feature = "package-zip")]
+        {
+            let dirs: Vec<PathBuf> = self.package_dirs.values().cloned().collect();
+            dirs.iter().any(|dir| {
+                path.starts_with(dir)
+                    || self
+                        .canonicalize_io(dir)
+                        .is_ok_and(|dir| path.starts_with(dir))
+            })
+        }
+        #[cfg(not(feature = "package-zip"))]
+        {
+            let _ = path;
+            false
+        }
+    }
+
     /// Resolve a triple-dot resource while checking each actual candidate
     /// before asking the host whether that candidate exists.
     fn resolve_resource_local_path(&mut self, module: &Path, uri: &str) -> Result<PathBuf> {
@@ -260,7 +294,7 @@ impl Evaluator {
         let root: Option<PathBuf> = None;
         let found = resolve_triple_dot(&module, triple_dot, root.as_deref(), |candidate| {
             self.check_resource_allowed(&file_uri(&absolute_clean(candidate)))?;
-            self.resource_reads.files.insert(absolute_clean(candidate));
+            self.record_resource_file(candidate);
             self.resource_path_exists_io(candidate)
         })?;
         Ok(found.unwrap_or_else(|| module.parent().unwrap_or(Path::new(".")).join(uri)))
@@ -332,9 +366,11 @@ impl Evaluator {
                     self.check_resource_allowed(&file_uri(&absolute_clean(&base.join(pattern))))?;
                     (base, pattern.to_string(), false)
                 };
-                self.resource_reads
-                    .globs
-                    .insert((base.clone(), glob.clone()));
+                if !self.in_extracted_package(&base) {
+                    self.resource_reads
+                        .globs
+                        .insert((base.clone(), glob.clone()));
+                }
                 for path in self.resource_glob_io(&base, &glob)? {
                     let path = absolute_clean(&self.host_absolute_path(path));
                     let uri = file_uri(&path);
@@ -349,7 +385,7 @@ impl Evaluator {
                     } else {
                         relative_glob_key(&path, &base)
                     };
-                    self.resource_reads.files.insert(path.clone());
+                    self.record_resource_file(&path);
                     out.insert(
                         key.into(),
                         resource_value(&uri, &self.resource_read_bytes_io(&path)?),
