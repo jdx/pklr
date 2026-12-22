@@ -1944,7 +1944,8 @@ many = read*("data/*.json").length
         .unwrap();
 
     assert_eq!(outcome.json["many"], 1);
-    let dir = dir.canonicalize().unwrap();
+    // Reported as spelled: canonicalizing `dir` would not match on macOS or
+    // Windows.
     let names: Vec<_> = reads
         .files
         .iter()
