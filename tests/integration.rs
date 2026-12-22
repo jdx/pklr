@@ -1990,3 +1990,28 @@ absent = read?("modulepath:/absent.txt")
     assert_eq!(reads.files, expected.into_iter().collect());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn resource_reads_keep_the_spelling_that_was_looked_up() {
+    let dir = std::env::temp_dir().join(format!("pklr_dotdot_reads_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("real/sub")).unwrap();
+    std::fs::write(dir.join("real/data.txt"), "through the link").unwrap();
+    let dir = dir.canonicalize().unwrap();
+    std::os::unix::fs::symlink(dir.join("real/sub"), dir.join("link")).unwrap();
+    let module = dir.join("main.pkl");
+    std::fs::write(&module, r#"found = read("modulepath:/data.txt").text"#).unwrap();
+
+    let (outcome, reads) = pklr::EvaluatorBuilder::new()
+        .module_path([dir.join("link/..")])
+        .eval_with_resource_reads(&module)
+        .unwrap();
+
+    assert_eq!(outcome.json["found"], "through the link");
+    for path in &reads.files {
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "through the link");
+    }
+    assert_eq!(reads.files.len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -64,7 +64,9 @@ pub struct ResourceReads {
     /// Paths looked for, including those where no file was found, such as the
     /// earlier module path directories of a `modulepath:` read.
     pub files: std::collections::BTreeSet<std::path::PathBuf>,
-    /// `read*` globs as (base directory, pattern), for [`expand_glob`].
+    /// `read*` globs as (base directory, pattern), for [`expand_glob`]. A host
+    /// with its own capabilities should use [`expand_glob_with`] over the file
+    /// system the evaluation saw.
     pub globs: std::collections::BTreeSet<(std::path::PathBuf, String)>,
 }
 

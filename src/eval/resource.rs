@@ -226,15 +226,40 @@ impl Evaluator {
             // Not by canonicalizing `path`, which fails for a missing file.
             self.host_absolute_path(PathBuf::from(".")).join(path)
         };
-        let path = absolute_clean(&path);
+        // Kept as looked up: cleaning `link/..` would name another file.
         if !self.in_extracted_package(&path) {
             self.resource_reads.files.insert(path);
         }
     }
 
+    /// Reports a `read*` glob. One that starts inside an extracted package is
+    /// reported only if it searches outside, from the directory it reaches.
+    fn record_resource_glob(&mut self, base: &Path, pattern: &str) -> Result<()> {
+        if !self.in_extracted_package(base) {
+            self.resource_reads
+                .globs
+                .insert((base.to_path_buf(), pattern.to_string()));
+            return Ok(());
+        }
+        let (prefix, parts) = split_glob_pattern(pattern)?;
+        if parts.is_empty() {
+            self.record_resource_file(&absolute_clean(&base.join(pattern)));
+            return Ok(());
+        }
+        // Cleaned, since the package directory will not be there to climb
+        // out of.
+        let start = absolute_clean(&base.join(prefix));
+        if !self.in_extracted_package(&start) {
+            let rest: Vec<&str> = parts.iter().map(|(part, _)| *part).collect();
+            self.resource_reads.globs.insert((start, rest.join("/")));
+        }
+        Ok(())
+    }
+
     fn in_extracted_package(&mut self, path: &Path) -> bool {
         #[cfg(feature = "package-zip")]
         {
+            let path = absolute_clean(path);
             let dirs: Vec<PathBuf> = self.package_dirs.values().cloned().collect();
             dirs.iter().any(|dir| {
                 path.starts_with(dir)
@@ -366,11 +391,7 @@ impl Evaluator {
                     self.check_resource_allowed(&file_uri(&absolute_clean(&base.join(pattern))))?;
                     (base, pattern.to_string(), false)
                 };
-                if !self.in_extracted_package(&base) {
-                    self.resource_reads
-                        .globs
-                        .insert((base.clone(), glob.clone()));
-                }
+                self.record_resource_glob(&base, &glob)?;
                 for path in self.resource_glob_io(&base, &glob)? {
                     let path = absolute_clean(&self.host_absolute_path(path));
                     let uri = file_uri(&path);
@@ -669,5 +690,40 @@ mod tests {
             path,
             std::path::PathBuf::from(r"\\server\share\Config One.pkl")
         );
+    }
+}
+
+#[cfg(all(test, feature = "native-io", feature = "package-zip"))]
+mod package_read_tests {
+    use super::*;
+
+    #[test]
+    fn package_reads_report_only_what_lies_outside_the_package() {
+        let root = absolute_clean(&std::env::temp_dir().join("pklr_package_reads"));
+        let package = root.join("package");
+        let mut evaluator = Evaluator::new();
+        evaluator
+            .package_dirs
+            .insert("package.zip".into(), package.clone());
+
+        evaluator.record_resource_file(&package.join("inside.txt"));
+        evaluator.record_resource_glob(&package, "*.txt").unwrap();
+        evaluator
+            .record_resource_glob(&package, "data/*.txt")
+            .unwrap();
+        assert_eq!(*evaluator.resource_reads(), Default::default());
+
+        evaluator
+            .record_resource_glob(&package, "../shared/*.txt")
+            .unwrap();
+        evaluator
+            .record_resource_glob(&package, "../literal.txt")
+            .unwrap();
+        let reads = evaluator.resource_reads();
+        assert_eq!(
+            reads.globs,
+            [(root.join("shared"), "*.txt".to_string())].into()
+        );
+        assert_eq!(reads.files, [root.join("literal.txt")].into());
     }
 }
