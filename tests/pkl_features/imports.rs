@@ -4991,3 +4991,92 @@ items { ["x"] = new Step {} }
     let val = pklr::eval_to_json(&dir.join("body.pkl")).unwrap();
     assert_eq!(val["items"]["x"]["name"], "body");
 }
+
+#[test]
+fn method_and_class_may_share_a_name() {
+    let value = eval(
+        r#"
+class Version { major: Int; function next(): Version = Version("\(major + 1)") }
+const function Version(s: String): Version = new Version { major = s.toInt() }
+a = Version("2").next().major
+b = new Version { major = 3 }.major
+c: Version = Version("4")
+d = c is Version
+"#,
+    );
+    assert_eq!(value["a"], 3);
+    assert_eq!(value["b"], 3);
+    assert_eq!(value["c"]["major"], 4);
+    assert_eq!(value["d"], true);
+}
+
+#[test]
+fn semver_versions_parse_compare_and_print() {
+    let value = eval(
+        r#"
+import "pkl:semver"
+local v: semver.Version = semver.Version("1.2.3-rc.1+b5")
+text = v.toString()
+normal = v.toNormal().toString()
+older = v.isLessThan(semver.Version("1.2.3"))
+typed = v is semver.Version
+invalid = semver.parseOrNull("1.2")
+lowest = List(semver.Version("2.0.0"), semver.Version("1.9.0")).minWith(semver.comparator).toString()
+"#,
+    );
+    assert_eq!(value["text"], "1.2.3-rc.1+b5");
+    assert_eq!(value["normal"], "1.2.3");
+    assert_eq!(value["older"], true);
+    assert_eq!(value["typed"], true);
+    assert_eq!(value["invalid"], serde_json::Value::Null);
+    assert_eq!(value["lowest"], "1.9.0");
+}
+
+#[test]
+fn semver_version_can_key_an_output_converter() {
+    let value = eval_with_converters(
+        r#"
+import "pkl:semver"
+v = semver.Version("1.2.3")
+output {
+  renderer = new JsonRenderer {
+    converters { [semver.Version] = (it) -> it.toString() }
+  }
+}
+"#,
+    );
+    assert_eq!(value["v"], "1.2.3");
+}
+
+#[test]
+fn semver_rejects_an_invalid_version() {
+    let error = eval_fails(
+        r#"
+import "pkl:semver"
+v = semver.Version("nope")
+"#,
+    );
+    assert!(error.contains("not a valid semantic version"), "{error}");
+}
+
+#[test]
+fn local_method_and_class_of_one_name_survive_amending() {
+    let temp = TestTempDir::new("pklr_test_method_class_amend");
+    std::fs::write(
+        temp.path().join("base.pkl"),
+        r#"
+open module base
+local class L { n = 1 }
+local function L() = new L {}
+d = L().n
+"#,
+    )
+    .unwrap();
+    let child = temp.path().join("child.pkl");
+    std::fs::write(&child, "amends \"base.pkl\"\n").unwrap();
+    let value = Evaluator::new()
+        .eval_source(&std::fs::read_to_string(&child).unwrap(), &child)
+        .unwrap()
+        .to_json();
+    assert_eq!(value["d"], 1);
+}

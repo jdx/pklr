@@ -679,6 +679,21 @@ impl Evaluator {
                 self.max_depth
             )));
         }
+        let requested_fields = requested_fields.map(|mut fields| {
+            // A request for `name` includes the method stored apart from the
+            // type of that name.
+            if super::calls::method_shares_type_name() {
+                for entry in module.body.iter() {
+                    if let Entry::Property(prop) = entry
+                        && prop.is_method
+                        && fields.contains(crate::parser::method_name(&prop.name))
+                    {
+                        fields.insert(prop.name.clone());
+                    }
+                }
+            }
+            fields
+        });
         self.open_bodies.push(Arc::clone(&module.body));
         let result = self.eval_open_module(module, path, depth, inherited_scope, requested_fields);
         self.open_bodies.pop();

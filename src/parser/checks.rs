@@ -131,6 +131,11 @@ impl<'a> Parser<'a> {
         let Some(required) = required else {
             return Ok(());
         };
+        // Apple's modules embedded here name the release they are copied
+        // from, and are tested against this evaluator.
+        if self.name.starts_with("pkl:") {
+            return Ok(());
+        }
         let (Some(required), Some(current)) = (version_triple(&required), version_triple("0.32.1"))
         else {
             return Ok(());

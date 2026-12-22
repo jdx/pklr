@@ -227,6 +227,7 @@ impl<'a> Parser<'a> {
             signatures: std::mem::take(&mut self.method_signatures),
             nested: false,
         });
+        separate_method_names(&mut body);
         Ok(Module {
             name,
             amends,
@@ -769,4 +770,39 @@ pub(super) enum BodyList {
     Plain(Vec<Entry>),
     /// Builds the amended value from the parent value.
     Amended(Box<dyn FnOnce(Expr) -> Expr>),
+}
+
+/// Pkl looks methods and types up separately, so a module may declare both
+/// `class Version` and `function Version()`. Members and bindings share one
+/// namespace here, so such a method is stored under [`method_key`] instead,
+/// which leaves the plain name to the type.
+fn separate_method_names(body: &mut [Entry]) {
+    let types: Vec<&str> = body
+        .iter()
+        .filter_map(|entry| match entry {
+            Entry::ClassDef(name, ..) | Entry::TypeAlias(name, ..) => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    if types.is_empty() {
+        return;
+    }
+    let shadowing: Vec<(usize, String)> = body
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| match entry {
+            Entry::Property(prop) if prop.is_method && types.contains(&&*prop.name) => {
+                Some((index, prop.name.to_string()))
+            }
+            _ => None,
+        })
+        .collect();
+    if !shadowing.is_empty() {
+        METHOD_SHARES_TYPE_NAME.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    for (index, name) in &shadowing {
+        if let Entry::Property(prop) = &mut body[*index] {
+            std::sync::Arc::make_mut(prop).name = method_key(name).into();
+        }
+    }
 }

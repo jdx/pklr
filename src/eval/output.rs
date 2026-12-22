@@ -188,6 +188,9 @@ function escapeWithSingleQuotes(str: String): String =
   str.replaceAllMapped(Regex("[^']+|'"), (m) -> if (m.value == "'") #"\'"# else "'\(m.value)'")
 "##;
 
+/// Apple's own `pkl:semver`, unchanged, at the version in `mise.toml`.
+const SEMVER_MODULE: &str = include_str!("stdlib/semver.pkl");
+
 /// `pkl:platform`'s classes. Its `current` describes pklr and the host, so
 /// the source is completed by [`platform_module_source`].
 const PLATFORM_MODULE: &str = r#"
@@ -378,6 +381,7 @@ impl Evaluator {
             "xml" => ("pkl:xml", XML_MODULE),
             "ref" => ("pkl:ref", REF_MODULE),
             "yaml" => ("pkl:yaml", YAML_MODULE),
+            "semver" => ("pkl:semver", SEMVER_MODULE),
             "shell" => ("pkl:shell", SHELL_MODULE),
             "platform" => ("pkl:platform", PLATFORM_MODULE),
             _ => return Ok(super::stdlib_module(name)),

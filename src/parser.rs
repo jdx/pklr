@@ -88,6 +88,22 @@ fn nesting_limit() -> usize {
 pub(crate) static BARE_GET_CLASS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Whether any module parsed so far declares a method named like one of its
+/// types. Only then do calls have to look for a [`method_key`].
+pub(crate) static METHOD_SHARES_TYPE_NAME: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The member name of the method `name` when its module also declares a type
+/// called `name`. No property can be written with parentheses by accident.
+pub(crate) fn method_key(name: &str) -> String {
+    format!("{name}()")
+}
+
+/// The name a method was declared with, given its member name.
+pub(crate) fn method_name(key: &str) -> &str {
+    key.strip_suffix("()").unwrap_or(key)
+}
+
 /// The doc comment, annotations and modifiers in front of a member.
 #[derive(Default, Clone)]
 struct MemberHeader {

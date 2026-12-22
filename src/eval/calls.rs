@@ -110,6 +110,17 @@ impl Evaluator {
             for a in args {
                 evaled_args.push(self.eval_expr(a, scope, depth + 1)?);
             }
+            if method_shares_type_name()
+                && let Value::Object(members, _) = &obj
+            {
+                let key = crate::parser::method_key(method);
+                if members.contains_key(key.as_str())
+                    && let Some(result) =
+                        self.eval_object_method_call(&obj, &key, &evaled_args, depth)?
+                {
+                    return Ok(result);
+                }
+            }
             if let Value::Lambda(..) = obj {
                 match (method.as_str(), evaled_args.as_slice()) {
                     ("apply", _) => {
@@ -226,6 +237,16 @@ impl Evaluator {
                 "unknown method '{method}' on {}",
                 value_type_name(&obj)
             )));
+        }
+
+        // A method whose name is also a type's is stored apart from it.
+        if let Expr::Ident(name) = func_expr
+            && method_shares_type_name()
+        {
+            let key = crate::parser::method_key(name);
+            if scope.get(&key).is_some() {
+                return self.eval_call(&Expr::Ident(key), args, scope, depth);
+            }
         }
 
         // Handle built-in functions: List(), Listing(), Map()
@@ -1453,4 +1474,10 @@ fn rebind_module_this(call_scope: &mut Scope, this: &Value, captured: &ScopeMap)
     {
         call_scope.set("this", this.clone());
     }
+}
+
+/// Whether calls have to look for methods stored under a
+/// [`method_key`](crate::parser::method_key).
+pub(super) fn method_shares_type_name() -> bool {
+    crate::parser::METHOD_SHARES_TYPE_NAME.load(std::sync::atomic::Ordering::Relaxed)
 }
