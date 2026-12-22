@@ -2,11 +2,14 @@
 
 use super::*;
 
-/// Whether the class of an object declares a `local` method `name`.
-fn declares_local_method(source: &ObjectSource, name: &str) -> bool {
+/// Whether `body` is the body of a `local` method the class of an object
+/// declares. A parameter or variable of the method's name holds another one.
+fn is_local_method(source: &ObjectSource, body: &Arc<Expr>) -> bool {
     source.entries.iter().any(|entry| {
         matches!(entry, Entry::Property(p)
-            if p.is_method && *p.name == *name && has_modifier(&p.modifiers, Modifier::Local))
+            if p.is_method
+                && has_modifier(&p.modifiers, Modifier::Local)
+                && matches!(&p.value, Some(Expr::Lambda(_, own)) if Arc::ptr_eq(own, body)))
     })
 }
 
@@ -365,8 +368,7 @@ impl Evaluator {
                 // keeps it as `this` for the `local` methods it calls in turn.
                 // Other functions must not: they have their own.
                 if let Value::Object(_, Some(source)) = this
-                    && let Expr::Ident(callee) = func_expr
-                    && declares_local_method(source, callee)
+                    && is_local_method(source, &body)
                 {
                     call_scope.set("this", this.clone());
                     for name in &source.evaluated_properties {

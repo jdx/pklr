@@ -5170,3 +5170,23 @@ fn method_sharing_a_type_name_does_not_collide_with_a_quoted_name() {
     .unwrap();
     assert_eq!(pklr::eval_to_json(&path).unwrap()["r"], 1);
 }
+
+#[test]
+fn a_function_shadowing_a_local_method_keeps_its_own_scope() {
+    let value = eval(
+        r#"
+const prefix = "outer"
+const make = (x) -> (y) -> "\(prefix) \(y)"
+class C {
+  hidden prefix: String = "hidden"
+  local function f(n) = prefix
+  function run() = let (f = make.apply(0)) f.apply(1)
+  function own() = f(1)
+}
+shadowed = new C {}.run()
+own = new C { prefix = "mine" }.own()
+"#,
+    );
+    assert_eq!(value["shadowed"], "outer 1");
+    assert_eq!(value["own"], "mine");
+}
