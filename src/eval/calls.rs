@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// Whether the class of an object declares a `local` method `name`.
+fn declares_local_method(source: &ObjectSource, name: &str) -> bool {
+    source.entries.iter().any(|entry| {
+        matches!(entry, Entry::Property(p)
+            if p.is_method && *p.name == *name && has_modifier(&p.modifiers, Modifier::Local))
+    })
+}
+
 impl Evaluator {
     /// `getClass()` called without a receiver: a method of the enclosing
     /// object, `this`.
@@ -356,6 +364,23 @@ impl Evaluator {
             if let Some(this @ Value::Object(this_map, _)) = scope.get("this") {
                 for (k, v) in this_map.iter() {
                     call_scope.set(k, v.clone());
+                }
+                // A `local` method of the receiver's class reads the receiver's
+                // `hidden` members too, which are not in its member map, and
+                // keeps it as `this` for the `local` methods it calls in turn.
+                // Other functions must not: they have their own.
+                if let Value::Object(_, Some(source)) = this
+                    && let Expr::Ident(callee) = func_expr
+                    && declares_local_method(source, callee)
+                {
+                    call_scope.set("this", this.clone());
+                    for name in &source.evaluated_properties {
+                        if !this_map.contains_key(&**name)
+                            && let Some(value) = source.scope().get(&**name)
+                        {
+                            call_scope.set(name, value.clone());
+                        }
+                    }
                 }
                 rebind_module_this(&mut call_scope, this, &captured);
             }

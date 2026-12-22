@@ -5080,3 +5080,49 @@ d = L().n
         .to_json();
     assert_eq!(value["d"], 1);
 }
+
+#[test]
+fn semver_orders_pre_releases() {
+    let dir = TestTempDir::new("semver_orders_pre_releases");
+    let path = dir.path().join("main.pkl");
+    std::fs::write(
+        &path,
+        r#"
+import "pkl:semver"
+local v = (s) -> semver.Version(s)
+alpha = v.apply("1.0.0-alpha").isLessThan(v.apply("1.0.0-beta"))
+reversed = v.apply("1.0.0-beta").isLessThan(v.apply("1.0.0-alpha"))
+numeric = v.apply("1.0.0-beta.11").isGreaterThan(v.apply("1.0.0-beta.2"))
+itself = v.apply("1.0.0-rc.1").isLessThan(v.apply("1.0.0-rc.1"))
+"#,
+    )
+    .unwrap();
+    let json = pklr::eval_to_json(&path).unwrap();
+    assert_eq!(json["alpha"], true);
+    assert_eq!(json["reversed"], false);
+    assert_eq!(json["numeric"], true);
+    assert_eq!(json["itself"], false);
+}
+
+#[test]
+fn local_methods_read_the_receivers_hidden_members() {
+    let dir = TestTempDir::new("local_methods_read_the_receivers_hidden_members");
+    let path = dir.path().join("main.pkl");
+    std::fs::write(
+        &path,
+        r#"
+class P {
+  s: String?
+  hidden ids: String = s ?? "none"
+  function both(o) = helper(o)
+  local function helper(o) = List(ids, o.ids, deeper())
+  local function deeper() = ids
+}
+a = new P { s = "a" }
+r = a.both(new P { s = "b" })
+"#,
+    )
+    .unwrap();
+    let json = pklr::eval_to_json(&path).unwrap();
+    assert_eq!(json["r"], serde_json::json!(["a", "b", "a"]));
+}
