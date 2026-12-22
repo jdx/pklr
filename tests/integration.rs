@@ -1919,3 +1919,100 @@ fn missing_local_amends_target_is_an_error() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn eval_reports_resource_reads_including_missing_files_and_globs() {
+    let dir = std::env::temp_dir().join(format!("pklr_resource_reads_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    std::fs::write(dir.join("present.txt"), "a").unwrap();
+    std::fs::write(dir.join("data/one.json"), "1").unwrap();
+    let module = dir.join("main.pkl");
+    std::fs::write(
+        &module,
+        r#"
+present = read("present.txt").text
+again = read("present.txt").text
+absent = read?("absent.txt")
+many = read*("data/*.json").length
+"#,
+    )
+    .unwrap();
+
+    let (outcome, reads) = pklr::EvaluatorBuilder::new()
+        .eval_with_resource_reads(&module)
+        .unwrap();
+
+    assert_eq!(outcome.json["many"], 1);
+    // Reported as spelled: canonicalizing `dir` would not match on macOS or
+    // Windows.
+    let names: Vec<_> = reads
+        .files
+        .iter()
+        .map(|path| {
+            let path = path.strip_prefix(&dir).unwrap_or(path);
+            path.to_string_lossy().replace('\\', "/")
+        })
+        .collect();
+    assert_eq!(names, ["absent.txt", "data/one.json", "present.txt"]);
+    let (base, pattern) = reads.globs.iter().next().unwrap();
+    assert_eq!(reads.globs.len(), 1);
+    assert_eq!(pattern, "data/*.json");
+    assert_eq!(pklr::expand_glob(base, pattern).unwrap().len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resource_reads_include_every_module_path_candidate() {
+    let dir = std::env::temp_dir().join(format!("pklr_modulepath_reads_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("a")).unwrap();
+    std::fs::create_dir_all(dir.join("b")).unwrap();
+    std::fs::write(dir.join("b/data.txt"), "b").unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let module = dir.join("main.pkl");
+    std::fs::write(
+        &module,
+        r#"
+found = read("modulepath:/data.txt").text
+absent = read?("modulepath:/absent.txt")
+"#,
+    )
+    .unwrap();
+
+    let (outcome, reads) = pklr::EvaluatorBuilder::new()
+        .module_path([dir.join("a"), dir.join("b")])
+        .eval_with_resource_reads(&module)
+        .unwrap();
+
+    assert_eq!(outcome.json["found"], "b");
+    let expected =
+        ["a/absent.txt", "a/data.txt", "b/absent.txt", "b/data.txt"].map(|name| dir.join(name));
+    assert_eq!(reads.files, expected.into_iter().collect());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn resource_reads_keep_the_spelling_that_was_looked_up() {
+    let dir = std::env::temp_dir().join(format!("pklr_dotdot_reads_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("real/sub")).unwrap();
+    std::fs::write(dir.join("real/data.txt"), "through the link").unwrap();
+    let dir = dir.canonicalize().unwrap();
+    std::os::unix::fs::symlink(dir.join("real/sub"), dir.join("link")).unwrap();
+    let module = dir.join("main.pkl");
+    std::fs::write(&module, r#"found = read("modulepath:/data.txt").text"#).unwrap();
+
+    let (outcome, reads) = pklr::EvaluatorBuilder::new()
+        .module_path([dir.join("link/..")])
+        .eval_with_resource_reads(&module)
+        .unwrap();
+
+    assert_eq!(outcome.json["found"], "through the link");
+    for path in &reads.files {
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "through the link");
+    }
+    assert_eq!(reads.files, [dir.join("link/../data.txt")].into());
+    let _ = std::fs::remove_dir_all(&dir);
+}

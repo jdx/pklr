@@ -47,6 +47,8 @@ impl Evaluator {
             candidate.extend(&segments);
             // A resource is located through the resource hooks.
             let found = if resource {
+                // An earlier directory gaining the file would change the read.
+                self.record_resource_file(&candidate);
                 self.resource_is_file_io(&candidate)?
             } else {
                 self.is_file_io(&candidate)?

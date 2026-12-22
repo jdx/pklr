@@ -75,6 +75,9 @@ pub trait EvalCapabilities: Send + Sync {
         std::fs::remove_file(path).map_err(|error| crate::Error::Io(path.to_path_buf(), error))
     }
 
+    /// Extract a package archive into `destination`. Create only what the
+    /// archive holds: [`ResourceReads::incomplete`](crate::ResourceReads::incomplete)
+    /// is decided from its entries, so a link added here goes unnoticed.
     #[cfg(feature = "package-zip")]
     fn extract_zip(&mut self, bytes: Vec<u8>, destination: &Path) -> Result<()> {
         extract_zip_sync(bytes, destination)

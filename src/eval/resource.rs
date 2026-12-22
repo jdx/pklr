@@ -28,6 +28,11 @@ impl Evaluator {
         if matches!(target, Target::Unreadable) {
             return Ok(None);
         }
+        // Recorded before the lookup, so that a missing file is reported too:
+        // creating it changes what the evaluation sees.
+        if let Target::File { path, .. } = &target {
+            self.record_resource_file(path);
+        }
         let cache_key = target.cache_key();
         if let Some(value) = self.resource_cache.get(&cache_key) {
             return Ok(Some(value.clone()));
@@ -91,8 +96,10 @@ impl Evaluator {
             PackageSource::Zip(zip_url, entry) => {
                 #[cfg(feature = "package-zip")]
                 {
-                    let dir = self.extract_package_zip(&zip_url)?;
-                    self.resource_read_bytes_io(&dir.join(entry))
+                    let path = self.extract_package_zip(&zip_url)?.join(entry);
+                    // Not a file to report, but it may lead out of the package.
+                    self.read_through_package(&path);
+                    self.resource_read_bytes_io(&path)
                 }
                 #[cfg(not(feature = "package-zip"))]
                 {
@@ -211,6 +218,68 @@ impl Evaluator {
         }
     }
 
+    /// Reports `path` as looked for, under an absolute spelling. It is kept as
+    /// looked up, since cleaning `link/..` would name another file.
+    pub(super) fn record_resource_file(&mut self, path: &Path) {
+        let path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            // Not by canonicalizing `path`, which fails for a missing file.
+            self.host_absolute_path(PathBuf::from(".")).join(path)
+        };
+        if !self.read_through_package(&path) {
+            self.resource_reads.files.insert(path);
+        }
+    }
+
+    fn record_resource_glob(&mut self, base: &Path, pattern: &str) {
+        // Joined, as a `file:` glob names its directory in the pattern.
+        if !self.read_through_package(&base.join(pattern)) {
+            self.resource_reads
+                .globs
+                .insert((base.to_path_buf(), pattern.to_string()));
+        }
+    }
+
+    /// Whether `path` is written as going through an extracted package, whose
+    /// temporary directory is removed with the evaluator, so nothing under it
+    /// can be reported. The package's version pins its files, but a `..` or a
+    /// link in the package may lead elsewhere: the reads are then marked
+    /// incomplete rather than traced.
+    fn read_through_package(&mut self, path: &Path) -> bool {
+        // `starts_with` would not match `./dir/file` against `dir`, the
+        // spelling a capability with relative directories can produce.
+        #[cfg(feature = "package-zip")]
+        let undotted = |path: &Path| -> PathBuf {
+            path.components()
+                .skip_while(|part| *part == std::path::Component::CurDir)
+                .collect()
+        };
+        #[cfg(feature = "package-zip")]
+        let path = undotted(path);
+        #[cfg(feature = "package-zip")]
+        for dir in self.package_temp_dirs.clone() {
+            // A directory named `.` would prefix every path, so nothing can be
+            // told to be inside it.
+            if undotted(&dir).as_os_str().is_empty() {
+                self.resource_reads.incomplete = true;
+                continue;
+            }
+            let resolved = self.canonicalize_io(&dir).unwrap_or_else(|_| dir.clone());
+            if path.starts_with(undotted(&dir)) || path.starts_with(undotted(&resolved)) {
+                if self.linked_packages.contains(&dir)
+                    || path.components().any(|part| part.as_os_str() == "..")
+                {
+                    self.resource_reads.incomplete = true;
+                }
+                return true;
+            }
+        }
+        #[cfg(not(feature = "package-zip"))]
+        let _ = path;
+        false
+    }
+
     /// Resolve a triple-dot resource while checking each actual candidate
     /// before asking the host whether that candidate exists.
     fn resolve_resource_local_path(&mut self, module: &Path, uri: &str) -> Result<PathBuf> {
@@ -255,6 +324,7 @@ impl Evaluator {
         let root: Option<PathBuf> = None;
         let found = resolve_triple_dot(&module, triple_dot, root.as_deref(), |candidate| {
             self.check_resource_allowed(&file_uri(&absolute_clean(candidate)))?;
+            self.record_resource_file(candidate);
             self.resource_path_exists_io(candidate)
         })?;
         Ok(found.unwrap_or_else(|| module.parent().unwrap_or(Path::new(".")).join(uri)))
@@ -326,6 +396,7 @@ impl Evaluator {
                     self.check_resource_allowed(&file_uri(&absolute_clean(&base.join(pattern))))?;
                     (base, pattern.to_string(), false)
                 };
+                self.record_resource_glob(&base, &glob);
                 for path in self.resource_glob_io(&base, &glob)? {
                     let path = absolute_clean(&self.host_absolute_path(path));
                     let uri = file_uri(&path);
@@ -340,6 +411,7 @@ impl Evaluator {
                     } else {
                         relative_glob_key(&path, &base)
                     };
+                    self.record_resource_file(&path);
                     out.insert(
                         key.into(),
                         resource_value(&uri, &self.resource_read_bytes_io(&path)?),
@@ -623,5 +695,95 @@ mod tests {
             path,
             std::path::PathBuf::from(r"\\server\share\Config One.pkl")
         );
+    }
+}
+
+#[cfg(all(test, feature = "native-io", feature = "package-zip"))]
+mod package_read_tests {
+    use super::*;
+    use std::mem::ManuallyDrop;
+
+    /// Never dropped, as dropping would remove `package`: a made-up name, and
+    /// in one test the working directory.
+    fn evaluator_with_package(package: &Path) -> ManuallyDrop<Evaluator> {
+        let mut evaluator = Evaluator::new();
+        evaluator.package_temp_dirs.push(package.to_path_buf());
+        ManuallyDrop::new(evaluator)
+    }
+
+    #[test]
+    fn reads_inside_a_package_are_left_out() {
+        let package = std::env::temp_dir().join("pklr_package_reads");
+        let mut evaluator = evaluator_with_package(&package);
+
+        evaluator.record_resource_file(&package.join("inside.txt"));
+        evaluator.record_resource_glob(&package, "data/*.txt");
+
+        assert_eq!(*evaluator.resource_reads(), Default::default());
+    }
+
+    #[test]
+    fn a_package_directory_of_dot_does_not_hide_other_reads() {
+        let mut evaluator = evaluator_with_package(Path::new("."));
+        let outside = std::env::temp_dir().join("pklr_outside.txt");
+
+        evaluator.record_resource_file(&outside);
+
+        assert!(evaluator.resource_reads.files.contains(&outside));
+        assert!(evaluator.resource_reads.incomplete);
+    }
+
+    #[test]
+    fn package_reads_that_may_leave_it_are_incomplete() {
+        let package = std::env::temp_dir().join("pklr_package_escapes");
+        let read = |record: &dyn Fn(&mut Evaluator)| {
+            let mut evaluator = evaluator_with_package(&package);
+            record(&mut evaluator);
+            evaluator.resource_reads().clone()
+        };
+
+        let escapes: [&dyn Fn(&mut Evaluator); 4] = [
+            &|e| e.record_resource_file(&package.join("../read.txt")),
+            &|e| e.record_resource_glob(&package, "../*.txt"),
+            &|e| e.record_resource_glob(&package, "*/../../*.txt"),
+            // A `file:` glob names the directory in its pattern.
+            &|e| {
+                let pattern = package.join("../*.txt");
+                e.record_resource_glob(Path::new("/"), &pattern.to_string_lossy());
+            },
+        ];
+        for escape in escapes {
+            let reads = read(escape);
+            assert!(reads.incomplete);
+            assert!(reads.files.is_empty() && reads.globs.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_leading_dot_does_not_hide_a_package_read() {
+        for package in ["package", "./package"] {
+            let mut evaluator = evaluator_with_package(Path::new(package));
+
+            assert!(!evaluator.read_through_package(Path::new("./elsewhere")));
+            assert!(evaluator.read_through_package(Path::new("./package/inside.txt")));
+            assert!(evaluator.read_through_package(Path::new("package/inside.txt")));
+        }
+    }
+
+    // Making a link on Windows needs a privilege it does not grant by default.
+    #[cfg(unix)]
+    #[test]
+    fn any_read_in_a_package_holding_a_link_is_incomplete() {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        writer.add_symlink("link", "target", options).unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        let mut evaluator = Evaluator::new();
+
+        let package = evaluator.extract_package_zip_io(bytes).unwrap();
+        evaluator.record_resource_file(&package.join("link"));
+
+        assert!(evaluator.resource_reads().incomplete);
+        assert!(evaluator.resource_reads().files.is_empty());
     }
 }

@@ -50,6 +50,32 @@ pub struct EvalOutcome {
     pub env_reads: std::collections::BTreeMap<String, Option<String>>,
 }
 
+/// The files an evaluation read as resources, with `read`, `read?` and `read*`.
+///
+/// A host that caches results can treat these as inputs: the result may differ
+/// once one of `files` is created, changed or removed, or once one of `globs`
+/// matches a different set of files. Resources that are not local files
+/// (`env:`, `prop:`, HTTP and custom readers) are not listed, and neither are
+/// imported modules (see [`analyze_imports`]). Files inside an extracted
+/// package are not listed either, since the package version pins them.
+///
+/// A result with [`incomplete`](Self::incomplete) set should not be cached.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ResourceReads {
+    /// Paths looked for, including those where no file was found, such as the
+    /// earlier module path directories of a `modulepath:` read.
+    pub files: std::collections::BTreeSet<std::path::PathBuf>,
+    /// `read*` globs as (base directory, pattern), for [`expand_glob`]. A host
+    /// with its own capabilities should repeat them the way the evaluation
+    /// ran them, with [`EvalCapabilities::resource_glob`].
+    pub globs: std::collections::BTreeSet<(std::path::PathBuf, String)>,
+    /// Set when a read may have depended on files that are not listed: one
+    /// through an extracted package that uses `..`, or that is in a package
+    /// holding symbolic links.
+    pub incomplete: bool,
+}
+
 /// Evaluate a Pkl file and return its contents as JSON.
 #[cfg(feature = "native-io")]
 pub fn eval_to_json(path: &Path) -> Result<serde_json::Value> {
@@ -399,6 +425,12 @@ impl EvaluatorBuilder {
 
     /// Evaluate a Pkl file and return its JSON and environment dependencies.
     pub fn eval(self, path: &Path) -> Result<EvalOutcome> {
+        Ok(self.eval_with_cancel(path, None)?.0)
+    }
+
+    /// Like [`eval`](Self::eval), also returning the files the evaluation
+    /// read as resources.
+    pub fn eval_with_resource_reads(self, path: &Path) -> Result<(EvalOutcome, ResourceReads)> {
         self.eval_with_cancel(path, None)
     }
 
@@ -406,17 +438,19 @@ impl EvaluatorBuilder {
         self,
         path: &Path,
         cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    ) -> Result<EvalOutcome> {
+    ) -> Result<(EvalOutcome, ResourceReads)> {
         let mut evaluator = self.build();
         if let Some(cancel) = cancel {
             evaluator.set_cancel_flag(cancel);
         }
         evaluator.set_base_path(path.parent().unwrap_or(Path::new(".")));
         let json = evaluator.eval_file_json_blocking(path)?;
-        Ok(EvalOutcome {
+        let reads = evaluator.take_resource_reads();
+        let outcome = EvalOutcome {
             json,
             env_reads: evaluator.take_env_reads(),
-        })
+        };
+        Ok((outcome, reads))
     }
 
     /// [`eval_to_json`](Self::eval_to_json) on tokio's blocking thread pool.
@@ -449,7 +483,7 @@ impl EvaluatorBuilder {
         let _guard = CancelOnDrop(cancel.clone());
         let task = tokio::task::spawn_blocking(move || self.eval_with_cancel(&path, Some(cancel)));
         match task.await {
-            Ok(result) => result,
+            Ok(result) => result.map(|(outcome, _)| outcome),
             Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
             Err(error) => Err(Error::Eval(format!("evaluation task failed: {error}"))),
         }

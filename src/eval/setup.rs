@@ -61,6 +61,9 @@ impl Evaluator {
         let prefix = format!("pklr-pkg-{}", self.package_dirs.len());
         let dir = self.capabilities.temp_dir(&prefix)?;
         self.package_temp_dirs.push(dir.clone());
+        if may_hold_links(&bytes) {
+            self.linked_packages.insert(dir.clone());
+        }
         self.capabilities.extract_zip(bytes, &dir)?;
         Ok(dir)
     }
@@ -172,6 +175,7 @@ impl Evaluator {
             module_arg_members: HashMap::default(),
             module_arg_used: false,
             env_reads: BTreeMap::new(),
+            resource_reads: Default::default(),
             scoped_imports_in_flight: HashSet::default(),
             capabilities: Box::new(capabilities),
             cancel: None,
@@ -179,6 +183,8 @@ impl Evaluator {
             package_dirs: HashMap::default(),
             #[cfg(feature = "package-zip")]
             package_temp_dirs: Vec::new(),
+            #[cfg(feature = "package-zip")]
+            linked_packages: HashSet::default(),
             package_checksums: HashMap::default(),
             #[cfg(feature = "package-zip")]
             verified_packages: HashMap::default(),
@@ -384,6 +390,17 @@ impl Evaluator {
         &self.env_reads
     }
 
+    /// Files that `read`, `read?` and `read*` looked for during the latest
+    /// file or source evaluation.
+    pub fn resource_reads(&self) -> &crate::ResourceReads {
+        &self.resource_reads
+    }
+
+    #[cfg(feature = "native-io")]
+    pub(crate) fn take_resource_reads(&mut self) -> crate::ResourceReads {
+        std::mem::take(&mut self.resource_reads)
+    }
+
     #[cfg(feature = "native-io")]
     pub(crate) fn take_env_reads(&mut self) -> BTreeMap<String, Option<String>> {
         std::mem::take(&mut self.env_reads)
@@ -398,6 +415,7 @@ impl Evaluator {
         self.refs = reference::RefState::default();
         self.prune_lambda_guards();
         self.env_reads.clear();
+        self.resource_reads = Default::default();
         self.import_cache.clear();
         self.imports_in_flight.clear();
         self.placeholder_reads = 0;
@@ -548,4 +566,18 @@ impl Drop for Evaluator {
         // large stack to free.
         crate::value::clear_compound_keys();
     }
+}
+
+/// Whether a package archive holds a symbolic link, assuming it may when the
+/// archive cannot be listed.
+#[cfg(feature = "package-zip")]
+fn may_hold_links(bytes: &[u8]) -> bool {
+    let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(bytes)) else {
+        return true;
+    };
+    (0..archive.len()).any(|index| {
+        archive
+            .by_index_raw(index)
+            .map_or(true, |file| file.is_symlink())
+    })
 }
