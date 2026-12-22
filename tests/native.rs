@@ -1806,6 +1806,8 @@ fn triple_dot_reads_through_a_link_out_of_a_package_do_not_walk_up_from_inside_i
     assert_eq!(found, "bounded");
 }
 
+// Making a link on Windows needs a privilege it does not grant by default.
+#[cfg(all(unix, feature = "package-zip"))]
 #[test]
 fn package_uri_resource_reads_that_may_leave_the_package_are_incomplete() {
     let dir = std::env::temp_dir().join(format!(

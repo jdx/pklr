@@ -247,6 +247,13 @@ impl Evaluator {
     /// link in the package may lead elsewhere: the reads are then marked
     /// incomplete rather than traced.
     fn read_through_package(&mut self, path: &Path) -> bool {
+        // `starts_with` would not match `./dir/file` against `dir`, the
+        // spelling a capability with relative directories can produce.
+        #[cfg(feature = "package-zip")]
+        let path: PathBuf = path
+            .components()
+            .skip_while(|part| *part == std::path::Component::CurDir)
+            .collect();
         #[cfg(feature = "package-zip")]
         for dir in self.package_temp_dirs.clone() {
             let resolved = self.canonicalize_io(&dir).unwrap_or_else(|_| dir.clone());
@@ -732,6 +739,17 @@ mod package_read_tests {
         }
     }
 
+    #[test]
+    fn a_leading_dot_does_not_hide_a_package_read() {
+        let mut evaluator = evaluator_with_package(Path::new("package"));
+
+        assert!(!evaluator.read_through_package(Path::new("./elsewhere")));
+        assert!(evaluator.read_through_package(Path::new("./package/inside.txt")));
+        evaluator.package_temp_dirs.clear();
+    }
+
+    // Making a link on Windows needs a privilege it does not grant by default.
+    #[cfg(unix)]
     #[test]
     fn any_read_in_a_package_holding_a_link_is_incomplete() {
         let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
