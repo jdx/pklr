@@ -701,11 +701,14 @@ mod tests {
 #[cfg(all(test, feature = "native-io", feature = "package-zip"))]
 mod package_read_tests {
     use super::*;
+    use std::mem::ManuallyDrop;
 
-    fn evaluator_with_package(package: &Path) -> Evaluator {
+    /// Never dropped, as dropping would remove `package`: a made-up name, and
+    /// in one test the working directory.
+    fn evaluator_with_package(package: &Path) -> ManuallyDrop<Evaluator> {
         let mut evaluator = Evaluator::new();
         evaluator.package_temp_dirs.push(package.to_path_buf());
-        evaluator
+        ManuallyDrop::new(evaluator)
     }
 
     #[test]
@@ -717,8 +720,6 @@ mod package_read_tests {
         evaluator.record_resource_glob(&package, "data/*.txt");
 
         assert_eq!(*evaluator.resource_reads(), Default::default());
-        // Dropping would remove the directory, which was never made.
-        evaluator.package_temp_dirs.clear();
     }
 
     #[test]
@@ -730,7 +731,6 @@ mod package_read_tests {
 
         assert!(evaluator.resource_reads.files.contains(&outside));
         assert!(evaluator.resource_reads.incomplete);
-        evaluator.package_temp_dirs.clear();
     }
 
     #[test]
@@ -739,7 +739,6 @@ mod package_read_tests {
         let read = |record: &dyn Fn(&mut Evaluator)| {
             let mut evaluator = evaluator_with_package(&package);
             record(&mut evaluator);
-            evaluator.package_temp_dirs.clear();
             evaluator.resource_reads().clone()
         };
 
@@ -768,7 +767,6 @@ mod package_read_tests {
             assert!(!evaluator.read_through_package(Path::new("./elsewhere")));
             assert!(evaluator.read_through_package(Path::new("./package/inside.txt")));
             assert!(evaluator.read_through_package(Path::new("package/inside.txt")));
-            evaluator.package_temp_dirs.clear();
         }
     }
 
