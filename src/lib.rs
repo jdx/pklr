@@ -67,8 +67,8 @@ pub struct ResourceReads {
     /// earlier module path directories of a `modulepath:` read.
     pub files: std::collections::BTreeSet<std::path::PathBuf>,
     /// `read*` globs as (base directory, pattern), for [`expand_glob`]. A host
-    /// with its own capabilities should use [`expand_glob_with`] over the file
-    /// system the evaluation saw.
+    /// with its own capabilities should repeat them the way the evaluation
+    /// ran them, with [`EvalCapabilities::resource_glob`].
     pub globs: std::collections::BTreeSet<(std::path::PathBuf, String)>,
     /// Set when a read may have depended on files that are not listed: one
     /// through an extracted package that uses `..`, or that is in a package
