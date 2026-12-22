@@ -239,6 +239,7 @@ pub struct Evaluator {
     module_arg_used: bool,
     /// Environment variables read during evaluation (name → observed value).
     env_reads: BTreeMap<String, Option<String>>,
+    resource_reads: crate::ResourceReads,
     /// Local files currently being evaluated with inherited scope.
     scoped_imports_in_flight: HashSet<PathBuf>,
     /// Host-provided IO for files, environment, HTTP, packages, and globs.

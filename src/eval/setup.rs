@@ -172,6 +172,7 @@ impl Evaluator {
             module_arg_members: HashMap::default(),
             module_arg_used: false,
             env_reads: BTreeMap::new(),
+            resource_reads: Default::default(),
             scoped_imports_in_flight: HashSet::default(),
             capabilities: Box::new(capabilities),
             cancel: None,
@@ -384,6 +385,17 @@ impl Evaluator {
         &self.env_reads
     }
 
+    /// Files that `read`, `read?` and `read*` looked for during the latest
+    /// file or source evaluation.
+    pub fn resource_reads(&self) -> &crate::ResourceReads {
+        &self.resource_reads
+    }
+
+    #[cfg(feature = "native-io")]
+    pub(crate) fn take_resource_reads(&mut self) -> crate::ResourceReads {
+        std::mem::take(&mut self.resource_reads)
+    }
+
     #[cfg(feature = "native-io")]
     pub(crate) fn take_env_reads(&mut self) -> BTreeMap<String, Option<String>> {
         std::mem::take(&mut self.env_reads)
@@ -398,6 +410,7 @@ impl Evaluator {
         self.refs = reference::RefState::default();
         self.prune_lambda_guards();
         self.env_reads.clear();
+        self.resource_reads = Default::default();
         self.import_cache.clear();
         self.imports_in_flight.clear();
         self.placeholder_reads = 0;

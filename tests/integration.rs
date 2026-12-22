@@ -1919,3 +1919,44 @@ fn missing_local_amends_target_is_an_error() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn eval_reports_resource_reads_including_missing_files_and_globs() {
+    let dir = std::env::temp_dir().join(format!("pklr_resource_reads_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    std::fs::write(dir.join("present.txt"), "a").unwrap();
+    std::fs::write(dir.join("data/one.json"), "1").unwrap();
+    let module = dir.join("main.pkl");
+    std::fs::write(
+        &module,
+        r#"
+present = read("present.txt").text
+again = read("present.txt").text
+absent = read?("absent.txt")
+many = read*("data/*.json").length
+"#,
+    )
+    .unwrap();
+
+    let (outcome, reads) = pklr::EvaluatorBuilder::new()
+        .eval_with_resource_reads(&module)
+        .unwrap();
+
+    assert_eq!(outcome.json["many"], 1);
+    let dir = dir.canonicalize().unwrap();
+    let names: Vec<_> = reads
+        .files
+        .iter()
+        .map(|path| {
+            let path = path.strip_prefix(&dir).unwrap_or(path);
+            path.to_string_lossy().replace('\\', "/")
+        })
+        .collect();
+    assert_eq!(names, ["absent.txt", "data/one.json", "present.txt"]);
+    let (base, pattern) = reads.globs.iter().next().unwrap();
+    assert_eq!(reads.globs.len(), 1);
+    assert_eq!(pattern, "data/*.json");
+    assert_eq!(pklr::expand_glob(base, pattern).unwrap().len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}

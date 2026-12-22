@@ -28,6 +28,11 @@ impl Evaluator {
         if matches!(target, Target::Unreadable) {
             return Ok(None);
         }
+        // Recorded before the lookup, so that a missing file is reported too:
+        // creating it changes what the evaluation sees.
+        if let Target::File { path, .. } = &target {
+            self.resource_reads.files.insert(path.clone());
+        }
         let cache_key = target.cache_key();
         if let Some(value) = self.resource_cache.get(&cache_key) {
             return Ok(Some(value.clone()));
@@ -255,6 +260,7 @@ impl Evaluator {
         let root: Option<PathBuf> = None;
         let found = resolve_triple_dot(&module, triple_dot, root.as_deref(), |candidate| {
             self.check_resource_allowed(&file_uri(&absolute_clean(candidate)))?;
+            self.resource_reads.files.insert(absolute_clean(candidate));
             self.resource_path_exists_io(candidate)
         })?;
         Ok(found.unwrap_or_else(|| module.parent().unwrap_or(Path::new(".")).join(uri)))
@@ -326,6 +332,9 @@ impl Evaluator {
                     self.check_resource_allowed(&file_uri(&absolute_clean(&base.join(pattern))))?;
                     (base, pattern.to_string(), false)
                 };
+                self.resource_reads
+                    .globs
+                    .insert((base.clone(), glob.clone()));
                 for path in self.resource_glob_io(&base, &glob)? {
                     let path = absolute_clean(&self.host_absolute_path(path));
                     let uri = file_uri(&path);
@@ -340,6 +349,7 @@ impl Evaluator {
                     } else {
                         relative_glob_key(&path, &base)
                     };
+                    self.resource_reads.files.insert(path.clone());
                     out.insert(
                         key.into(),
                         resource_value(&uri, &self.resource_read_bytes_io(&path)?),
