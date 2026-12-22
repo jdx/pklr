@@ -96,8 +96,10 @@ impl Evaluator {
             PackageSource::Zip(zip_url, entry) => {
                 #[cfg(feature = "package-zip")]
                 {
-                    let dir = self.extract_package_zip(&zip_url)?;
-                    self.resource_read_bytes_io(&dir.join(entry))
+                    let path = self.extract_package_zip(&zip_url)?.join(entry);
+                    // Not a file to report, but it may lead out of the package.
+                    self.read_through_package(&path);
+                    self.resource_read_bytes_io(&path)
                 }
                 #[cfg(not(feature = "package-zip"))]
                 {

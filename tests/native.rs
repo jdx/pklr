@@ -1805,3 +1805,39 @@ fn triple_dot_reads_through_a_link_out_of_a_package_do_not_walk_up_from_inside_i
     );
     assert_eq!(found, "bounded");
 }
+
+#[test]
+fn package_uri_resource_reads_that_may_leave_the_package_are_incomplete() {
+    let dir = std::env::temp_dir().join(format!(
+        "pklr_test_native_package_reads_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("main.pkl");
+
+    let linked = {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        writer.start_file("data.txt", options).unwrap();
+        writer.add_symlink("link", "data.txt", options).unwrap();
+        writer.finish().unwrap().into_inner()
+    };
+    for (zip, incomplete) in [(package_zip("data.txt", "hi"), false), (linked, true)] {
+        std::fs::write(
+            &path,
+            "a = read(\"package://example.com/pkg@1.0.0#/data.txt\").text\n",
+        )
+        .unwrap();
+        let (_, reads) = pklr::EvaluatorBuilder::new()
+            .package_cache_dir(dir.join("cache"))
+            .offline(true)
+            .preload_package("https://example.com/pkg@1.0.0.zip", "zip", zip)
+            .eval_with_resource_reads(&path)
+            .unwrap();
+        assert_eq!(reads.incomplete, incomplete);
+        assert!(reads.files.is_empty());
+        let _ = std::fs::remove_dir_all(dir.join("cache"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
