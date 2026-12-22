@@ -2013,6 +2013,6 @@ fn resource_reads_keep_the_spelling_that_was_looked_up() {
     for path in &reads.files {
         assert_eq!(std::fs::read_to_string(path).unwrap(), "through the link");
     }
-    assert_eq!(reads.files.len(), 1);
+    assert_eq!(reads.files, [dir.join("link/../data.txt")].into());
     let _ = std::fs::remove_dir_all(&dir);
 }
