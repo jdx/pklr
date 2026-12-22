@@ -259,6 +259,12 @@ impl Evaluator {
         let path = undotted(path);
         #[cfg(feature = "package-zip")]
         for dir in self.package_temp_dirs.clone() {
+            // A directory named `.` would prefix every path, so nothing can be
+            // told to be inside it.
+            if undotted(&dir).as_os_str().is_empty() {
+                self.resource_reads.incomplete = true;
+                continue;
+            }
             let resolved = self.canonicalize_io(&dir).unwrap_or_else(|_| dir.clone());
             if path.starts_with(undotted(&dir)) || path.starts_with(undotted(&resolved)) {
                 if self.linked_packages.contains(&dir)
@@ -712,6 +718,18 @@ mod package_read_tests {
 
         assert_eq!(*evaluator.resource_reads(), Default::default());
         // Dropping would remove the directory, which was never made.
+        evaluator.package_temp_dirs.clear();
+    }
+
+    #[test]
+    fn a_package_directory_of_dot_does_not_hide_other_reads() {
+        let mut evaluator = evaluator_with_package(Path::new("."));
+        let outside = std::env::temp_dir().join("pklr_outside.txt");
+
+        evaluator.record_resource_file(&outside);
+
+        assert!(evaluator.resource_reads.files.contains(&outside));
+        assert!(evaluator.resource_reads.incomplete);
         evaluator.package_temp_dirs.clear();
     }
 
