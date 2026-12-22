@@ -5190,3 +5190,20 @@ own = new C { prefix = "mine" }.own()
     assert_eq!(value["shadowed"], "outer 1");
     assert_eq!(value["own"], "mine");
 }
+
+#[test]
+fn a_local_method_naming_a_type_alias_reads_hidden_members() {
+    let value = eval(
+        r#"
+class C {
+  hidden h: String = "default"
+  local function f(n: Int): T = h
+  local function g(): T = h
+  function run() = f(1) + g()
+}
+typealias T = String
+a = new C { h = "mine" }.run()
+"#,
+    );
+    assert_eq!(value["a"], "minemine");
+}
