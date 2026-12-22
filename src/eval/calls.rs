@@ -2,14 +2,6 @@
 
 use super::*;
 
-/// Whether the class of an object declares a method `name`.
-fn declares_method(source: &ObjectSource, name: &str) -> bool {
-    source
-        .entries
-        .iter()
-        .any(|entry| matches!(entry, Entry::Property(p) if p.is_method && &*p.name == name))
-}
-
 /// Whether a function is a `local` method the class of an object declares. A
 /// parameter or variable of the method's name holds another one. Functions are
 /// told apart by their parameter lists: each declaration has its own, while a
@@ -258,9 +250,9 @@ impl Evaluator {
         // A method whose name is also a type's is stored apart from it.
         if let Expr::Ident(name) = func_expr
             && method_shares_type_name()
-            // A method of the object's own class is nearer than a module's.
-            && !matches!(scope.get("this"), Some(Value::Object(_, Some(source)))
-                if declares_method(source, name))
+            // The plain name holds the type, so a function under it is a
+            // nearer method, of an enclosing class.
+            && !matches!(scope.get(name), Some(Value::Lambda(..)))
         {
             let key = crate::parser::method_key(name);
             if scope.get(&key).is_some() {

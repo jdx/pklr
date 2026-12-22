@@ -689,12 +689,15 @@ impl Evaluator {
         let requested_fields = requested_fields.map(|mut fields| {
             // A request for `name` includes the method stored apart from the
             // type of that name.
-            if super::calls::method_shares_type_name() {
-                for entry in module.body.iter() {
-                    if let Entry::Property(prop) = entry
-                        && prop.is_method
-                        && fields.contains(crate::parser::method_name(&prop.name))
-                    {
+            // An override of a base's method is only moved under its key once
+            // the base has been evaluated, so ask for both of its names.
+            for entry in module.body.iter() {
+                if let Entry::Property(prop) = entry
+                    && prop.is_method
+                {
+                    let name = crate::parser::method_name(&prop.name);
+                    if fields.contains(name) {
+                        fields.insert(crate::parser::method_key(name).into());
                         fields.insert(prop.name.clone());
                     }
                 }

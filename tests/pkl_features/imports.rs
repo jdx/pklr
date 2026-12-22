@@ -5260,3 +5260,49 @@ fn a_method_sharing_a_type_name_is_inherited_and_overridden_across_modules() {
     assert_eq!(overridden["s"], 2);
     assert_eq!(value("narrow.pkl")["r"], 1);
 }
+
+#[test]
+fn a_class_method_is_nearer_than_a_module_method_from_a_nested_object() {
+    let value = eval(
+        r#"
+class V {}
+function V() = 1
+class C {
+  function V() = 2
+  function run() = new Dynamic { x = V() }
+  p = new Dynamic { y = new Dynamic { z = V() } }
+  q = V()
+}
+a = new C {}.run().x
+b = new C {}.p.y.z
+c = new C {}.q
+d = new Dynamic { x = V() }.x
+"#,
+    );
+    assert_eq!(value["a"], 2);
+    assert_eq!(value["b"], 2);
+    assert_eq!(value["c"], 2);
+    assert_eq!(value["d"], 1);
+}
+
+#[test]
+fn a_narrowed_import_keeps_an_override_of_a_method_sharing_a_type_name() {
+    let dir = TestTempDir::new("shared_method_narrowed_override");
+    std::fs::write(
+        dir.path().join("base.pkl"),
+        "open module base\nclass V {}\nfunction V() = 1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("over.pkl"),
+        "extends \"base.pkl\"\nfunction V() = two()\nfunction two() = 2\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("main.pkl"),
+        "import \"over.pkl\" as over\nr = over.V()\n",
+    )
+    .unwrap();
+    let value = pklr::eval_to_json(&dir.path().join("main.pkl")).unwrap();
+    assert_eq!(value["r"], 2);
+}
