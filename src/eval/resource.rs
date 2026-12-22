@@ -226,29 +226,62 @@ impl Evaluator {
             // Not by canonicalizing `path`, which fails for a missing file.
             self.host_absolute_path(PathBuf::from(".")).join(path)
         };
-        // Kept as looked up: cleaning `link/..` would name another file.
-        if !self.in_extracted_package(&path) {
-            self.resource_reads.files.insert(path);
+        if self.in_extracted_package(&path) {
+            return;
         }
+        // Kept as looked up, as cleaning `link/..` would name another file,
+        // unless that spelling runs through a package's temporary directory.
+        let path = if self.spelled_in_package(&path) {
+            self.resolve_as_far_as_exists(&path)
+        } else {
+            path
+        };
+        self.resource_reads.files.insert(path);
+    }
+
+    /// Whether `path` is written as going through a package's temporary
+    /// directory, wherever it leads.
+    fn spelled_in_package(&self, path: &Path) -> bool {
+        #[cfg(feature = "package-zip")]
+        return self.package_dirs.values().any(|dir| path.starts_with(dir));
+        #[cfg(not(feature = "package-zip"))]
+        {
+            let _ = path;
+            false
+        }
+    }
+
+    /// `path` with links and `..` resolved as the file system would, as far
+    /// as it exists.
+    #[cfg_attr(not(feature = "package-zip"), allow(dead_code))]
+    fn resolve_as_far_as_exists(&mut self, path: &Path) -> PathBuf {
+        for ancestor in path.ancestors() {
+            if let Ok(found) = self.canonicalize_io(ancestor) {
+                let rest = path.strip_prefix(ancestor).unwrap_or(Path::new(""));
+                return absolute_clean(&found.join(rest));
+            }
+        }
+        absolute_clean(path)
     }
 
     /// Reports a `read*` glob. One that starts inside an extracted package is
     /// reported only if it searches outside, from the directory it reaches.
     fn record_resource_glob(&mut self, base: &Path, pattern: &str) -> Result<()> {
-        if !self.in_extracted_package(base) {
+        if !self.spelled_in_package(base) && !self.in_extracted_package(base) {
             self.resource_reads
                 .globs
                 .insert((base.to_path_buf(), pattern.to_string()));
             return Ok(());
         }
         let (prefix, parts) = split_glob_pattern(pattern)?;
+        // Resolved, since the package directory will not be there later to
+        // climb out of, or to hold the link that led out.
         if parts.is_empty() {
-            self.record_resource_file(&absolute_clean(&base.join(pattern)));
+            let file = self.resolve_as_far_as_exists(&base.join(pattern));
+            self.record_resource_file(&file);
             return Ok(());
         }
-        // Cleaned, since the package directory will not be there to climb
-        // out of.
-        let start = absolute_clean(&base.join(prefix));
+        let start = self.resolve_as_far_as_exists(&base.join(prefix));
         if !self.in_extracted_package(&start) {
             let rest: Vec<&str> = parts.iter().map(|(part, _)| *part).collect();
             self.resource_reads.globs.insert((start, rest.join("/")));
@@ -259,7 +292,10 @@ impl Evaluator {
     fn in_extracted_package(&mut self, path: &Path) -> bool {
         #[cfg(feature = "package-zip")]
         {
-            let path = absolute_clean(path);
+            if self.package_dirs.is_empty() {
+                return false;
+            }
+            let path = self.resolve_as_far_as_exists(path);
             let dirs: Vec<PathBuf> = self.package_dirs.values().cloned().collect();
             dirs.iter().any(|dir| {
                 path.starts_with(dir)
@@ -699,7 +735,8 @@ mod package_read_tests {
 
     #[test]
     fn package_reads_report_only_what_lies_outside_the_package() {
-        let root = absolute_clean(&std::env::temp_dir().join("pklr_package_reads"));
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let root = temp.join("pklr_package_reads");
         let package = root.join("package");
         let mut evaluator = Evaluator::new();
         evaluator
@@ -725,5 +762,43 @@ mod package_read_tests {
             [(root.join("shared"), "*.txt".to_string())].into()
         );
         assert_eq!(reads.files, [root.join("literal.txt")].into());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn package_links_are_followed_before_climbing_out() {
+        let root = std::env::temp_dir().join(format!("pklr_package_links_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("package")).unwrap();
+        std::fs::create_dir_all(root.join("outside/dir")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let package = root.join("package");
+        std::os::unix::fs::symlink(root.join("outside/dir"), package.join("link")).unwrap();
+        let mut evaluator = Evaluator::new();
+        evaluator
+            .package_dirs
+            .insert("package.zip".into(), package.clone());
+
+        let linked = package.join("link");
+        evaluator.record_resource_glob(&linked, "../*.txt").unwrap();
+        evaluator
+            .record_resource_glob(&linked, "../literal.txt")
+            .unwrap();
+        evaluator.record_resource_file(&linked.join("../read.txt"));
+
+        let reads = evaluator.resource_reads();
+        assert_eq!(
+            reads.globs,
+            [(root.join("outside"), "*.txt".to_string())].into()
+        );
+        assert_eq!(
+            reads.files,
+            [
+                root.join("outside/literal.txt"),
+                root.join("outside/read.txt")
+            ]
+            .into()
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
