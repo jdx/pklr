@@ -9,6 +9,7 @@ impl<'a> Parser<'a> {
             tokens,
             source,
             name,
+            embedded: false,
             pos: 0,
             import_exprs: Vec::new(),
             prev_end: first.map_or(0, |t| t.offset),

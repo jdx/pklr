@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// Whether the class of an object declares a method `name`.
+fn declares_method(source: &ObjectSource, name: &str) -> bool {
+    source
+        .entries
+        .iter()
+        .any(|entry| matches!(entry, Entry::Property(p) if p.is_method && &*p.name == name))
+}
+
 /// Whether a function is a `local` method the class of an object declares. A
 /// parameter or variable of the method's name holds another one. Functions are
 /// told apart by their parameter lists: each declaration has its own, while a
@@ -250,6 +258,9 @@ impl Evaluator {
         // A method whose name is also a type's is stored apart from it.
         if let Expr::Ident(name) = func_expr
             && method_shares_type_name()
+            // A method of the object's own class is nearer than a module's.
+            && !matches!(scope.get("this"), Some(Value::Object(_, Some(source)))
+                if declares_method(source, name))
         {
             let key = crate::parser::method_key(name);
             if scope.get(&key).is_some() {
@@ -1092,6 +1103,11 @@ impl Evaluator {
         let Some(Value::Object(map, source)) = scope.get("super") else {
             return Ok(None);
         };
+        // A base module's method may be stored apart from a type of its name.
+        let key = method_shares_type_name()
+            .then(|| crate::parser::method_key(method))
+            .filter(|key| map.contains_key(key.as_str()));
+        let method = key.as_deref().unwrap_or(method);
         let function = match source {
             Some(source) => {
                 let declared = source.entries.iter().any(|entry| {
@@ -1124,7 +1140,8 @@ impl Evaluator {
                             return Ok(None);
                         };
                         return Err(Error::Eval(format!(
-                            "Cannot find method `{method}` in module `{module}`."
+                            "Cannot find method `{}` in module `{module}`.",
+                            crate::parser::method_name(method)
                         )));
                     }
                 }

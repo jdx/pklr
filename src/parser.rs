@@ -53,6 +53,19 @@ pub(crate) fn parse_named_declarations(
     Ok((module, std::mem::take(&mut p.declarations).into()))
 }
 
+/// [`parse_named_declarations`] for one of Apple's modules embedded here,
+/// whose `minPklVersion` names the release it is copied from.
+pub(crate) fn parse_embedded(
+    tokens: &[Token],
+    source: &str,
+    name: &str,
+) -> Result<(Module, std::sync::Arc<Vec<Declaration>>)> {
+    let mut p = Parser::new(tokens, source, name);
+    p.embedded = true;
+    let module = p.parse_module()?;
+    Ok((module, std::mem::take(&mut p.declarations).into()))
+}
+
 pub fn parse_expr_tokens(tokens: &[Token], source: &str, name: &str) -> Result<Expr> {
     let mut p = Parser::new(tokens, source, name);
     let expr = p.parse_expr()?;
@@ -93,8 +106,8 @@ pub(crate) static BARE_GET_CLASS: std::sync::atomic::AtomicBool =
 pub(crate) static METHOD_SHARES_TYPE_NAME: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// What [`method_key`] adds to a name. Source cannot spell it: a NUL is not part
-/// of any identifier, quoted or not.
+/// What [`method_key`] adds to a name. Source cannot spell it: the lexer refuses
+/// a NUL in an identifier.
 const METHOD_KEY_SUFFIX: &str = "\0()";
 
 /// The member name of the method `name` when its module also declares a type
@@ -192,6 +205,8 @@ struct Parser<'a> {
     tokens: &'a [Token],
     source: &'a str,
     name: &'a str,
+    /// See [`parse_embedded`].
+    embedded: bool,
     pos: usize,
     /// URIs of `import(...)` expressions parsed in this module.
     import_exprs: Vec<String>,

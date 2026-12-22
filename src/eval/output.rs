@@ -397,7 +397,8 @@ impl Evaluator {
             source
         };
         let tokens = lexer::lex_named(source, key)?;
-        let module = self.parse_registered(&tokens, source, key)?;
+        let parsed = crate::parser::parse_embedded(&tokens, source, key)?;
+        let module = self.register_declarations(parsed);
         let value = self.eval_module_with_scope(&module, Path::new(key), depth + 1, None, None)?;
         self.builtin_classes.insert(key, value.clone());
         Ok(value)

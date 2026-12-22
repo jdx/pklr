@@ -76,7 +76,14 @@ impl Evaluator {
         source: &str,
         name: &str,
     ) -> Result<Module> {
-        let (module, declarations) = parser::parse_named_declarations(tokens, source, name)?;
+        let parsed = parser::parse_named_declarations(tokens, source, name)?;
+        Ok(self.register_declarations(parsed))
+    }
+
+    pub(super) fn register_declarations(
+        &mut self,
+        (module, declarations): (Module, Arc<Vec<parser::Declaration>>),
+    ) -> Module {
         if !declarations.is_empty() {
             if self.parsed_declarations.len() >= 64 {
                 self.parsed_declarations
@@ -87,7 +94,7 @@ impl Evaluator {
                 (Arc::downgrade(&module.body), declarations),
             );
         }
-        Ok(module)
+        module
     }
 
     /// The annotations of the module's classes and type aliases as entries
@@ -888,6 +895,25 @@ impl Evaluator {
             self.inherit_module_property_types(&module.body, &late_inherited_properties, &mut scope)
         });
         let body = typed_body.as_ref().unwrap_or(&module.body);
+        // An override of a base's method that is stored apart from a type of
+        // its name is stored there too.
+        let keyed_body: Option<Body> =
+            (module.extends.is_some() && super::calls::method_shares_type_name()).then(|| {
+                let mut entries = body.to_vec();
+                for entry in &mut entries {
+                    if let Entry::Property(prop) = entry
+                        && prop.is_method
+                        && !has_modifier(&prop.modifiers, Modifier::Local)
+                    {
+                        let key = crate::parser::method_key(&prop.name);
+                        if base_obj.contains_key(key.as_str()) {
+                            Arc::make_mut(prop).name = key.into();
+                        }
+                    }
+                }
+                entries.into()
+            });
+        let body = keyed_body.as_ref().unwrap_or(body);
         // These annotations were reconstructed from the amended module, not
         // written in this body. They guide `new` and body evaluation above.
         // A failed check remains attached to its member rather than eagerly
@@ -1344,7 +1370,7 @@ impl Evaluator {
             out.retain(|_, v| !matches!(v, Value::Lambda(..)));
         }
         if let Some(fields) = &requested_output_fields {
-            out.retain(|name, _| fields.contains(&**name));
+            out.retain(|name, _| fields.contains(crate::parser::method_name(name)));
         }
         // If the module declares any `@Deprecated` properties, attach a
         // minimal ObjectSource carrying just the deprecation map so field

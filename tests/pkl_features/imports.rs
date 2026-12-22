@@ -5207,3 +5207,56 @@ a = new C { h = "mine" }.run()
     );
     assert_eq!(value["a"], "minemine");
 }
+
+#[test]
+fn a_class_method_is_nearer_than_a_module_method_sharing_a_type_name() {
+    let value = eval(
+        r#"
+class V {}
+function V() = 1
+open class B {
+  function V() = 2
+}
+class C extends B {
+  function run() = V()
+}
+r = new C {}.run()
+s = V()
+"#,
+    );
+    assert_eq!(value["r"], 2);
+    assert_eq!(value["s"], 1);
+}
+
+#[test]
+fn a_method_sharing_a_type_name_is_inherited_and_overridden_across_modules() {
+    let dir = TestTempDir::new("shared_method_inheritance");
+    std::fs::write(
+        dir.path().join("base.pkl"),
+        "open module base\nclass V {}\nfunction V() = 1\nfunction call() = V()\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("child.pkl"), "extends \"base.pkl\"\n").unwrap();
+    std::fs::write(
+        dir.path().join("super.pkl"),
+        "extends \"base.pkl\"\nr = super.V()\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("override.pkl"),
+        "extends \"base.pkl\"\nfunction V() = 2\nr = V()\ns = call()\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("narrow.pkl"),
+        "import \"child.pkl\" as child\nr = child.V()\n",
+    )
+    .unwrap();
+
+    let value = |file: &str| pklr::eval_to_json(&dir.path().join(file)).unwrap();
+    assert_eq!(value("super.pkl")["r"], 1);
+    let overridden = value("override.pkl");
+    assert_eq!(overridden["r"], 2);
+    assert_eq!(overridden["s"], 2);
+    assert_eq!(value("narrow.pkl")["r"], 1);
+}

@@ -355,6 +355,10 @@ impl<'a> Lexer<'a> {
         if ident.is_empty() {
             return Err(self.lex_error_at(start, "Empty quoted identifier."));
         }
+        // The evaluator builds member names that no source can spell with one.
+        if ident.contains('\0') {
+            return Err(self.lex_error_at(start, "Quoted identifier contains a NUL character."));
+        }
         Ok(TokenKind::Ident(ident))
     }
 
