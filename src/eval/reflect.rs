@@ -919,8 +919,16 @@ impl Evaluator {
         if scope.type_namespace.as_deref() == Some(namespace)
             && let Some(module @ Value::Object(props, _)) = scope.get("module")
         {
+            // What the module declares itself, unlike what it inherits, comes
+            // before the members of an object that reads it.
+            let declared: HashSet<&str> =
+                parsed.body.iter().filter_map(module_member_name).collect();
             for (name, value) in props.iter() {
-                module_scope.set(name, value.clone());
+                if declared.contains(&**name) {
+                    module_scope.declare(name, value.clone());
+                } else {
+                    module_scope.set(name, value.clone());
+                }
             }
             module_scope.set("this", module.clone());
         }

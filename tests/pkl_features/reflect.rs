@@ -591,3 +591,32 @@ fn a_reflected_default_reads_the_members_of_its_module() {
     );
     assert_eq!(json, json!({"y": 2, "z": 3, "o": {"r": 3}, "r": 3, "q": 3}));
 }
+
+#[test]
+fn a_reflected_default_equals_the_property_when_a_predicate_reads_the_module() {
+    let list = "base = new Listing { new Listing { 1; 2 } }\nz = (base) { [[length == 9]] = 0 }\nr = D(z)\n";
+    let json = eval_reflecting_defaults(&format!("length = 9\n{list}"));
+    assert_eq!(json["z"], json!([0]));
+    assert_eq!(json["r"], json!([0]));
+
+    // An inherited `length` does not come before that of the element.
+    let temp = TestTempDir::new("pklr_reflect_inherited");
+    std::fs::write(
+        temp.path().join("base.pkl"),
+        "open module base\nlength = 9\n",
+    )
+    .unwrap();
+    let path = temp.path().join("test.pkl");
+    let list = list.replace(
+        "D(z)",
+        "reflect.Module(module).moduleClass.properties[\"z\"].defaultValue",
+    );
+    std::fs::write(
+        &path,
+        format!("extends \"base.pkl\"\nimport \"pkl:reflect\"\n{list}"),
+    )
+    .unwrap();
+    let json = pklr::eval_to_json(&path).unwrap();
+    assert_eq!(json["z"], json!([[1, 2]]));
+    assert_eq!(json["r"], json!([[1, 2]]));
+}
