@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [8.0.0](https://github.com/jdx/pklr/compare/v7.1.0...v8.0.0) - 2026-12-23
+
+### Added
+
+- *(eval)* support pkl:semver ([#579](https://github.com/jdx/pklr/pull/579))
+
+### Fixed
+
+- *(eval)* [**breaking**] keep methods apart from properties and reject undefined inherited properties ([#588](https://github.com/jdx/pklr/pull/588))
+
 ## [7.1.0](https://github.com/jdx/pklr/compare/v7.0.2...v7.1.0) - 2026-12-22
 
 ### Added
