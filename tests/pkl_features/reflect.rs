@@ -658,3 +658,30 @@ fn a_reflected_default_reads_a_local_that_hides_an_inherited_member() {
     let json = pklr::eval_to_json(&path).unwrap();
     assert_eq!(json, json!({"a": 5, "b": 6, "z": 7, "r": 7}));
 }
+
+#[test]
+fn a_reflected_default_reads_the_type_aliases_of_its_module() {
+    for alias in [
+        "local typealias A = String | \"x\"",
+        "local typealias A = String",
+        "typealias A = Int | Boolean",
+    ] {
+        let json = eval_reflecting_defaults(&format!(
+            "{alias}\nz = A.toString()\nr = D(z)\nfunction f(A) = D(z)\ns = f(3)\nq = let (A = 20) D(z)\n"
+        ));
+        let name = json!("test#A");
+        assert_eq!(
+            json,
+            json!({"z": name, "r": name, "s": name, "q": name}),
+            "{alias}"
+        );
+    }
+    let json = eval_reflecting_defaults(
+        "local typealias A = Listing<Int>\nz = new A { 1 }\nr = D(z)\nfunction f(A) = D(z)\ns = f(3)\n",
+    );
+    assert_eq!(json, json!({"z": [1], "r": [1], "s": [1]}));
+    let json = eval_reflecting_defaults(
+        "local typealias B = A\nlocal class K { a = 4 }\nlocal typealias A = K\nz = new B {}.a\nfunction f(A, B) = D(z)\nr = f(1, 2)\nq = D(z)\n",
+    );
+    assert_eq!(json, json!({"z": 4, "r": 4, "q": 4}));
+}

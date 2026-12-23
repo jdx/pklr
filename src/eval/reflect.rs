@@ -935,8 +935,20 @@ impl Evaluator {
                     module_scope.set(name, value.clone());
                 }
             }
-            if let Some(known) = self.module_locals.get(namespace) {
+            let aliases = || {
+                parsed.body.iter().filter_map(|entry| match entry {
+                    Entry::TypeAlias(name, ty, generic) => Some((name, ty, generic)),
+                    _ => None,
+                })
+            };
+            let known = self.module_locals.get(namespace);
+            if let Some(known) = known {
+                let alias_names: HashSet<&str> =
+                    aliases().map(|(name, ..)| name.as_str()).collect();
                 for name in &locals {
+                    if alias_names.contains(&**name) {
+                        continue;
+                    }
                     match known.get(&**name) {
                         Some(value) => module_scope.declare(&**name, value.clone()),
                         // It has not been evaluated yet, or failed.
@@ -949,6 +961,14 @@ impl Evaluator {
                         ),
                     }
                 }
+            }
+            for (name, ty, generic) in aliases() {
+                self.eval_type_alias(name, ty, generic.as_ref(), &mut module_scope);
+                // An alias of a union, say, is bound to nothing, and would read
+                // as what the caller has by its name. Bound to anything that is
+                // no object, it reads as the alias and `new` finds its type.
+                let value = known.and_then(|known| known.get(name.as_str()).cloned());
+                module_scope.declare(name, value.unwrap_or(Value::Bool(true)));
             }
             module_scope.set("this", module.clone());
         }

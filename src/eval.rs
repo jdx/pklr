@@ -229,8 +229,8 @@ pub struct Evaluator {
     /// The methods of modules that a class or method they depend on calls,
     /// by [`module_method_name`](calls::module_method_name).
     module_methods: HashMap<String, Value>,
-    /// The `local` members, by module namespace, of the modules that import
-    /// `pkl:reflect`. They are no members of the module object, and the scope
+    /// The `local` members and what type aliases are bound to, by module
+    /// namespace, of the modules that import `pkl:reflect`. The locals are no members of the module object, and the scope
     /// of a call to `reflect.Module` can hide or lack them.
     module_locals: HashMap<String, HashMap<Name, Value>>,
     /// Whether a module evaluated in this run has a failed property that

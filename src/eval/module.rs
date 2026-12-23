@@ -2447,6 +2447,12 @@ impl Evaluator {
                     }
                     Entry::TypeAlias(name, ty, generic) => {
                         self.eval_type_alias(name, ty, generic.as_ref(), scope);
+                        if reflecting.is_some()
+                            && scope.bound_by_alias(name)
+                            && let Some(value) = scope.get(name)
+                        {
+                            self.keep_reflected_local(reflecting.as_deref(), name, value);
+                        }
                         // A non-local alias to a class is a module member, like
                         // the class, and its value is schema, not data. An
                         // inherited property of the same name stays data.
@@ -2621,8 +2627,8 @@ impl Evaluator {
         })
     }
 
-    /// Keep the value of a `local` member of the module `namespace`, if that
-    /// may be reflected.
+    /// Keep the value of a `local` member or type alias of the module
+    /// `namespace`, if that may be reflected.
     fn keep_reflected_local(&mut self, namespace: Option<&str>, name: &str, value: &Value) {
         if let Some(namespace) = namespace
             && let Some(locals) = self.module_locals.get_mut(namespace)
