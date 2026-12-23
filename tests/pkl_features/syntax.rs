@@ -2023,8 +2023,8 @@ fn inherited_named_constraint_errors_stay_lazy_but_surface_when_read() {
     std::fs::write(
         temp.path().join("Base.pkl"),
         r#"
-local function invalid(_) = throw("indirect constraint boom")
-hidden checks: Listing(invalid) = new { 1 }
+local const function invalid(_) = throw("indirect constraint boom")
+hidden checks: Listing(invalid(this)) = new { 1 }
 other = 42
 "#,
     )
@@ -2068,7 +2068,7 @@ fn inherited_qualified_constraint_errors_stay_lazy_but_surface_when_read() {
         temp.path().join("Base.pkl"),
         r#"
 import "Predicates.pkl" as predicates
-hidden checks: Listing(predicates.invalid) = new { 1 }
+hidden checks: Listing(predicates.invalid(this)) = new { 1 }
 other = 42
 "#,
     )
@@ -3016,7 +3016,7 @@ fn const_members_only_read_const_members() {
 fn lambda_calls_require_the_declared_arity() {
     for src in [
         "f = (x) -> x\nresult = f.apply()",
-        "obj { f = (x) -> x }\nresult = obj.f()",
+        "obj { f = (x) -> x }\nresult = obj.f.apply()",
         "result = List(1).map((x, y) -> x)",
     ] {
         let err = eval_fails(src);

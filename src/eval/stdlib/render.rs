@@ -239,11 +239,10 @@ pub(crate) fn render_value_limited(value: &Value, limit: usize) -> String {
 }
 
 /// The class name `new <Name> {...}` shows for an object.
-fn object_class_name(source: &Option<std::sync::Arc<ObjectSource>>) -> &str {
+fn object_class_name(source: Option<&ObjectSource>) -> String {
     source
-        .as_deref()
-        .and_then(ObjectSource::type_name)
-        .unwrap_or("Dynamic")
+        .filter(|source| source.type_name().is_some())
+        .map_or_else(|| "Dynamic".to_string(), class_display_name)
 }
 
 /// The name of the module file in `namespace`, without its directory and
@@ -372,7 +371,7 @@ fn render(value: &Value, explicit: bool, out: &mut String) {
         Value::Object(map, source) => {
             if explicit {
                 out.push_str("new ");
-                out.push_str(object_class_name(source));
+                out.push_str(&object_class_name(source.as_deref()));
                 out.push(' ');
             }
             out.push('{');

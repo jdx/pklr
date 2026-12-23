@@ -564,6 +564,56 @@ fn type_variable(parameter: &Value) -> Result<Value> {
     }
 }
 
+/// What `pkl:reflect` knows about the modules it is describing, until the
+/// outermost is done.
+#[derive(Default)]
+pub(super) struct Reflection {
+    /// How many it is describing, one inside another.
+    modules: usize,
+    /// The default values of their properties, by module and name. `None`
+    /// while one is being evaluated: what it reads may reflect the module again.
+    defaults: HashMap<(String, Name), Option<Value>>,
+    /// How many defaults are being evaluated, one inside another.
+    evaluating: usize,
+    /// The `defaults` that read one still being evaluated.
+    pending: Vec<(String, Name)>,
+}
+
+/// Whether `module` imports `pkl:reflect`.
+pub(super) fn is_imported_by(module: &Module) -> bool {
+    module.imports.iter().any(|import| import.uri == MODULE)
+}
+
+/// What a module evaluates its members with, for reflecting their defaults.
+pub(super) struct ModuleScope {
+    /// Its imports and what it inherits: its scope before its own members.
+    outer: Scope,
+    /// The members of the module object, as far as they are evaluated. A
+    /// function that reflects the module may not have captured it.
+    pub(super) members: Arc<ObjectMap>,
+    /// Its `local` members and what its type aliases are bound to. The former
+    /// are no members of the module object.
+    pub(super) locals: HashMap<Name, Value>,
+}
+
+impl ModuleScope {
+    pub(super) fn new(outer: &Scope, inherited: &Arc<ObjectMap>) -> Self {
+        Self {
+            outer: outer.clone(),
+            members: Arc::clone(inherited),
+            locals: HashMap::default(),
+        }
+    }
+}
+
+/// The error of reading a default value that is needed to find itself.
+const PENDING_DEFAULT: &str =
+    "Cannot read the default value of a property while it is being evaluated.";
+
+fn is_pending_default(error: &Error) -> bool {
+    matches!(error, Error::Eval(message) if message.contains(PENDING_DEFAULT))
+}
+
 impl Evaluator {
     /// A call of a `pkl:reflect` function, such as `Class(c)`, `Module(m)`,
     /// `TypeAlias(a)` or `DeclaredType(d)`. `None` when `method` is not one of them.
@@ -706,6 +756,7 @@ impl Evaluator {
                 .map(|(at, namespace)| Location::in_module(namespace, at));
             members.push(self.member_data(
                 prop,
+                None,
                 location,
                 declaration.map_or(&[][..], |d| d.signatures.as_slice()),
                 &class_scope,
@@ -853,9 +904,24 @@ impl Evaluator {
         Ok(mirror("Module", members))
     }
 
-    /// The name of the module with class identity `identity` and the mirror of
-    /// its class, and its parsed source.
+    /// The mirror of the class of the module with class identity `identity`,
+    /// and the module's parsed source.
     fn module_mirror(
+        &mut self,
+        identity: &str,
+        scope: &Scope,
+        depth: usize,
+    ) -> Result<(Arc<Module>, Value)> {
+        self.reflection.modules += 1;
+        let mirrored = self.mirror_module(identity, scope, depth);
+        self.reflection.modules -= 1;
+        if self.reflection.modules == 0 {
+            self.reflection = Reflection::default();
+        }
+        mirrored
+    }
+
+    fn mirror_module(
         &mut self,
         identity: &str,
         scope: &Scope,
@@ -874,6 +940,70 @@ impl Evaluator {
                 _ => {}
             }
         }
+        // The members read what the module has under a name, not what the code
+        // around the call to `reflect.Module` has, or lacks, under it.
+        let known = self.reflected_modules.get(namespace);
+        let mut module_scope = known.map_or(scope, |known| &known.outer).child();
+        let module = match known {
+            Some(known) => Some(Value::Object(Arc::clone(&known.members), None)),
+            None => scope
+                .get("module")
+                .filter(|_| scope.type_namespace.as_deref() == Some(namespace))
+                .cloned(),
+        };
+        if let Some(module @ Value::Object(props, _)) = &module {
+            // What the module declares itself, unlike what it inherits, comes
+            // before the members of an object that reads it.
+            let declared: HashSet<&str> =
+                parsed.body.iter().filter_map(module_member_name).collect();
+            let locals = super::module::module_local_names(&parsed);
+            for (name, value) in props.iter() {
+                // An inherited member that a `local` hides.
+                if locals.contains(&**name) {
+                    continue;
+                }
+                if declared.contains(&**name) {
+                    module_scope.declare(name, value.clone());
+                } else {
+                    module_scope.set(name, value.clone());
+                }
+            }
+            let aliases = || {
+                parsed.body.iter().filter_map(|entry| match entry {
+                    Entry::TypeAlias(name, ty, generic) => Some((name, ty, generic)),
+                    _ => None,
+                })
+            };
+            if let Some(known) = known {
+                let alias_names: HashSet<&str> =
+                    aliases().map(|(name, ..)| name.as_str()).collect();
+                for name in &locals {
+                    if alias_names.contains(&**name) {
+                        continue;
+                    }
+                    match known.locals.get(&**name) {
+                        Some(value) => module_scope.declare(&**name, value.clone()),
+                        // It has not been evaluated yet, or failed.
+                        None => module_scope.declare_poisoned(
+                            &**name,
+                            format!(
+                                "Cannot find property `{}`.",
+                                crate::parser::method_name(name)
+                            ),
+                        ),
+                    }
+                }
+            }
+            for (name, ty, generic) in aliases() {
+                self.eval_type_alias(name, ty, generic.as_ref(), &mut module_scope);
+                if let Some(value) = known.and_then(|known| known.locals.get(name.as_str())) {
+                    module_scope.declare(name, value.clone());
+                }
+            }
+            module_scope.set("this", module.clone());
+            module_scope.set("module", module.clone());
+        }
+        let scope = &module_scope;
         let mut members = Vec::new();
         for entry in parsed.body.iter() {
             let Entry::Property(prop) = entry else {
@@ -882,7 +1012,7 @@ impl Evaluator {
             if prop.modifiers.contains(&Modifier::Local) {
                 continue;
             }
-            members.push(self.member_data(prop, None, &[], scope, depth)?);
+            members.push(self.member_data(prop, Some(identity), None, &[], scope, depth)?);
         }
         let data = ClassData {
             name,
@@ -1015,10 +1145,72 @@ impl Evaluator {
         Ok(values)
     }
 
-    /// A property or method of a user's class or module.
+    /// The value `prop` declares, or null when evaluating it fails. A property
+    /// of the module `module` is evaluated once, however often its module is
+    /// reflected on the way.
+    fn default_value(
+        &mut self,
+        prop: &Property,
+        module: Option<&str>,
+        scope: &Scope,
+        depth: usize,
+    ) -> Value {
+        let Some(module) = module else {
+            return self
+                .eval_property(prop, scope, depth + 1)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+        };
+        let key = (module.to_string(), prop.name.clone());
+        match self.reflection.defaults.get(&key) {
+            Some(Some(known)) => return known.clone(),
+            Some(None) => {
+                self.failed_seen = true;
+                return Value::Failed(PENDING_DEFAULT.into());
+            }
+            None => {}
+        }
+        self.reflection.defaults.insert(key.clone(), None);
+        self.reflection.evaluating += 1;
+        let result = self
+            .eval_property(prop, scope, depth + 1)
+            .map(Option::unwrap_or_default)
+            .and_then(|value| {
+                self.raise_deep_failed(&value)
+                    .map(|()| value.clone())
+                    .or_else(|error| {
+                        if is_pending_default(&error) {
+                            Err(error)
+                        } else {
+                            Ok(value)
+                        }
+                    })
+            });
+        self.reflection.evaluating -= 1;
+        let pending = matches!(&result, Err(error) if is_pending_default(error));
+        let value = if self.reflection.evaluating == 0 {
+            // What was found while this default was missing can be found now.
+            for key in std::mem::take(&mut self.reflection.pending) {
+                self.reflection.defaults.remove(&key);
+            }
+            result.unwrap_or_default()
+        } else if pending {
+            self.reflection.pending.push(key.clone());
+            Value::Failed(PENDING_DEFAULT.into())
+        } else {
+            result.unwrap_or_default()
+        };
+        self.reflection.defaults.insert(key, Some(value.clone()));
+        value
+    }
+
+    /// A property or method of a user's class, or of the module `module`.
+    #[allow(clippy::too_many_arguments)]
     fn member_data(
         &mut self,
         prop: &Property,
+        module: Option<&str>,
         location: Option<Location>,
         signatures: &[MethodSignature],
         scope: &Scope,
@@ -1035,11 +1227,7 @@ impl Evaluator {
         });
         let (ty, parameter_types) = self.signature_types(prop, signature, scope, depth)?;
         let default = match &prop.value {
-            Some(_) if !prop.is_method => self
-                .eval_property(prop, scope, depth + 1)
-                .ok()
-                .flatten()
-                .unwrap_or(Value::Null),
+            Some(_) if !prop.is_method => self.default_value(prop, module, scope, depth),
             _ => Value::Null,
         };
         Ok(MemberData {

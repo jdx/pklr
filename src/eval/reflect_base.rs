@@ -90,6 +90,40 @@ fn push_doc(doc: &mut Option<String>, text: &str) {
     }
 }
 
+/// The names of the methods the classes of `pkl:base` declare, sorted. The
+/// parser asks about most calls, and searching `TABLE` costs too much there.
+#[rustfmt::skip]
+const METHODS: &[&str] = &[
+    "add", "and", "any", "apply", "applyToList", "capitalize", "contains", "containsKey",
+    "containsValue", "count", "decapitalize", "decodeToString", "difference", "distinctBy",
+    "drop", "dropLast", "dropLastWhile", "dropWhile", "encodeToBytes", "endsWith", "every",
+    "filter", "filterIndexed", "filterIsInstance", "filterNonNull", "find", "findIndex",
+    "findIndexOrNull", "findLast", "findLastIndex", "findLastIndexOrNull", "findLastOrNull",
+    "findMatchesIn", "findOrNull", "flatMap", "flatMapIndexed", "flatten", "fold", "foldBack",
+    "foldIndexed", "getClass", "getOrDefault", "getOrNull", "getProperty", "getPropertyOrNull",
+    "groupBy", "hasProperty", "ifNonNull", "implies", "indexOf", "indexOfOrNull", "intersect",
+    "isBetween", "isDistinctBy", "join", "lastIndexOf", "lastIndexOfOrNull", "length", "map",
+    "mapIndexed", "mapKeys", "mapNonNull", "mapNonNullIndexed", "mapValues", "matchEntire",
+    "matches", "maxBy", "maxByOrNull", "maxWith", "maxWithOrNull", "minBy", "minByOrNull",
+    "minWith", "minWithOrNull", "or", "padEnd", "padStart", "partition", "put", "reduce",
+    "reduceOrNull", "relativePathTo", "remove", "renderDocument", "renderValue", "repeat",
+    "replace", "replaceAll", "replaceAllMapped", "replaceFirst", "replaceFirstMapped",
+    "replaceLast", "replaceLastMapped", "replaceOrNull", "replaceRange", "replaceRangeOrNull",
+    "reverse", "round", "shl", "shr", "sort", "sortBy", "sortWith", "split", "splitLimit",
+    "splitOrNull", "startsWith", "step", "sublist", "sublistOrNull", "substring",
+    "substringOrNull", "take", "takeLast", "takeLastWhile", "takeWhile", "toBinaryUnit",
+    "toBoolean", "toBooleanOrNull", "toBytes", "toChar", "toDataSize", "toDecimalUnit",
+    "toDuration", "toDynamic", "toFixed", "toFloat", "toFloatOrNull", "toInt", "toIntOrNull",
+    "toList", "toListing", "toLowerCase", "toMap", "toMapping", "toRadixString", "toSet",
+    "toString", "toTyped", "toUnit", "toUpperCase", "trim", "trimEnd", "trimStart", "truncate",
+    "ushr", "xor", "zip",
+];
+
+/// Whether a class of `pkl:base` declares a method `name`.
+pub(crate) fn is_builtin_class_method(name: &str) -> bool {
+    METHODS.binary_search(&name).is_ok()
+}
+
 /// The class named `name`, when `pkl:base` declares one.
 pub(super) fn find(name: &str) -> Option<BaseClass> {
     let mut class: Option<BaseClass> = None;
@@ -170,4 +204,21 @@ pub(super) fn find(name: &str) -> Option<BaseClass> {
         }
     }
     class
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn methods_lists_the_methods_of_the_table() {
+        let mut names: Vec<&str> = TABLE
+            .lines()
+            .filter(|line| line.starts_with("M\t"))
+            .filter_map(|line| line.split('\t').nth(3))
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(METHODS, names);
+    }
 }

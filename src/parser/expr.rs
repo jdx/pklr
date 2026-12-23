@@ -2,6 +2,59 @@
 
 use super::*;
 
+/// The bodies that declare a method named like one of a built-in class, as the
+/// source offsets around them. Built once for a list of tokens, because every
+/// bare call of such a name asks.
+#[derive(Default)]
+pub(super) struct MethodScopes(std::collections::HashMap<String, Vec<(usize, usize)>>);
+
+impl MethodScopes {
+    fn new(tokens: &[Token]) -> Self {
+        let mut scopes: std::collections::HashMap<String, Vec<(usize, usize)>> = Default::default();
+        // Where each open body starts, and the methods it declares. The first
+        // is the module.
+        let mut bodies: Vec<(usize, Vec<&str>)> = vec![(0, Vec::new())];
+        for (index, token) in tokens.iter().enumerate() {
+            match &token.kind {
+                TokenKind::LBrace => bodies.push((token.offset, Vec::new())),
+                TokenKind::RBrace if bodies.len() > 1 => {
+                    let (start, methods) = bodies.pop().unwrap_or_default();
+                    for method in methods {
+                        let scopes = scopes.entry(method.to_string()).or_default();
+                        // A body closes after those in it, which it covers.
+                        while scopes.last().is_some_and(|(inner, _)| *inner >= start) {
+                            scopes.pop();
+                        }
+                        scopes.push((start, token.offset));
+                    }
+                }
+                TokenKind::KwFunction => {
+                    if let Some(TokenKind::Ident(name)) = tokens.get(index + 1).map(|t| &t.kind)
+                        && crate::eval::is_builtin_class_method(name)
+                        && let Some((_, methods)) = bodies.last_mut()
+                    {
+                        methods.push(name);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for method in bodies.swap_remove(0).1 {
+            scopes.insert(method.to_string(), vec![(0, usize::MAX)]);
+        }
+        Self(scopes)
+    }
+
+    /// Whether a body around the source offset `at` declares `method`.
+    fn declares(&self, method: &str, at: usize) -> bool {
+        self.0.get(method).is_some_and(|scopes| {
+            // The bodies are disjoint and in order.
+            let next = scopes.partition_point(|(start, _)| *start <= at);
+            next > 0 && at < scopes[next - 1].1
+        })
+    }
+}
+
 impl<'a> Parser<'a> {
     pub(super) fn parse_expr(&mut self) -> Result<Expr> {
         let depth = self.depth;
@@ -84,12 +137,27 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Whether a body that encloses the source offset `at`, or the module,
+    /// declares the method `name`, one of a built-in class.
+    fn method_declared_around(&self, name: &str, at: usize) -> bool {
+        self.enclosing
+            .iter()
+            .map(|(tokens, scopes)| (*tokens, scopes))
+            .chain([(self.tokens, &self.method_scopes)])
+            .any(|(tokens, scopes)| {
+                scopes
+                    .get_or_init(|| MethodScopes::new(tokens))
+                    .declares(name, at)
+            })
+    }
+
     /// If the current token is `(` on the same line, parse call arguments
     /// and wrap `callee` in a call.
     pub(super) fn parse_call_args(&mut self, callee: Expr) -> Result<Expr> {
         if !matches!(self.peek(), TokenKind::LParen) || !self.on_same_line() {
             return Ok(callee);
         }
+        let call_at = self.peek_tok().offset;
         self.advance();
         let mut args = Vec::new();
         if !matches!(self.peek(), TokenKind::RParen) {
@@ -105,9 +173,24 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect2(&TokenKind::RParen, ")", ",")?;
-        if args.is_empty() && matches!(&callee, Expr::Ident(name) if name == "getClass") {
-            BARE_GET_CLASS.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
+        let callee = match callee {
+            Expr::Ident(name) if name == "getClass" => {
+                if args.is_empty() {
+                    BARE_GET_CLASS.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                Expr::Ident(name)
+            }
+            // Like pkl, resolve a method that no enclosing body declares through
+            // `this`. Only the methods of built-in classes need it: the others
+            // are found in scope.
+            Expr::Ident(name)
+                if crate::eval::is_builtin_class_method(&name)
+                    && !self.method_declared_around(&name, call_at) =>
+            {
+                Expr::Field(Box::new(Expr::Ident("this".into())), name)
+            }
+            callee => callee,
+        };
         Ok(Expr::Call(Box::new(callee), args))
     }
 
@@ -205,6 +288,10 @@ impl<'a> Parser<'a> {
                         }
                         StringPart::Tokens(tokens) => {
                             let mut nested = Parser::new(&tokens, self.source, self.name);
+                            nested.enclosing = self.enclosing.clone();
+                            nested
+                                .enclosing
+                                .push((self.tokens, self.method_scopes.clone()));
                             let expr = nested.parse_expr()?;
                             if !nested.at_eof() {
                                 let text = nested.token_text(nested.peek_tok());

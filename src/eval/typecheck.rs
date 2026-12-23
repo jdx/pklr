@@ -534,7 +534,7 @@ impl Evaluator {
 
     /// The scope the saved bindings of the module with the key `key` make,
     /// kept for the evaluation: building it copies every binding.
-    fn layered_module_scope(&mut self, key: &Path) -> Scope {
+    pub(super) fn layered_module_scope(&mut self, key: &Path) -> Scope {
         if let Some(scope) = self.layered_scopes.get(key) {
             return scope.clone();
         }
@@ -1604,21 +1604,14 @@ pub(super) fn type_constraint_has_explicit_throw(
         captured: Option<&'a ScopeMap>,
     ) -> Option<&'a Value> {
         match expr {
-            Expr::Ident(name) => {
-                let find = |name: &str| {
-                    captured
-                        .and_then(|bindings| bindings.get(name))
-                        .or_else(|| scope.get(name))
-                };
-                find(name).or_else(|| find(&crate::parser::method_key(name)))
-            }
+            Expr::Ident(name) => captured
+                .and_then(|bindings| bindings.get(name.as_str()))
+                .or_else(|| scope.get(name)),
             Expr::Field(receiver, field) | Expr::NullSafeField(receiver, field) => {
                 let Value::Object(members, _) = static_value(receiver, scope, captured)? else {
                     return None;
                 };
-                members
-                    .get(field.as_str())
-                    .or_else(|| members.get(crate::parser::method_key(field).as_str()))
+                members.get(field.as_str())
             }
             _ => None,
         }

@@ -523,3 +523,279 @@ name = reflect.Class(A).methods["f"].returnType.referent.name
     std::fs::remove_dir_all(&dir).ok();
     assert_eq!(result["name"], json!("C"));
 }
+
+#[test]
+fn many_properties_can_reflect_their_own_module() {
+    let mut source = "import \"pkl:reflect\"\n".to_string();
+    for i in 0..30 {
+        source += &format!("p{i} = reflect.Module(module).name\n");
+    }
+    let temp = TestTempDir::new("pklr_reflect_many");
+    let path = temp.path().join("test.pkl");
+    std::fs::write(&path, source).unwrap();
+    let json = pklr::eval_to_json(&path).unwrap();
+    assert_eq!(json["p0"], "test");
+    assert_eq!(json["p29"], "test");
+}
+
+#[test]
+fn a_module_evaluated_during_a_reflection_reflects_all_its_members() {
+    let temp = TestTempDir::new("pklr_reflect_nested");
+    let write = |name: &str, source: &str| {
+        let path = temp.path().join(name);
+        std::fs::write(&path, source).unwrap();
+        path
+    };
+    // `b` reflects the module before `y` exists, when `z` has no value yet.
+    write(
+        "dep.pkl",
+        "import \"pkl:reflect\"\nb = reflect.Module(module).name\ny = 2\nz = y + 1\nc = reflect.Module(module).moduleClass.properties[\"z\"].defaultValue\n",
+    );
+    let main = write(
+        "main.pkl",
+        "import \"pkl:reflect\"\nm = reflect.Module(module).name\nx = import(\"dep.pkl\")\n",
+    );
+    let json = pklr::eval_to_json(&main).unwrap();
+    assert_eq!(
+        json,
+        json!({"m": "main", "x": {"b": "dep", "c": 3, "y": 2, "z": 3}})
+    );
+}
+
+/// Evaluates `source`, whose `D` stands for reading a property's default.
+fn eval_reflecting_defaults(source: &str) -> serde_json::Value {
+    let temp = TestTempDir::new("pklr_reflect_defaults");
+    let path = temp.path().join("test.pkl");
+    let mut source = source.to_string();
+    for name in ["p", "x", "z"] {
+        source = source.replace(
+            &format!("D({name})"),
+            &format!("reflect.Module(module).moduleClass.properties[\"{name}\"].defaultValue"),
+        );
+    }
+    std::fs::write(&path, format!("import \"pkl:reflect\"\n{source}")).unwrap();
+    pklr::eval_to_json(&path).unwrap()
+}
+
+#[test]
+fn a_reflected_default_can_read_another() {
+    let json =
+        eval_reflecting_defaults("p = reflect.Module(module).name\nx = D(p)\nresult = D(x)\n");
+    assert_eq!(json, json!({"p": "test", "x": "test", "result": "test"}));
+}
+
+#[test]
+fn a_reflected_default_reads_the_members_of_its_module() {
+    let json = eval_reflecting_defaults(
+        "y = 2\nz = y + 1\no { local y = 10; r = D(z) }\nfunction f(y) = D(z)\nr = f(10)\nq = let (y = 20) D(z)\n",
+    );
+    assert_eq!(json, json!({"y": 2, "z": 3, "o": {"r": 3}, "r": 3, "q": 3}));
+}
+
+#[test]
+fn a_reflected_default_equals_the_property_when_a_predicate_reads_the_module() {
+    let list = "base = new Listing { new Listing { 1; 2 } }\nz = (base) { [[length == 9]] = 0 }\nr = D(z)\n";
+    let json = eval_reflecting_defaults(&format!("length = 9\n{list}"));
+    assert_eq!(json["z"], json!([0]));
+    assert_eq!(json["r"], json!([0]));
+
+    // An inherited `length` does not come before that of the element.
+    let temp = TestTempDir::new("pklr_reflect_inherited");
+    std::fs::write(
+        temp.path().join("base.pkl"),
+        "open module base\nlength = 9\n",
+    )
+    .unwrap();
+    let path = temp.path().join("test.pkl");
+    let list = list.replace(
+        "D(z)",
+        "reflect.Module(module).moduleClass.properties[\"z\"].defaultValue",
+    );
+    std::fs::write(
+        &path,
+        format!("extends \"base.pkl\"\nimport \"pkl:reflect\"\n{list}"),
+    )
+    .unwrap();
+    let json = pklr::eval_to_json(&path).unwrap();
+    assert_eq!(json["z"], json!([[1, 2]]));
+    assert_eq!(json["r"], json!([[1, 2]]));
+}
+
+#[test]
+fn a_reflected_default_reads_the_locals_of_its_module() {
+    // Not what a parameter, `let` or object around the call has under the
+    // name, nor what a function that does not mention the local lacks.
+    let json = eval_reflecting_defaults(
+        "local y = 2\nz = y + 1\nfunction f(y) = D(z)\nfunction g() = D(z)\nfrom {\n  f(10)\n  g()\n  let (y = 20) D(z)\n  List(1).map((y) -> D(z)).first\n}\no { local y = 30; r = D(z) }\n",
+    );
+    assert_eq!(json, json!({"z": 3, "from": [3, 3, 3, 3], "o": {"r": 3}}));
+}
+
+#[test]
+fn a_reflected_default_reads_a_local_that_hides_an_inherited_member() {
+    let temp = TestTempDir::new("pklr_reflect_hidden");
+    std::fs::write(temp.path().join("base.pkl"), "open module base\ny = 5\n").unwrap();
+    let path = temp.path().join("test.pkl");
+    std::fs::write(
+        &path,
+        "extends \"base.pkl\"\nimport \"pkl:reflect\"\nlocal y = 2\nz = y + 1\nr = reflect.Module(module).moduleClass.properties[\"z\"].defaultValue\n",
+    )
+    .unwrap();
+    let json = pklr::eval_to_json(&path).unwrap();
+    assert_eq!(json, json!({"y": 5, "z": 3, "r": 3}));
+
+    // A local that reads an inherited member sees what this module changes.
+    std::fs::write(
+        temp.path().join("base.pkl"),
+        "open module base\na = 1\nb = a + 1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &path,
+        "extends \"base.pkl\"\nimport \"pkl:reflect\"\nlocal y = b\nz = y + 1\nr = List(reflect.Module(module).moduleClass.properties[\"z\"].defaultValue, y).first\na = 5\n",
+    )
+    .unwrap();
+    let json = pklr::eval_to_json(&path).unwrap();
+    assert_eq!(json, json!({"a": 5, "b": 6, "z": 7, "r": 7}));
+}
+
+#[test]
+fn a_reflected_default_reads_the_type_aliases_of_its_module() {
+    for alias in [
+        "local typealias A = String | \"x\"",
+        "local typealias A = String",
+        "typealias A = Int | Boolean",
+    ] {
+        let json = eval_reflecting_defaults(&format!(
+            "{alias}\nz = A.toString()\nr = D(z)\nfunction f(A) = D(z)\ns = f(3)\nq = let (A = 20) D(z)\n"
+        ));
+        let name = json!("test#A");
+        assert_eq!(
+            json,
+            json!({"z": name, "r": name, "s": name, "q": name}),
+            "{alias}"
+        );
+    }
+    let json = eval_reflecting_defaults(
+        "local typealias A = Listing<Int>\nz = new A { 1 }\nr = D(z)\nfunction f(A) = D(z)\ns = f(3)\n",
+    );
+    assert_eq!(json, json!({"z": [1], "r": [1], "s": [1]}));
+    let json = eval_reflecting_defaults(
+        "local typealias B = A\nlocal class K { a = 4 }\nlocal typealias A = K\nz = new B {}.a\nfunction f(A, B) = D(z)\nr = f(1, 2)\nq = D(z)\n",
+    );
+    assert_eq!(json, json!({"z": 4, "r": 4, "q": 4}));
+}
+
+#[test]
+fn a_type_alias_does_not_construct_the_inherited_class_it_hides() {
+    let temp = TestTempDir::new("pklr_alias_hides_class");
+    std::fs::write(
+        temp.path().join("base.pkl"),
+        "open module base\nclass K { v = 6 }\nclass C { w = 7 }\ntypealias A = K\n",
+    )
+    .unwrap();
+    let path = temp.path().join("test.pkl");
+    let default = "reflect.Module(module).moduleClass.properties[\"z\"].defaultValue";
+    for (alias, new, expected) in [
+        (
+            "local typealias A = Listing<Int>",
+            "new A { 1 }",
+            json!([1]),
+        ),
+        ("typealias A = Listing<Int>", "new A { 1 }", json!([1])),
+        (
+            "local typealias C = Listing<Int>",
+            "new C { 1 }",
+            json!([1]),
+        ),
+        (
+            "local typealias A = Mapping<String, Int>",
+            "new A { [\"k\"] = 1 }",
+            json!({"k": 1}),
+        ),
+    ] {
+        std::fs::write(
+            &path,
+            format!("extends \"base.pkl\"\nimport \"pkl:reflect\"\n{alias}\nz = {new}\nr = {default}\nfunction f(A, C) = {default}\ns = f(1, 2)\n"),
+        )
+        .unwrap();
+        let json = pklr::eval_to_json(&path).unwrap();
+        assert_eq!(
+            json,
+            json!({"z": expected, "r": expected, "s": expected}),
+            "{alias}"
+        );
+    }
+}
+
+#[test]
+fn a_reflected_default_reads_the_imports_and_inherited_classes_of_its_module() {
+    // The functions mention neither, so they do not capture them.
+    let temp = TestTempDir::new("pklr_reflect_outer");
+    std::fs::write(
+        temp.path().join("base.pkl"),
+        "open module base\nclass K { v = 6 }\n",
+    )
+    .unwrap();
+    let path = temp.path().join("test.pkl");
+    let default = "reflect.Module(module).moduleClass.properties[\"z\"].defaultValue";
+    for (header, class) in [
+        ("extends \"base.pkl\"\nimport \"pkl:reflect\"", "K"),
+        ("import \"pkl:reflect\"\nimport \"base.pkl\" as b", "b.K"),
+    ] {
+        std::fs::write(
+            &path,
+            format!("{header}\nz = new {class} {{}}.v\nfunction f() = {default}\nr = f()\n"),
+        )
+        .unwrap();
+        let json = pklr::eval_to_json(&path).unwrap();
+        assert_eq!(json, json!({"z": 6, "r": 6}), "{class}");
+    }
+}
+
+#[test]
+fn a_reflected_default_does_not_need_its_caller_to_have_the_module() {
+    // The function is given the module's class and mentions no other member.
+    let get = "reflect.Class(c).properties[\"z\"].defaultValue";
+    for y in ["y = 2", "local y = 2"] {
+        let json = eval_reflecting_defaults(&format!(
+            "{y}\nz = y + 1\nfunction g(c) = {get}\nr = g(module.getClass())\nfunction h(c, y) = List(y, {get})\ns = h(module.getClass(), 8)\n"
+        ));
+        assert_eq!(json["r"], json!(3), "{y}");
+        assert_eq!(json["s"], json!([8, 3]), "{y}");
+    }
+}
+
+#[test]
+fn an_imported_module_can_reflect_the_members_its_importer_does_not_read() {
+    let temp = TestTempDir::new("pklr_reflect_import");
+    let write = |name: &str, source: &str| {
+        let path = temp.path().join(name);
+        std::fs::write(&path, source).unwrap();
+        path
+    };
+    let default = "reflect.Module(module).moduleClass.properties[\"z\"].defaultValue";
+    write(
+        "lib.pkl",
+        &format!("import \"pkl:reflect\"\ny = 2\nz = y + 1\na = 1\nfunction g() = {default}\n"),
+    );
+    write("other.pkl", "import \"lib.pkl\"\nv = lib.a\n");
+    let main = write(
+        "main.pkl",
+        "import \"lib.pkl\"\nimport \"other.pkl\"\nr = lib.g()\ns = other.v\nt = lib.g()\n",
+    );
+    let json = pklr::eval_to_json(&main).unwrap();
+    assert_eq!(json, json!({"r": 3, "s": 1, "t": 3}));
+
+    // A member that fails, or needs a file that is missing, still only fails
+    // an importer that reads it.
+    write(
+        "bad.pkl",
+        "import \"pkl:reflect\"\nimport \"missing.pkl\"\na = 1\nb: Int(isPositive) = -1\nc = missing.x\n",
+    );
+    let main = write("main.pkl", "import \"bad.pkl\"\nr = bad.a\n");
+    assert_eq!(pklr::eval_to_json(&main).unwrap(), json!({"r": 1}));
+    let main = write("main.pkl", "import \"bad.pkl\"\nr = bad.b\n");
+    let error = pklr::eval_to_json(&main).unwrap_err().to_string();
+    assert!(error.contains("`isPositive` violated"), "{error}");
+}

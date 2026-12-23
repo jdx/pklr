@@ -365,7 +365,7 @@ pub(super) fn expand_type_alias_name(
     let is_default = name.starts_with('*');
     let base = name.trim_start_matches('*').trim_end_matches('?');
     if depth < 8
-        && let Some(alias) = scope.get_type_alias(base)
+        && let Some(alias) = alias_of(scope, base)
     {
         let offset = out.len();
         let alias = alias.clone();

@@ -1744,7 +1744,7 @@ name = "outer"
 result {
   local name = throw("local failed")
   local getName = () -> name
-  value = getName()
+  value = getName.apply()
 }
 "#,
     );
@@ -1759,7 +1759,7 @@ local name = throw("outer failed")
 result {
   local name = 1
   local getName = () -> name
-  value = getName()
+  value = getName.apply()
 }
 "#,
     );
@@ -3620,7 +3620,10 @@ g = new Greeter {}
 result = g?.missing("Hello")
 "#,
     );
-    assert!(error.contains("unknown method 'missing' on Object"));
+    assert!(
+        error.contains("Cannot find method `missing` in class `test#Greeter`."),
+        "{error}"
+    );
 }
 
 #[test]
@@ -3646,23 +3649,23 @@ g = new Greeter {}
 result = g?.name("Hello")
 "#,
     );
-    assert!(error.contains("cannot call non-function"));
+    assert!(
+        error.contains("Cannot find method `name` in class `test#Greeter`."),
+        "{error}"
+    );
 }
 
 #[test]
-fn zero_arg_field_call_returns_field_value() {
-    let json = eval(
-        r#"
-class Greeter {
-    name: String = "World"
-}
-g = new Greeter {}
-a = g.name()
-b = g?.name()
-"#,
-    );
-    assert_eq!(json["a"], "World");
-    assert_eq!(json["b"], "World");
+fn a_zero_arg_call_does_not_read_a_property() {
+    for call in ["g.name()", "g?.name()"] {
+        let error = eval_fails(&format!(
+            "class Greeter {{ name: String = \"World\" }}\ng = new Greeter {{}}\na = {call}"
+        ));
+        assert!(
+            error.contains("Cannot find method `name` in class `test#Greeter`."),
+            "{call}: {error}"
+        );
+    }
 }
 
 #[test]
@@ -3676,7 +3679,10 @@ g = new Greeter {}
 result = g.missing("Hello")
 "#,
     );
-    assert!(error.contains("unknown method 'missing' on Object"));
+    assert!(
+        error.contains("Cannot find method `missing` in class `test#Greeter`."),
+        "{error}"
+    );
 }
 
 #[test]

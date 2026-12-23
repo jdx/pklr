@@ -751,6 +751,7 @@ pub(super) fn display_forced(value: &Value) -> String {
 pub(super) fn is_unresolved_name(message: &str) -> bool {
     message
         .strip_prefix("Cannot find property `")
+        .or_else(|| message.strip_prefix("Cannot find method `"))
         .and_then(|rest| rest.strip_suffix("`."))
         .is_some_and(|name| !name.contains('`'))
 }

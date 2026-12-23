@@ -539,7 +539,7 @@ pub(super) fn inferred_new_type(
             TypeExpr::Nullable(inner) => ty = inner,
             TypeExpr::Named(name) => {
                 let name = name.trim_start_matches('*');
-                let Some(alias) = scope.get_type_alias(name) else {
+                let Some(alias) = alias_of(scope, name) else {
                     break;
                 };
                 if !seen.insert(name) {
@@ -602,7 +602,7 @@ pub(super) fn inferred_new_type(
 /// The type alias `name` stands for in `scope`, including one an importer
 /// bound for the module it imports as `m` (`m.A`, kept under `m#A` so only the
 /// default-value helpers, which need no more than its shape, see it).
-fn alias_of<'a>(scope: &'a Scope, name: &str) -> Option<&'a crate::parser::TypeExpr> {
+pub(super) fn alias_of<'a>(scope: &'a Scope, name: &str) -> Option<&'a crate::parser::TypeExpr> {
     scope.get_type_alias(name).or_else(|| {
         let (root, member) = name.split_once('.')?;
         scope.get_type_alias(&format!("{root}#{member}"))
@@ -1159,7 +1159,13 @@ pub(super) fn module_is_abstract(module: &Module) -> bool {
 pub(super) fn is_unresolved_template_error(message: &str) -> bool {
     message.contains("undefined variable")
         || message.contains("field not found")
-        || message.starts_with("Cannot find property")
+        || message.starts_with("Tried to read property `")
+        || is_missing_name_error(message)
+}
+
+/// Whether `message` says that a property or method was not found.
+pub(super) fn is_missing_name_error(message: &str) -> bool {
+    message.starts_with("Cannot find property") || message.starts_with("Cannot find method")
 }
 
 /// Pkl's error for reading `name` from an object that has no such member:
@@ -1277,7 +1283,10 @@ pub(super) fn pkl_value_text(value: &Value) -> String {
 
 /// The name of the module with identity `uri`: the one it declares, or else
 /// its file name without the extension.
-fn module_name_of<'a>(uri: &'a str, module_names: &'a HashMap<String, String>) -> &'a str {
+pub(super) fn module_name_of<'a>(
+    uri: &'a str,
+    module_names: &'a HashMap<String, String>,
+) -> &'a str {
     if let Some(name) = module_names.get(uri) {
         return name;
     }
@@ -2597,7 +2606,7 @@ pub(super) fn resolve_collection_type(
         }
         TypeExpr::Nullable(inner) => resolve_collection_type(inner, scope, depth + 1),
         TypeExpr::Named(name) => {
-            let alias = scope.get_type_alias(name.trim_start_matches('*'))?;
+            let alias = alias_of(scope, name.trim_start_matches('*'))?;
             resolve_collection_type(alias, scope, depth + 1)
         }
         TypeExpr::Constrained(base, _, BaseForm::Text) if base.contains('<') => {
