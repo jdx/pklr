@@ -758,11 +758,9 @@ impl Evaluator {
         // A module evaluated while another is being reflected reflects itself
         // on its own: its members appear one by one, so a default that failed
         // for want of one must not be kept for a later reflection.
-        let reflecting = std::mem::take(&mut self.reflecting_modules);
-        let defaults = std::mem::take(&mut self.reflected_defaults);
+        let reflection = std::mem::take(&mut self.reflection);
         let result = self.eval_open_module(module, path, depth, inherited_scope, requested_fields);
-        self.reflecting_modules = reflecting;
-        self.reflected_defaults = defaults;
+        self.reflection = reflection;
         self.open_bodies.pop();
         result
     }

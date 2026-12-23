@@ -315,12 +315,8 @@ pub struct Evaluator {
     /// The classes `pkl:reflect` is mirroring, so a class that reaches itself
     /// through a member's type is not mirrored again.
     reflecting_classes: Vec<String>,
-    /// How many modules `pkl:reflect` is describing, one inside another.
-    reflecting_modules: usize,
-    /// The default values of module properties found since the outermost of
-    /// them, by module and name. `None` while one is being evaluated: what it
-    /// reads may reflect the module again.
-    reflected_defaults: HashMap<(String, Name), Option<Value>>,
+    /// What `pkl:reflect` knows about the modules it is describing.
+    reflection: reflect::Reflection,
     /// Whether an evaluation moved to the large stack, so what the evaluator
     /// holds may be nested too deeply to free on a small one.
     grew: bool,

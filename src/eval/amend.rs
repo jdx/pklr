@@ -1215,6 +1215,11 @@ impl Evaluator {
                 expanded.push(entry.clone());
                 continue;
             };
+            let read: Vec<&str> = LISTING_PROPERTIES
+                .iter()
+                .copied()
+                .filter(|name| !scope.is_declared(name) && expr_mentions(cond, *name))
+                .collect();
             for (index, item) in items.iter().enumerate() {
                 let mut cond_scope = scope.child();
                 if let Value::Object(map, _) = item {
@@ -1224,7 +1229,7 @@ impl Evaluator {
                 }
                 cond_scope.set("this", item.clone());
                 if matches!(item, Value::List(_)) {
-                    bind_listing_receiver(&mut cond_scope, item);
+                    bind_listing_receiver(&mut cond_scope, item, &read);
                 }
                 if expect_bool(&self.eval_expr(cond, &cond_scope, depth + 1)?)? {
                     if !defined.insert(index as i64) {
@@ -3129,9 +3134,25 @@ fn literal_key(key: &Expr) -> Option<String> {
     }
 }
 
-/// Let a member predicate's condition read the properties of a `Listing`
-/// element by bare name, as it reads those of an object element.
-fn bind_listing_receiver(scope: &mut Scope, item: &Value) {
+/// The properties of a `Listing` that a member predicate can read by bare name.
+const LISTING_PROPERTIES: &[&str] = &[
+    "length",
+    "isEmpty",
+    "isNotEmpty",
+    "lastIndex",
+    "first",
+    "firstOrNull",
+    "last",
+    "lastOrNull",
+    "single",
+    "singleOrNull",
+    "isDistinct",
+];
+
+/// Let a member predicate's condition read the properties `names` of a
+/// `Listing` element by bare name, as it reads those of an object element.
+/// `names` leaves out what an enclosing body declares, which comes first.
+fn bind_listing_receiver(scope: &mut Scope, item: &Value, names: &[&str]) {
     let Value::List(items) = item else {
         return;
     };
@@ -3139,18 +3160,11 @@ fn bind_listing_receiver(scope: &mut Scope, item: &Value) {
     if items.kind() != ListKind::Listing {
         return;
     }
-    let len = items.len();
-    scope.set("length", Value::Int(len as i64));
-    scope.set("isEmpty", Value::Bool(len == 0));
-    scope.set("isNotEmpty", Value::Bool(len != 0));
-    scope.set("lastIndex", Value::Int(len as i64 - 1));
-    if let (Some(first), Some(last)) = (items.iter().next(), items.iter().last()) {
-        scope.set("first", first.clone());
-        scope.set("last", last.clone());
-    }
-    for name in ["isDistinct", "firstOrNull", "lastOrNull", "single"] {
-        if let Some(Ok(value)) = list_property(item, items, name) {
-            scope.set(name, value);
+    for name in names {
+        match list_property(item, items, name) {
+            Some(Ok(value)) => scope.set(name, value),
+            Some(Err(Error::Eval(message))) => scope.declare_poisoned(*name, message),
+            _ => {}
         }
     }
 }

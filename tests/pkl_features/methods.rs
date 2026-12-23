@@ -132,6 +132,45 @@ fn a_bare_call_reaches_this_before_a_method_the_module_inherits() {
 }
 
 #[test]
+fn a_missing_method_does_not_satisfy_a_constraint() {
+    for src in [
+        "class A {}\nr = new A {} is A((x) -> x.missing())",
+        "class A {}\nr: A((x) -> x.missing()) = new A {}",
+    ] {
+        let error = eval_fails(src);
+        assert!(
+            error.contains("Cannot find method `missing` in class `test#A`."),
+            "{src}: {error}"
+        );
+    }
+}
+
+#[test]
+fn a_member_predicate_reads_the_properties_of_a_listing_element() {
+    let base = "base = new Listing { new Listing { 1; 2 } }\n";
+    let matches = |condition: &str| {
+        eval(&format!("{base}res = (base) {{ [[{condition}]] = 0 }}"))["res"] == json!([0])
+    };
+    assert!(matches(
+        "length == 2 && lastIndex == 1 && !isEmpty && isNotEmpty"
+    ));
+    assert!(matches("isDistinct && first == 1 && lastOrNull == 2"));
+    assert!(matches("singleOrNull == null"));
+    // A failing property only fails a predicate that reads it.
+    assert!(!matches("false && single == 1"));
+    let error = eval_fails(&format!("{base}res = (base) {{ [[single == 1]] = 0 }}"));
+    assert!(
+        error.contains("Expected a single-element Listing."),
+        "{error}"
+    );
+    // As in pkl, what an enclosing body declares comes first.
+    let json = eval(&format!(
+        "local length = 9\nlocal single = 8\n{base}res = (base) {{ [[length == 9 && single == 8]] = 0 }}"
+    ));
+    assert_eq!(json["res"], json!([0]));
+}
+
+#[test]
 fn a_method_of_an_imported_class_calls_a_function_that_builds_the_class() {
     let lib = "const function make() = new Thing {}\nconst function twice(n) = new Thing { v = n * 2 }\nlocal const function secret(n) = new Thing { v = n }\nclass Thing {\n  v = 0\n  function again() = make()\n  function more(n) = twice(n)\n  function same() = secret(v)\n}\n";
     let json = eval_files(

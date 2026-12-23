@@ -564,6 +564,29 @@ fn type_variable(parameter: &Value) -> Result<Value> {
     }
 }
 
+/// What `pkl:reflect` knows about the modules it is describing, until the
+/// outermost is done.
+#[derive(Default)]
+pub(super) struct Reflection {
+    /// How many it is describing, one inside another.
+    modules: usize,
+    /// The default values of their properties, by module and name. `None`
+    /// while one is being evaluated: what it reads may reflect the module again.
+    defaults: HashMap<(String, Name), Option<Value>>,
+    /// How many defaults are being evaluated, one inside another.
+    evaluating: usize,
+    /// The `defaults` that read one still being evaluated.
+    pending: Vec<(String, Name)>,
+}
+
+/// The error of reading a default value that is needed to find itself.
+const PENDING_DEFAULT: &str =
+    "Cannot read the default value of a property while it is being evaluated.";
+
+fn is_pending_default(error: &Error) -> bool {
+    matches!(error, Error::Eval(message) if message.contains(PENDING_DEFAULT))
+}
+
 impl Evaluator {
     /// A call of a `pkl:reflect` function, such as `Class(c)`, `Module(m)`,
     /// `TypeAlias(a)` or `DeclaredType(d)`. `None` when `method` is not one of them.
@@ -862,11 +885,11 @@ impl Evaluator {
         scope: &Scope,
         depth: usize,
     ) -> Result<(Arc<Module>, Value)> {
-        self.reflecting_modules += 1;
+        self.reflection.modules += 1;
         let mirrored = self.mirror_module(identity, scope, depth);
-        self.reflecting_modules -= 1;
-        if self.reflecting_modules == 0 {
-            self.reflected_defaults.clear();
+        self.reflection.modules -= 1;
+        if self.reflection.modules == 0 {
+            self.reflection = Reflection::default();
         }
         mirrored
     }
@@ -890,6 +913,18 @@ impl Evaluator {
                 _ => {}
             }
         }
+        // The members read the module's own, whatever a parameter or an object
+        // around the call to `reflect.Module` has under their names.
+        let mut module_scope = scope.child();
+        if scope.type_namespace.as_deref() == Some(namespace)
+            && let Some(module @ Value::Object(props, _)) = scope.get("module")
+        {
+            for (name, value) in props.iter() {
+                module_scope.set(name, value.clone());
+            }
+            module_scope.set("this", module.clone());
+        }
+        let scope = &module_scope;
         let mut members = Vec::new();
         for entry in parsed.body.iter() {
             let Entry::Property(prop) = entry else {
@@ -1033,7 +1068,7 @@ impl Evaluator {
 
     /// The value `prop` declares, or null when evaluating it fails. A property
     /// of the module `module` is evaluated once, however often its module is
-    /// reflected on the way, and is null while it is being evaluated.
+    /// reflected on the way.
     fn default_value(
         &mut self,
         prop: &Property,
@@ -1041,21 +1076,53 @@ impl Evaluator {
         scope: &Scope,
         depth: usize,
     ) -> Value {
-        let key = module.map(|module| (module.to_string(), prop.name.clone()));
-        if let Some(key) = &key {
-            if let Some(known) = self.reflected_defaults.get(key) {
-                return known.clone().unwrap_or_default();
+        let Some(module) = module else {
+            return self
+                .eval_property(prop, scope, depth + 1)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+        };
+        let key = (module.to_string(), prop.name.clone());
+        match self.reflection.defaults.get(&key) {
+            Some(Some(known)) => return known.clone(),
+            Some(None) => {
+                self.failed_seen = true;
+                return Value::Failed(PENDING_DEFAULT.into());
             }
-            self.reflected_defaults.insert(key.clone(), None);
+            None => {}
         }
-        let value = self
+        self.reflection.defaults.insert(key.clone(), None);
+        self.reflection.evaluating += 1;
+        let result = self
             .eval_property(prop, scope, depth + 1)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        if let Some(key) = key {
-            self.reflected_defaults.insert(key, Some(value.clone()));
-        }
+            .map(Option::unwrap_or_default)
+            .and_then(|value| {
+                self.raise_deep_failed(&value)
+                    .map(|()| value.clone())
+                    .or_else(|error| {
+                        if is_pending_default(&error) {
+                            Err(error)
+                        } else {
+                            Ok(value)
+                        }
+                    })
+            });
+        self.reflection.evaluating -= 1;
+        let pending = matches!(&result, Err(error) if is_pending_default(error));
+        let value = if self.reflection.evaluating == 0 {
+            // What was found while this default was missing can be found now.
+            for key in std::mem::take(&mut self.reflection.pending) {
+                self.reflection.defaults.remove(&key);
+            }
+            result.unwrap_or_default()
+        } else if pending {
+            self.reflection.pending.push(key.clone());
+            Value::Failed(PENDING_DEFAULT.into())
+        } else {
+            result.unwrap_or_default()
+        };
+        self.reflection.defaults.insert(key, Some(value.clone()));
         value
     }
 

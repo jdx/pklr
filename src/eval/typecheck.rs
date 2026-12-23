@@ -1151,7 +1151,7 @@ impl Evaluator {
                             // class defaults of the value's members, cannot
                             // disprove the constraint.
                             Err(Error::Eval(message))
-                                if is_missing_name_error(&message)
+                                if message.starts_with("Cannot find property `")
                                     && matches!(val, Value::Object(_, Some(source))
                                             if source.kind == ObjectKind::Mapping || source.type_name.is_some()) =>
                             {

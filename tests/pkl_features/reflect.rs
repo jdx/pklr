@@ -561,3 +561,33 @@ fn a_module_evaluated_during_a_reflection_reflects_all_its_members() {
         json!({"m": "main", "x": {"b": "dep", "c": 3, "y": 2, "z": 3}})
     );
 }
+
+/// Evaluates `source`, whose `D` stands for reading a property's default.
+fn eval_reflecting_defaults(source: &str) -> serde_json::Value {
+    let temp = TestTempDir::new("pklr_reflect_defaults");
+    let path = temp.path().join("test.pkl");
+    let mut source = source.to_string();
+    for name in ["p", "x", "z"] {
+        source = source.replace(
+            &format!("D({name})"),
+            &format!("reflect.Module(module).moduleClass.properties[\"{name}\"].defaultValue"),
+        );
+    }
+    std::fs::write(&path, format!("import \"pkl:reflect\"\n{source}")).unwrap();
+    pklr::eval_to_json(&path).unwrap()
+}
+
+#[test]
+fn a_reflected_default_can_read_another() {
+    let json =
+        eval_reflecting_defaults("p = reflect.Module(module).name\nx = D(p)\nresult = D(x)\n");
+    assert_eq!(json, json!({"p": "test", "x": "test", "result": "test"}));
+}
+
+#[test]
+fn a_reflected_default_reads_the_members_of_its_module() {
+    let json = eval_reflecting_defaults(
+        "y = 2\nz = y + 1\no { local y = 10; r = D(z) }\nfunction f(y) = D(z)\nr = f(10)\nq = let (y = 20) D(z)\n",
+    );
+    assert_eq!(json, json!({"y": 2, "z": 3, "o": {"r": 3}, "r": 3, "q": 3}));
+}
