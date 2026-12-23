@@ -836,7 +836,7 @@ impl Evaluator {
                     .first()
                     .ok_or_else(|| Error::Eval("mapValues requires a function".into()))?;
                 let mut result = ObjectMap::default();
-                for (k, v) in map.iter() {
+                for (k, v) in without_methods(map.clone()).iter() {
                     let new_v =
                         self.invoke_lambda(lambda, &[Value::String(k.clone()), v.clone()], depth)?;
                     result.insert(k.clone(), new_v.into_entry_value());
@@ -848,7 +848,7 @@ impl Evaluator {
                     .first()
                     .ok_or_else(|| Error::Eval(format!("{name} requires a function")))?;
                 let wanted = name == "any";
-                for (k, v) in map.iter() {
+                for (k, v) in without_methods(map.clone()).iter() {
                     let key = self.entry_key_value(k);
                     let result = self.invoke_lambda(lambda, &[key, v.clone()], depth)?;
                     if is_truthy(&result) == wanted {
@@ -862,7 +862,7 @@ impl Evaluator {
                     .first()
                     .ok_or_else(|| Error::Eval("filter requires a function".into()))?;
                 let mut result = ObjectMap::default();
-                for (k, v) in map.iter() {
+                for (k, v) in without_methods(map.clone()).iter() {
                     let keep =
                         self.invoke_lambda(lambda, &[Value::String(k.clone()), v.clone()], depth)?;
                     if is_truthy(&keep) {

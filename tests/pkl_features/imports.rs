@@ -5322,10 +5322,12 @@ both = c.a + c.a()
 shadowed = g(5)
 keys = c.toMap().keys.toList()
 declaresProperty = c.hasProperty("a")
+mapped = c.mapValues((key, value) -> 9)
 "#,
     );
     assert_eq!(json["both"], serde_json::json!(3));
     assert_eq!(json["shadowed"], serde_json::json!(1));
     assert_eq!(json["keys"], serde_json::json!(["a"]));
     assert_eq!(json["declaresProperty"], serde_json::json!(true));
+    assert_eq!(json["mapped"], serde_json::json!({ "a": 9 }));
 }
