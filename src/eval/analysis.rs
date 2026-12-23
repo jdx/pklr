@@ -3104,17 +3104,26 @@ impl Needle for NeedleSet<'_> {
 /// nested bodies, lambdas and type constraints, ignoring shadowing. Cheaper
 /// than collecting every name when only one matters.
 /// Whether building an instance of the class with this `body` may call the
-/// method stored as `key`: a property mentions it, or mentions a method of the
-/// class, which may call it in turn.
+/// method stored as `key`: a property mentions it, directly or through the
+/// methods of the class that the property mentions.
 fn construction_may_call(body: &[Entry], key: &str) -> bool {
-    let is_method = |entry: &Entry| matches!(entry, Entry::Property(prop) if prop.is_method);
-    body.iter().filter(|entry| !is_method(entry)).any(|entry| {
-        entry_mentions(entry, key)
-            || body.iter().any(|other| {
-                matches!(other, Entry::Property(prop)
-                    if prop.is_method && entry_mentions(entry, &*prop.name))
-            })
-    })
+    let (mut uncalled, mut called): (Vec<&Entry>, Vec<&Entry>) = body
+        .iter()
+        .partition(|entry| matches!(entry, Entry::Property(prop) if prop.is_method));
+    while let Some(entry) = called.pop() {
+        if entry_mentions(entry, key) {
+            return true;
+        }
+        uncalled.retain(|method| {
+            let mentioned = matches!(method, Entry::Property(prop)
+                if entry_mentions(entry, &*prop.name));
+            if mentioned {
+                called.push(method);
+            }
+            !mentioned
+        });
+    }
+    false
 }
 
 pub(super) fn entries_mention<N: Needle + ?Sized>(entries: &[Entry], name: &N) -> bool {

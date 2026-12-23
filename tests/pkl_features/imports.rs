@@ -5397,3 +5397,36 @@ r = new C {}.go()
     );
     assert_eq!(json["r"], serde_json::json!(7));
 }
+
+#[test]
+fn a_default_calling_an_unrelated_method_does_not_reorder_the_class() {
+    let json = eval(
+        r#"
+class C {
+  n = 7
+  d = one()
+  function one() = 1
+  function go() = make()
+}
+const function make() = new C {}.n
+r = new C {}.go()
+"#,
+    );
+    assert_eq!(json["r"], serde_json::json!(7));
+}
+
+#[test]
+fn a_class_default_can_reach_a_function_through_the_class_methods() {
+    let json = eval(
+        r#"
+class C {
+  d = one()
+  function one() = two()
+  function two() = make()
+}
+const function make() = if (false) new C {}.d else 1
+r = new C {}.d
+"#,
+    );
+    assert_eq!(json["r"], serde_json::json!(1));
+}
