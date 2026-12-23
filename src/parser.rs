@@ -111,6 +111,32 @@ pub(crate) fn method_key(name: &str) -> String {
     format!("{name}{METHOD_KEY_SUFFIX}")
 }
 
+/// A bloom filter of the method names declared by any module parsed so far.
+static DECLARED_METHODS: [std::sync::atomic::AtomicU64; 64] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 64];
+
+/// The word and bit of [`DECLARED_METHODS`] that stand for `name`.
+fn method_bit(name: &str) -> (usize, u64) {
+    let hash = std::hash::BuildHasher::hash_one(&rustc_hash::FxBuildHasher, name);
+    // The high bits are the best mixed.
+    ((hash >> 58) as usize, 1 << ((hash >> 52) & 63))
+}
+
+/// [`method_key`], for a method declaration.
+fn declare_method(name: &str) -> String {
+    let (word, bit) = method_bit(name);
+    DECLARED_METHODS[word].fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+    method_key(name)
+}
+
+/// [`method_key`] if a method of this name may exist. Dependency analysis asks
+/// for every identifier, and few of them name a method.
+pub(crate) fn declared_method_key(name: &str) -> Option<String> {
+    let (word, bit) = method_bit(name);
+    (DECLARED_METHODS[word].load(std::sync::atomic::Ordering::Relaxed) & bit != 0)
+        .then(|| method_key(name))
+}
+
 /// The name a method was declared with, given its member name.
 pub(crate) fn method_name(key: &str) -> &str {
     key.strip_suffix(METHOD_KEY_SUFFIX).unwrap_or(key)

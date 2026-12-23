@@ -685,7 +685,7 @@ impl<'a> Parser<'a> {
         let body = check_signature(&params, return_type.as_ref(), body);
         let params: Vec<String> = params.into_iter().map(|(name, _)| name).collect();
         Ok(Some(Entry::Property(std::sync::Arc::new(Property {
-            name: crate::parser::method_key(&name).into(),
+            name: crate::parser::declare_method(&name).into(),
             type_ann: None,
             value: Some(Expr::Lambda(params.into(), std::sync::Arc::new(body))),
             body: None,

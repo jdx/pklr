@@ -2652,7 +2652,9 @@ fn collect_expr_refs_in(
                 insert_name!(refs.values, name);
             }
             // A method is not shadowed by a variable of its name.
-            insert_name!(refs.values, &crate::parser::method_key(name));
+            if let Some(key) = crate::parser::declared_method_key(name) {
+                insert_name!(refs.values, &key);
+            }
         }
         Expr::New(type_name, entries, generic_params) => {
             if let Some(type_name) = type_name {
@@ -2884,7 +2886,9 @@ pub(super) fn collect_unshadowed_names(expr: &Expr, names: &mut HashSet<Name>) {
         Expr::Ident(name) => {
             insert_name!(names, name);
             // A method of that name, which is stored under its own.
-            insert_name!(names, &crate::parser::method_key(name));
+            if let Some(key) = crate::parser::declared_method_key(name) {
+                insert_name!(names, &key);
+            }
         }
         Expr::New(type_name, entries, generic_params) => {
             if type_name.is_some() || !generic_params.is_empty() {
@@ -3144,7 +3148,10 @@ fn type_name_mentions<N: Needle + ?Sized>(type_name: &str, name: &N) -> bool {
 
 pub(super) fn expr_mentions<N: Needle + ?Sized>(expr: &Expr, name: &N) -> bool {
     match expr {
-        Expr::Ident(ident) => name.is(ident) || name.is(&crate::parser::method_key(ident)),
+        Expr::Ident(ident) => {
+            name.is(ident)
+                || crate::parser::declared_method_key(ident).is_some_and(|key| name.is(&key))
+        }
         Expr::New(type_name, entries, generic_params) => {
             type_name
                 .iter()
