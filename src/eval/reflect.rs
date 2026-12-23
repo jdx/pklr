@@ -923,11 +923,31 @@ impl Evaluator {
             // before the members of an object that reads it.
             let declared: HashSet<&str> =
                 parsed.body.iter().filter_map(module_member_name).collect();
+            let locals = super::module::module_local_names(&parsed);
             for (name, value) in props.iter() {
+                // An inherited member that a `local` hides.
+                if locals.contains(&**name) {
+                    continue;
+                }
                 if declared.contains(&**name) {
                     module_scope.declare(name, value.clone());
                 } else {
                     module_scope.set(name, value.clone());
+                }
+            }
+            if let Some(known) = self.module_locals.get(namespace) {
+                for name in &locals {
+                    match known.get(&**name) {
+                        Some(value) => module_scope.declare(&**name, value.clone()),
+                        // It has not been evaluated yet, or failed.
+                        None => module_scope.declare_poisoned(
+                            &**name,
+                            format!(
+                                "Cannot find property `{}`.",
+                                crate::parser::method_name(name)
+                            ),
+                        ),
+                    }
                 }
             }
             module_scope.set("this", module.clone());

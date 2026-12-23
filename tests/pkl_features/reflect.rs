@@ -620,3 +620,41 @@ fn a_reflected_default_equals_the_property_when_a_predicate_reads_the_module() {
     assert_eq!(json["z"], json!([[1, 2]]));
     assert_eq!(json["r"], json!([[1, 2]]));
 }
+
+#[test]
+fn a_reflected_default_reads_the_locals_of_its_module() {
+    // Not what a parameter, `let` or object around the call has under the
+    // name, nor what a function that does not mention the local lacks.
+    let json = eval_reflecting_defaults(
+        "local y = 2\nz = y + 1\nfunction f(y) = D(z)\nfunction g() = D(z)\nfrom {\n  f(10)\n  g()\n  let (y = 20) D(z)\n  List(1).map((y) -> D(z)).first\n}\no { local y = 30; r = D(z) }\n",
+    );
+    assert_eq!(json, json!({"z": 3, "from": [3, 3, 3, 3], "o": {"r": 3}}));
+}
+
+#[test]
+fn a_reflected_default_reads_a_local_that_hides_an_inherited_member() {
+    let temp = TestTempDir::new("pklr_reflect_hidden");
+    std::fs::write(temp.path().join("base.pkl"), "open module base\ny = 5\n").unwrap();
+    let path = temp.path().join("test.pkl");
+    std::fs::write(
+        &path,
+        "extends \"base.pkl\"\nimport \"pkl:reflect\"\nlocal y = 2\nz = y + 1\nr = reflect.Module(module).moduleClass.properties[\"z\"].defaultValue\n",
+    )
+    .unwrap();
+    let json = pklr::eval_to_json(&path).unwrap();
+    assert_eq!(json, json!({"y": 5, "z": 3, "r": 3}));
+
+    // A local that reads an inherited member sees what this module changes.
+    std::fs::write(
+        temp.path().join("base.pkl"),
+        "open module base\na = 1\nb = a + 1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &path,
+        "extends \"base.pkl\"\nimport \"pkl:reflect\"\nlocal y = b\nz = y + 1\nr = List(reflect.Module(module).moduleClass.properties[\"z\"].defaultValue, y).first\na = 5\n",
+    )
+    .unwrap();
+    let json = pklr::eval_to_json(&path).unwrap();
+    assert_eq!(json, json!({"a": 5, "b": 6, "z": 7, "r": 7}));
+}

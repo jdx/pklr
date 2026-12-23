@@ -2204,6 +2204,8 @@ impl Evaluator {
                         change = change.then(scope.get(&prop.name), &value, can_stop);
                         scope.set(&prop.name, value.clone());
                         if has_modifier(&prop.modifiers, Modifier::Local) {
+                            let namespace = scope.type_namespace.as_deref();
+                            self.keep_reflected_local(namespace, &prop.name, &value);
                             continue;
                         }
                         change = change.then(all_props.get(prop.name.as_ref()), &value, can_stop);
@@ -2331,6 +2333,16 @@ impl Evaluator {
         // the members that read them, until a pass changes nothing.
         let mut previous_failures: Option<HashMap<&str, String>> = None;
         let methods = module_methods(body);
+        let reflecting = scope.type_namespace.clone().filter(|_| {
+            module
+                .imports
+                .iter()
+                .any(|import| import.uri == reflect::MODULE)
+        });
+        if let Some(namespace) = &reflecting {
+            self.module_locals
+                .insert(namespace.clone(), HashMap::default());
+        }
         let mut awaited: HashMap<&str, String> = HashMap::default();
         for _ in 0..=plan.order.len() {
             for index in todo {
@@ -2365,6 +2377,7 @@ impl Evaluator {
                                 if let Some(name) = awaited.get(prop.name.as_ref()) {
                                     self.module_methods.insert(name.clone(), val.clone());
                                 }
+                                self.keep_reflected_local(reflecting.as_deref(), &prop.name, &val);
                                 scope.declare(&prop.name, val);
                             }
                             Err(Error::Eval(message)) => {
@@ -2398,6 +2411,13 @@ impl Evaluator {
                                 scope.set_member_poison(name, None);
                                 scope.declare(name, defaults.clone());
                                 self.register_reference_class(&defaults);
+                                if class_mods.contains(&Modifier::Local) {
+                                    self.keep_reflected_local(
+                                        reflecting.as_deref(),
+                                        name,
+                                        &defaults,
+                                    );
+                                }
                                 // The live `this`/`module` hold the class as a
                                 // declared member too, so rendering them skips it.
                                 // A `local` class is no member of the module.
@@ -2599,6 +2619,16 @@ impl Evaluator {
             evaluated,
             failed,
         })
+    }
+
+    /// Keep the value of a `local` member of the module `namespace`, if that
+    /// may be reflected.
+    fn keep_reflected_local(&mut self, namespace: Option<&str>, name: &str, value: &Value) {
+        if let Some(namespace) = namespace
+            && let Some(locals) = self.module_locals.get_mut(namespace)
+        {
+            locals.insert(nm(name), value.clone());
+        }
     }
 
     /// Load the module `module` amends, whose members are this module's
@@ -4165,7 +4195,7 @@ fn base_amendment_scope(prop: &Property, scope: &Scope) -> Option<Scope> {
 
 /// The `local` properties, methods, classes and type aliases `module`
 /// declares at its top level.
-fn module_local_names(module: &Module) -> HashSet<Arc<str>> {
+pub(super) fn module_local_names(module: &Module) -> HashSet<Arc<str>> {
     module
         .body
         .iter()
