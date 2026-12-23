@@ -2919,7 +2919,7 @@ fn shadow_entry_reads(entry: &Entry, shadowed: &[(Name, Value)], nested: bool) -
     let reads = property_reference_names(prop);
     let seen: Vec<(Name, Value)> = shadowed
         .iter()
-        .filter(|(name, _)| reads.contains(name) && *name != prop.name)
+        .filter(|(name, _)| reads.contains(crate::parser::method_name(name)) && *name != prop.name)
         .cloned()
         .collect();
     let type_ann = prop

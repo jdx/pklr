@@ -12,6 +12,19 @@ macro_rules! insert_name {
     }};
 }
 
+/// The member name and receiver a call `base.name()` may read besides `name`:
+/// methods are stored under their own names (see
+/// [`method_key`](crate::parser::method_key)). Bare names are handled where
+/// identifiers are collected.
+fn called_method_key(callee: &Expr) -> Option<(&Expr, String)> {
+    match callee {
+        Expr::Field(base, name) | Expr::NullSafeField(base, name) => {
+            Some((base, crate::parser::method_key(name)))
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn analysis_entries_for_requested_fields(
     entries: &[Entry],
     requested_fields: Option<&HashSet<Name>>,
@@ -1113,6 +1126,12 @@ fn collect_sibling_field_refs_expr_in(
             collect_sibling_field_refs_entries_in(entries, refs, shadowed);
         }
         Expr::Call(callee, args) => {
+            if let Some((receiver, key)) = called_method_key(callee)
+                && is_module_sibling_ref(receiver, include_this)
+                && !(shadowed && is_module_name(receiver))
+            {
+                insert_name!(refs, &key);
+            }
             collect_sibling_field_refs_expr_in(callee, refs, include_this, shadowed);
             for arg in args {
                 collect_sibling_field_refs_expr_in(arg, refs, include_this, shadowed);
@@ -2046,6 +2065,9 @@ fn collect_field_names_expr(expr: &Expr, out: &mut HashSet<Name>) {
             if args.iter().any(may_be_object) {
                 insert_name!(out, DYNAMIC_SIBLING_REF);
             }
+            if let Some((_, key)) = called_method_key(callee) {
+                insert_name!(out, &key);
+            }
             collect_field_names_expr(callee, out);
             for arg in args {
                 collect_field_names_expr(arg, out);
@@ -2185,9 +2207,39 @@ pub(super) fn module_evaluation_plan(entries: &[Entry]) -> EvaluationPlan {
         }
         false
     };
+    let type_names: HashSet<&str> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            Entry::ClassDef(name, ..) | Entry::TypeAlias(name, ..) => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
     let deps: Vec<Vec<usize>> = (0..entries.len())
         .map(|i| {
             let mut deps = static_deps[i].clone();
+            // A class and a method may use each other. The class goes first
+            // unless building an instance may call the method: a later call on
+            // an instance still finds it, while the method's body and
+            // signature need the class. A method that shares its name with a
+            // type never goes first.
+            if let Entry::ClassDef(_, _, _, body) = &entries[i] {
+                // Found once per class, and only if a method is in a cycle.
+                let mut construction = None;
+                deps.retain(|&j| {
+                    let Some(key) = module_member_name(&entries[j]) else {
+                        return true;
+                    };
+                    let method = crate::parser::method_name(key);
+                    let goes_after = method != key
+                        && reaches(j, i)
+                        && (type_names.contains(method)
+                            || !construction
+                                .get_or_insert_with(|| construction_entries(body))
+                                .iter()
+                                .any(|entry| entry_mentions(entry, key)));
+                    !goes_after
+                });
+            }
             if dynamic[i] {
                 deps.extend((0..entries.len()).filter(|&j| {
                     j != i
@@ -2618,6 +2670,10 @@ fn collect_expr_refs_in(
             if !shadows.values.contains(name.as_str()) {
                 insert_name!(refs.values, name);
             }
+            // A method is not shadowed by a variable of its name.
+            if let Some(key) = crate::parser::declared_method_key(name) {
+                insert_name!(refs.values, &key);
+            }
         }
         Expr::New(type_name, entries, generic_params) => {
             if let Some(type_name) = type_name {
@@ -2636,6 +2692,11 @@ fn collect_expr_refs_in(
             collect_expr_refs_in(index, refs, shadows, aliases, definitions);
         }
         Expr::Call(callee, args) => {
+            if let Some((receiver, key)) = called_method_key(callee)
+                && is_module_sibling_ref(receiver, true)
+            {
+                insert_name!(refs.values, &key);
+            }
             collect_expr_refs_in(callee, refs, shadows, aliases, definitions);
             for arg in args {
                 collect_expr_refs_in(arg, refs, shadows, aliases, definitions);
@@ -2843,6 +2904,10 @@ pub(super) fn collect_unshadowed_names(expr: &Expr, names: &mut HashSet<Name>) {
     match expr {
         Expr::Ident(name) => {
             insert_name!(names, name);
+            // A method of that name, which is stored under its own.
+            if let Some(key) = crate::parser::declared_method_key(name) {
+                insert_name!(names, &key);
+            }
         }
         Expr::New(type_name, entries, generic_params) => {
             if type_name.is_some() || !generic_params.is_empty() {
@@ -3045,6 +3110,27 @@ impl Needle for NeedleSet<'_> {
 /// Whether `name` appears as an identifier anywhere in `entries`, including
 /// nested bodies, lambdas and type constraints, ignoring shadowing. Cheaper
 /// than collecting every name when only one matters.
+/// The entries of a class `body` that building an instance may run: its
+/// properties, and the methods they mention, directly or through each other.
+fn construction_entries(body: &[Entry]) -> Vec<&Entry> {
+    let (mut uncalled, mut called): (Vec<&Entry>, Vec<&Entry>) = body
+        .iter()
+        .partition(|entry| matches!(entry, Entry::Property(prop) if prop.is_method));
+    let mut next = 0;
+    while let Some(&entry) = called.get(next) {
+        next += 1;
+        uncalled.retain(|method| {
+            let mentioned = matches!(method, Entry::Property(prop)
+                if entry_mentions(entry, &*prop.name));
+            if mentioned {
+                called.push(method);
+            }
+            !mentioned
+        });
+    }
+    called
+}
+
 pub(super) fn entries_mention<N: Needle + ?Sized>(entries: &[Entry], name: &N) -> bool {
     entries.iter().any(|entry| entry_mentions(entry, name))
 }
@@ -3102,7 +3188,10 @@ fn type_name_mentions<N: Needle + ?Sized>(type_name: &str, name: &N) -> bool {
 
 pub(super) fn expr_mentions<N: Needle + ?Sized>(expr: &Expr, name: &N) -> bool {
     match expr {
-        Expr::Ident(ident) => name.is(ident),
+        Expr::Ident(ident) => {
+            name.is(ident)
+                || crate::parser::declared_method_key(ident).is_some_and(|key| name.is(&key))
+        }
         Expr::New(type_name, entries, generic_params) => {
             type_name
                 .iter()
@@ -3117,7 +3206,9 @@ pub(super) fn expr_mentions<N: Needle + ?Sized>(expr: &Expr, name: &N) -> bool {
             expr_mentions(base, name) || expr_mentions(index, name)
         }
         Expr::Call(callee, args) => {
-            expr_mentions(callee, name) || args.iter().any(|arg| expr_mentions(arg, name))
+            called_method_key(callee).is_some_and(|(_, key)| name.is(&key))
+                || expr_mentions(callee, name)
+                || args.iter().any(|arg| expr_mentions(arg, name))
         }
         Expr::If(cond, then_expr, else_expr) => {
             expr_mentions(cond, name)

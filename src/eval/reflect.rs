@@ -1030,9 +1030,9 @@ impl Evaluator {
             }
             _ => Vec::new(),
         };
-        let signature = signatures
-            .iter()
-            .find(|signature| prop.is_method && signature.name == prop.name);
+        let signature = signatures.iter().find(|signature| {
+            prop.is_method && *signature.name == *crate::parser::method_name(&prop.name)
+        });
         let (ty, parameter_types) = self.signature_types(prop, signature, scope, depth)?;
         let default = match &prop.value {
             Some(_) if !prop.is_method => self
@@ -1044,7 +1044,7 @@ impl Evaluator {
         };
         Ok(MemberData {
             is_method: prop.is_method,
-            name: prop.name.to_string(),
+            name: crate::parser::method_name(&prop.name).to_string(),
             location,
             doc: prop.doc.as_deref().map(str::to_string),
             annotations: self.eval_annotations(&prop.annotations, scope, depth)?,

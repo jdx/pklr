@@ -4991,3 +4991,457 @@ items { ["x"] = new Step {} }
     let val = pklr::eval_to_json(&dir.join("body.pkl")).unwrap();
     assert_eq!(val["items"]["x"]["name"], "body");
 }
+
+#[test]
+fn method_and_class_may_share_a_name() {
+    let value = eval(
+        r#"
+class Version { major: Int; function next(): Version = Version("\(major + 1)") }
+const function Version(s: String): Version = new Version { major = s.toInt() }
+a = Version("2").next().major
+b = new Version { major = 3 }.major
+c: Version = Version("4")
+d = c is Version
+"#,
+    );
+    assert_eq!(value["a"], 3);
+    assert_eq!(value["b"], 3);
+    assert_eq!(value["c"]["major"], 4);
+    assert_eq!(value["d"], true);
+}
+
+#[test]
+fn semver_versions_parse_compare_and_print() {
+    let value = eval(
+        r#"
+import "pkl:semver"
+local v: semver.Version = semver.Version("1.2.3-rc.1+b5")
+text = v.toString()
+normal = v.toNormal().toString()
+older = v.isLessThan(semver.Version("1.2.3"))
+typed = v is semver.Version
+invalid = semver.parseOrNull("1.2")
+lowest = List(semver.Version("2.0.0"), semver.Version("1.9.0")).minWith(semver.comparator).toString()
+"#,
+    );
+    assert_eq!(value["text"], "1.2.3-rc.1+b5");
+    assert_eq!(value["normal"], "1.2.3");
+    assert_eq!(value["older"], true);
+    assert_eq!(value["typed"], true);
+    assert_eq!(value["invalid"], serde_json::Value::Null);
+    assert_eq!(value["lowest"], "1.9.0");
+}
+
+#[test]
+fn semver_version_can_key_an_output_converter() {
+    let value = eval_with_converters(
+        r#"
+import "pkl:semver"
+v = semver.Version("1.2.3")
+output {
+  renderer = new JsonRenderer {
+    converters { [semver.Version] = (it) -> it.toString() }
+  }
+}
+"#,
+    );
+    assert_eq!(value["v"], "1.2.3");
+}
+
+#[test]
+fn semver_rejects_an_invalid_version() {
+    let error = eval_fails(
+        r#"
+import "pkl:semver"
+v = semver.Version("nope")
+"#,
+    );
+    assert!(error.contains("not a valid semantic version"), "{error}");
+}
+
+#[test]
+fn local_method_and_class_of_one_name_survive_amending() {
+    let temp = TestTempDir::new("pklr_test_method_class_amend");
+    std::fs::write(
+        temp.path().join("base.pkl"),
+        r#"
+open module base
+local class L { n = 1 }
+local function L() = new L {}
+d = L().n
+"#,
+    )
+    .unwrap();
+    let child = temp.path().join("child.pkl");
+    std::fs::write(&child, "amends \"base.pkl\"\n").unwrap();
+    let value = Evaluator::new()
+        .eval_source(&std::fs::read_to_string(&child).unwrap(), &child)
+        .unwrap()
+        .to_json();
+    assert_eq!(value["d"], 1);
+}
+
+#[test]
+fn semver_orders_pre_releases() {
+    let dir = TestTempDir::new("semver_orders_pre_releases");
+    let path = dir.path().join("main.pkl");
+    std::fs::write(
+        &path,
+        r#"
+import "pkl:semver"
+local v = (s) -> semver.Version(s)
+alpha = v.apply("1.0.0-alpha").isLessThan(v.apply("1.0.0-beta"))
+reversed = v.apply("1.0.0-beta").isLessThan(v.apply("1.0.0-alpha"))
+numeric = v.apply("1.0.0-beta.11").isGreaterThan(v.apply("1.0.0-beta.2"))
+itself = v.apply("1.0.0-rc.1").isLessThan(v.apply("1.0.0-rc.1"))
+"#,
+    )
+    .unwrap();
+    let json = pklr::eval_to_json(&path).unwrap();
+    assert_eq!(json["alpha"], true);
+    assert_eq!(json["reversed"], false);
+    assert_eq!(json["numeric"], true);
+    assert_eq!(json["itself"], false);
+}
+
+#[test]
+fn local_methods_read_the_receivers_hidden_members() {
+    let dir = TestTempDir::new("local_methods_read_the_receivers_hidden_members");
+    let path = dir.path().join("main.pkl");
+    std::fs::write(
+        &path,
+        r#"
+class P {
+  s: String?
+  hidden ids: String = s ?? "none"
+  function both(o) = helper(o)
+  local function helper(o) = List(ids, o.ids, deeper())
+  local function deeper() = ids
+}
+a = new P { s = "a" }
+r = a.both(new P { s = "b" })
+"#,
+    )
+    .unwrap();
+    let json = pklr::eval_to_json(&path).unwrap();
+    assert_eq!(json["r"], serde_json::json!(["a", "b", "a"]));
+}
+
+#[test]
+fn method_sharing_a_type_name_is_found_however_it_is_reached() {
+    let dir = TestTempDir::new("method_sharing_a_type_name_is_found");
+    std::fs::write(
+        dir.path().join("lib.pkl"),
+        r#"
+class V { n: Int }
+function V(s: Int): V = new { n = s }
+bare = V(1).n
+qualified = module.V(2).n
+nullSafe = this?.V(3).n
+captured = List(4).map((x) -> V(x).n)
+"#,
+    )
+    .unwrap();
+    // Each import narrows the library to one member.
+    for (member, expected) in [
+        ("bare", serde_json::json!(1)),
+        ("qualified", serde_json::json!(2)),
+        ("nullSafe", serde_json::json!(3)),
+        ("captured", serde_json::json!([4])),
+    ] {
+        let path = dir.path().join(format!("{member}.pkl"));
+        std::fs::write(&path, format!("import \"lib.pkl\"\nr = lib.{member}\n")).unwrap();
+        assert_eq!(
+            pklr::eval_to_json(&path).unwrap()["r"],
+            expected,
+            "{member}"
+        );
+    }
+}
+
+#[test]
+fn method_sharing_a_type_name_does_not_collide_with_a_quoted_name() {
+    let dir = TestTempDir::new("method_sharing_a_type_name_quoted");
+    let path = dir.path().join("main.pkl");
+    std::fs::write(
+        &path,
+        "class V {}\nfunction V() = 0\nfunction f() = 1\nfunction `f()`() = 2\nr = f()\n",
+    )
+    .unwrap();
+    assert_eq!(pklr::eval_to_json(&path).unwrap()["r"], 1);
+}
+
+#[test]
+fn a_function_shadowing_a_local_method_keeps_its_own_scope() {
+    let value = eval(
+        r#"
+const prefix = "outer"
+const make = (x) -> (y) -> "\(prefix) \(y)"
+class C {
+  hidden prefix: String = "hidden"
+  local function f(n) = prefix
+  function run() = let (f = make.apply(0)) f.apply(1)
+  function own() = f(1)
+}
+shadowed = new C {}.run()
+own = new C { prefix = "mine" }.own()
+"#,
+    );
+    assert_eq!(value["shadowed"], "outer 1");
+    assert_eq!(value["own"], "mine");
+}
+
+#[test]
+fn a_local_method_naming_a_type_alias_reads_hidden_members() {
+    let value = eval(
+        r#"
+class C {
+  hidden h: String = "default"
+  local function f(n: Int): T = h
+  local function g(): T = h
+  function run() = f(1) + g()
+}
+typealias T = String
+a = new C { h = "mine" }.run()
+"#,
+    );
+    assert_eq!(value["a"], "minemine");
+}
+
+#[test]
+fn a_class_method_is_nearer_than_a_module_method_sharing_a_type_name() {
+    let value = eval(
+        r#"
+class V {}
+function V() = 1
+open class B {
+  function V() = 2
+}
+class C extends B {
+  function run() = V()
+}
+r = new C {}.run()
+s = V()
+"#,
+    );
+    assert_eq!(value["r"], 2);
+    assert_eq!(value["s"], 1);
+}
+
+#[test]
+fn a_method_sharing_a_type_name_is_inherited_and_overridden_across_modules() {
+    let dir = TestTempDir::new("shared_method_inheritance");
+    std::fs::write(
+        dir.path().join("base.pkl"),
+        "open module base\nclass V {}\nfunction V() = 1\nfunction call() = V()\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("child.pkl"), "extends \"base.pkl\"\n").unwrap();
+    std::fs::write(
+        dir.path().join("super.pkl"),
+        "extends \"base.pkl\"\nr = super.V()\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("override.pkl"),
+        "extends \"base.pkl\"\nfunction V() = 2\nr = V()\ns = call()\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("narrow.pkl"),
+        "import \"child.pkl\" as child\nr = child.V()\n",
+    )
+    .unwrap();
+
+    let value = |file: &str| pklr::eval_to_json(&dir.path().join(file)).unwrap();
+    assert_eq!(value("super.pkl")["r"], 1);
+    let overridden = value("override.pkl");
+    assert_eq!(overridden["r"], 2);
+    assert_eq!(overridden["s"], 2);
+    assert_eq!(value("narrow.pkl")["r"], 1);
+}
+
+#[test]
+fn a_class_method_is_nearer_than_a_module_method_from_a_nested_object() {
+    let value = eval(
+        r#"
+class V {}
+function V() = 1
+class C {
+  function V() = 2
+  function run() = new Dynamic { x = V() }
+  p = new Dynamic { y = new Dynamic { z = V() } }
+  q = V()
+}
+a = new C {}.run().x
+b = new C {}.p.y.z
+c = new C {}.q
+d = new Dynamic { x = V() }.x
+"#,
+    );
+    assert_eq!(value["a"], 2);
+    assert_eq!(value["b"], 2);
+    assert_eq!(value["c"], 2);
+    assert_eq!(value["d"], 1);
+}
+
+#[test]
+fn a_narrowed_import_keeps_an_override_of_a_method_sharing_a_type_name() {
+    let dir = TestTempDir::new("shared_method_narrowed_override");
+    std::fs::write(
+        dir.path().join("base.pkl"),
+        "open module base\nclass V {}\nfunction V() = 1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("over.pkl"),
+        "extends \"base.pkl\"\nfunction V() = two()\nfunction two() = 2\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("main.pkl"),
+        "import \"over.pkl\" as over\nr = over.V()\n",
+    )
+    .unwrap();
+    let value = pklr::eval_to_json(&dir.path().join("main.pkl")).unwrap();
+    assert_eq!(value["r"], 2);
+}
+
+#[test]
+fn methods_are_kept_apart_from_parameters_properties_and_members() {
+    let json = eval(
+        r#"
+class C {
+  a = 1
+  function a() = 2
+}
+function f() = 1
+function g(f) = f()
+c = new C {}
+both = c.a + c.a()
+shadowed = g(5)
+keys = c.toMap().keys.toList()
+declaresProperty = c.hasProperty("a")
+mapped = c.mapValues((key, value) -> 9)
+suffixed = Map("x\u{0}()", 1).filter((key, value) -> true).values
+"#,
+    );
+    assert_eq!(json["both"], serde_json::json!(3));
+    assert_eq!(json["shadowed"], serde_json::json!(1));
+    assert_eq!(json["keys"], serde_json::json!(["a"]));
+    assert_eq!(json["declaresProperty"], serde_json::json!(true));
+    assert_eq!(json["mapped"], serde_json::json!({ "a": 9 }));
+    assert_eq!(json["suffixed"], serde_json::json!([1]));
+}
+
+#[test]
+fn imported_methods_win_over_built_in_ones() {
+    let dir = TestTempDir::new("pklr_test_imported_methods_over_built_ins");
+    std::fs::write(
+        dir.path().join("lib.pkl"),
+        "function getOrNull(key) = 42\nfunction fold(key) = 42\nfunction toMap(key) = 42\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("main.pkl"),
+        "import \"lib.pkl\"\nr = List(lib.getOrNull(0), lib.fold(0), lib.toMap(0))\n",
+    )
+    .unwrap();
+    let value = pklr::eval_to_json(&dir.path().join("main.pkl")).unwrap();
+    assert_eq!(value["r"], serde_json::json!([42, 42, 42]));
+}
+
+#[test]
+fn a_declared_int_seq_method_replaces_the_built_in() {
+    let json = eval(
+        r#"
+class S { function step(n) = 42 }
+function IntSeq(a, b) = new S {}
+r = IntSeq(1, 5).step(2)
+"#,
+    );
+    assert_eq!(json["r"], serde_json::json!(42));
+}
+
+#[test]
+fn a_class_default_can_call_a_const_method_that_names_the_class() {
+    let json = eval(
+        r#"
+class C { x = make() }
+const function make() = if (false) new C {} else 1
+r = new C {}.x
+"#,
+    );
+    assert_eq!(json["r"], serde_json::json!(1));
+}
+
+#[test]
+fn a_parameter_does_not_hide_a_non_const_method_from_a_const_function() {
+    let error = eval_fails(
+        "const function bar(foo) = List(1).map((x) -> foo())\nfunction foo() = 1\nr = bar(0)\n",
+    );
+    assert!(
+        error.contains("Cannot call method `foo` from here because it is not `const`."),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_class_method_can_call_a_function_that_builds_the_class() {
+    let json = eval(
+        r#"
+class C { n = 7; function go() = make() }
+const function make() = new C {}.n
+r = new C {}.go()
+"#,
+    );
+    assert_eq!(json["r"], serde_json::json!(7));
+}
+
+#[test]
+fn a_default_calling_an_unrelated_method_does_not_reorder_the_class() {
+    let json = eval(
+        r#"
+class C {
+  n = 7
+  d = one()
+  function one() = 1
+  function go() = make()
+}
+const function make() = new C {}.n
+r = new C {}.go()
+"#,
+    );
+    assert_eq!(json["r"], serde_json::json!(7));
+}
+
+#[test]
+fn a_class_default_can_reach_a_function_through_the_class_methods() {
+    let json = eval(
+        r#"
+class C {
+  d = one()
+  function one() = two()
+  function two() = make()
+}
+const function make() = if (false) new C {}.d else 1
+r = new C {}.d
+"#,
+    );
+    assert_eq!(json["r"], serde_json::json!(1));
+}
+
+#[test]
+fn a_parsed_method_reports_its_declared_name() {
+    let tokens = pklr::lexer::lex("function go() = 1\np = 2\n").unwrap();
+    let module = pklr::parser::parse(&tokens).unwrap();
+    let names: Vec<&str> = module
+        .body
+        .iter()
+        .filter_map(|entry| match entry {
+            pklr::parser::Entry::Property(property) => Some(property.declared_name()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(names, ["go", "p"]);
+}

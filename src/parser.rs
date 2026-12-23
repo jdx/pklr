@@ -53,6 +53,19 @@ pub(crate) fn parse_named_declarations(
     Ok((module, std::mem::take(&mut p.declarations).into()))
 }
 
+/// [`parse_named_declarations`] for one of Apple's modules embedded here,
+/// whose `minPklVersion` names the release it is copied from.
+pub(crate) fn parse_embedded(
+    tokens: &[Token],
+    source: &str,
+    name: &str,
+) -> Result<(Module, std::sync::Arc<Vec<Declaration>>)> {
+    let mut p = Parser::new(tokens, source, name);
+    p.embedded = true;
+    let module = p.parse_module()?;
+    Ok((module, std::mem::take(&mut p.declarations).into()))
+}
+
 pub fn parse_expr_tokens(tokens: &[Token], source: &str, name: &str) -> Result<Expr> {
     let mut p = Parser::new(tokens, source, name);
     let expr = p.parse_expr()?;
@@ -87,6 +100,47 @@ fn nesting_limit() -> usize {
 /// object body for it.
 pub(crate) static BARE_GET_CLASS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// What [`method_key`] adds to a name. Source cannot spell it: the lexer refuses
+/// a NUL in an identifier.
+pub(crate) const METHOD_KEY_SUFFIX: &str = "\0()";
+
+/// The member name of the method `name`. Pkl looks methods up separately from
+/// properties and types, which members and bindings here do not.
+pub(crate) fn method_key(name: &str) -> String {
+    format!("{name}{METHOD_KEY_SUFFIX}")
+}
+
+/// A bloom filter of the method names declared by any module parsed so far.
+static DECLARED_METHODS: [std::sync::atomic::AtomicU64; 64] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 64];
+
+/// The word and bit of [`DECLARED_METHODS`] that stand for `name`.
+fn method_bit(name: &str) -> (usize, u64) {
+    let hash = std::hash::BuildHasher::hash_one(&rustc_hash::FxBuildHasher, name);
+    // The high bits are the best mixed.
+    ((hash >> 58) as usize, 1 << ((hash >> 52) & 63))
+}
+
+/// [`method_key`], for a method declaration.
+fn declare_method(name: &str) -> String {
+    let (word, bit) = method_bit(name);
+    DECLARED_METHODS[word].fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+    method_key(name)
+}
+
+/// [`method_key`] if a method of this name may exist. Dependency analysis asks
+/// for every identifier, and few of them name a method.
+pub(crate) fn declared_method_key(name: &str) -> Option<String> {
+    let (word, bit) = method_bit(name);
+    (DECLARED_METHODS[word].load(std::sync::atomic::Ordering::Relaxed) & bit != 0)
+        .then(|| method_key(name))
+}
+
+/// The name a method was declared with, given its member name.
+pub(crate) fn method_name(key: &str) -> &str {
+    key.strip_suffix(METHOD_KEY_SUFFIX).unwrap_or(key)
+}
 
 /// The doc comment, annotations and modifiers in front of a member.
 #[derive(Default, Clone)]
@@ -172,6 +226,8 @@ struct Parser<'a> {
     tokens: &'a [Token],
     source: &'a str,
     name: &'a str,
+    /// See [`parse_embedded`].
+    embedded: bool,
     pos: usize,
     /// URIs of `import(...)` expressions parsed in this module.
     import_exprs: Vec<String>,

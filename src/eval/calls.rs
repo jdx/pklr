@@ -2,6 +2,19 @@
 
 use super::*;
 
+/// Whether a function is a `local` method the class of an object declares. A
+/// parameter or variable of the method's name holds another one. Functions are
+/// told apart by their parameter lists: each declaration has its own, while a
+/// body may be copied to resolve the types it names.
+fn is_local_method(source: &ObjectSource, params: &Arc<[String]>) -> bool {
+    source.entries.iter().any(|entry| {
+        matches!(entry, Entry::Property(p)
+            if p.is_method
+                && has_modifier(&p.modifiers, Modifier::Local)
+                && matches!(&p.value, Some(Expr::Lambda(own, _)) if Arc::ptr_eq(own, params)))
+    })
+}
+
 impl Evaluator {
     /// `getClass()` called without a receiver: a method of the enclosing
     /// object, `this`.
@@ -228,6 +241,14 @@ impl Evaluator {
             )));
         }
 
+        // A bare call names a method, whatever else has its name.
+        if let Expr::Ident(name) = func_expr {
+            let key = crate::parser::method_key(name);
+            if scope.get(&key).is_some() {
+                return self.eval_call(&Expr::Ident(key), args, scope, depth);
+            }
+        }
+
         // Handle built-in functions: List(), Listing(), Map()
         if let Expr::Ident(name) = func_expr {
             match name.as_str() {
@@ -336,6 +357,22 @@ impl Evaluator {
                 for (k, v) in this_map.iter() {
                     call_scope.set(k, v.clone());
                 }
+                // A `local` method of the receiver's class reads the receiver's
+                // `hidden` members too, which are not in its member map, and
+                // keeps it as `this` for the `local` methods it calls in turn.
+                // Other functions must not: they have their own.
+                if let Value::Object(_, Some(source)) = this
+                    && is_local_method(source, &params)
+                {
+                    call_scope.set("this", this.clone());
+                    for name in &source.evaluated_properties {
+                        if !this_map.contains_key(&**name)
+                            && let Some(value) = source.scope().get(&**name)
+                        {
+                            call_scope.set(name, value.clone());
+                        }
+                    }
+                }
                 rebind_module_this(&mut call_scope, this, &captured);
             }
             // Bind arguments to parameters
@@ -421,7 +458,9 @@ impl Evaluator {
         depth: usize,
     ) -> Result<Option<Value>> {
         if let Value::Object(map, _) = obj
-            && let Some(Value::Lambda(params, body, captured)) = map.get(method)
+            && let Some(Value::Lambda(params, body, captured)) = map
+                .get(crate::parser::method_key(method).as_str())
+                .or_else(|| map.get(method))
         {
             if params.len() != evaled_args.len() {
                 return Err(Error::Eval(format!(
@@ -516,6 +555,15 @@ impl Evaluator {
     ) -> Result<Option<Value>> {
         self.raise_failed_conversion(obj, method)?;
         self.raise_failed_members(obj, method)?;
+        // A declared method wins over a built-in one of the same name.
+        if let Value::Object(map, _) = obj
+            && matches!(
+                map.get(crate::parser::method_key(method).as_str()),
+                Some(Value::Lambda(..))
+            )
+        {
+            return Ok(None);
+        }
         if let Some(result) = self.stdlib_method(obj, method, args, depth) {
             return result.map(Some);
         }
@@ -797,7 +845,7 @@ impl Evaluator {
                     .first()
                     .ok_or_else(|| Error::Eval("mapValues requires a function".into()))?;
                 let mut result = ObjectMap::default();
-                for (k, v) in map.iter() {
+                for (k, v) in without_methods(map.clone()).iter() {
                     let new_v =
                         self.invoke_lambda(lambda, &[Value::String(k.clone()), v.clone()], depth)?;
                     result.insert(k.clone(), new_v.into_entry_value());
@@ -809,7 +857,7 @@ impl Evaluator {
                     .first()
                     .ok_or_else(|| Error::Eval(format!("{name} requires a function")))?;
                 let wanted = name == "any";
-                for (k, v) in map.iter() {
+                for (k, v) in without_methods(map.clone()).iter() {
                     let key = self.entry_key_value(k);
                     let result = self.invoke_lambda(lambda, &[key, v.clone()], depth)?;
                     if is_truthy(&result) == wanted {
@@ -823,7 +871,7 @@ impl Evaluator {
                     .first()
                     .ok_or_else(|| Error::Eval("filter requires a function".into()))?;
                 let mut result = ObjectMap::default();
-                for (k, v) in map.iter() {
+                for (k, v) in without_methods(map.clone()).iter() {
                     let keep =
                         self.invoke_lambda(lambda, &[Value::String(k.clone()), v.clone()], depth)?;
                     if is_truthy(&keep) {
@@ -1027,6 +1075,9 @@ impl Evaluator {
         let Some(Value::Object(map, source)) = scope.get("super") else {
             return Ok(None);
         };
+        let key =
+            Some(crate::parser::method_key(method)).filter(|key| map.contains_key(key.as_str()));
+        let method = key.as_deref().unwrap_or(method);
         let function = match source {
             Some(source) => {
                 let declared = source.entries.iter().any(|entry| {
@@ -1059,7 +1110,8 @@ impl Evaluator {
                             return Ok(None);
                         };
                         return Err(Error::Eval(format!(
-                            "Cannot find method `{method}` in module `{module}`."
+                            "Cannot find method `{}` in module `{module}`.",
+                            crate::parser::method_name(method)
                         )));
                     }
                 }
@@ -1332,7 +1384,21 @@ fn reference_safe_members(map: &Arc<ObjectMap>, source: Option<&ObjectSource>) -
     if source.is_some_and(|s| s.kind == ObjectKind::Reference) {
         return Arc::default();
     }
-    without_class_members(map, source)
+    without_methods(without_class_members(map, source))
+}
+
+/// Methods are not properties, so converting an object leaves them out. A
+/// string key may end like a method's name, so only a function under one is.
+fn without_methods(map: Arc<ObjectMap>) -> Arc<ObjectMap> {
+    let is_method = |key: &str, value: &Value| {
+        key.ends_with(crate::parser::METHOD_KEY_SUFFIX) && matches!(value, Value::Lambda(..))
+    };
+    if !map.iter().any(|(key, value)| is_method(key, value)) {
+        return map;
+    }
+    let mut members = Arc::unwrap_or_clone(map);
+    members.retain(|key, value| !is_method(key, value));
+    Arc::new(members)
 }
 
 /// Whether `expr` is `super.default`.

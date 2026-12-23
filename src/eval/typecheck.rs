@@ -1439,6 +1439,7 @@ pub(super) fn with_constraint_receiver(constraint: &Expr, scope: &Scope) -> Opti
             && !STDLIB_TYPE_NAMES.contains(&name)
             && !bound.iter().any(|bound| bound == name)
             && scope.get(name).is_none()
+            && scope.get(&crate::parser::method_key(name)).is_none()
             // Pkl resolves a type alias before an identically named member in
             // this expression, so it must not become `this.name`.
             && scope.get_type_alias(name).is_none()
@@ -1603,14 +1604,43 @@ pub(super) fn type_constraint_has_explicit_throw(
         captured: Option<&'a ScopeMap>,
     ) -> Option<&'a Value> {
         match expr {
-            Expr::Ident(name) => captured
-                .and_then(|bindings| bindings.get(name.as_str()))
-                .or_else(|| scope.get(name.as_str())),
+            Expr::Ident(name) => {
+                let find = |name: &str| {
+                    captured
+                        .and_then(|bindings| bindings.get(name))
+                        .or_else(|| scope.get(name))
+                };
+                find(name).or_else(|| find(&crate::parser::method_key(name)))
+            }
             Expr::Field(receiver, field) | Expr::NullSafeField(receiver, field) => {
                 let Value::Object(members, _) = static_value(receiver, scope, captured)? else {
                     return None;
                 };
-                members.get(field.as_str())
+                members
+                    .get(field.as_str())
+                    .or_else(|| members.get(crate::parser::method_key(field).as_str()))
+            }
+            _ => None,
+        }
+    }
+
+    fn called_method<'a>(
+        callee: &Expr,
+        scope: &'a Scope,
+        captured: Option<&'a ScopeMap>,
+    ) -> Option<&'a Value> {
+        match callee {
+            Expr::Ident(name) => {
+                let key = crate::parser::method_key(name);
+                captured
+                    .and_then(|bindings| bindings.get(key.as_str()))
+                    .or_else(|| scope.get(&key))
+            }
+            Expr::Field(receiver, field) | Expr::NullSafeField(receiver, field) => {
+                let Value::Object(members, _) = static_value(receiver, scope, captured)? else {
+                    return None;
+                };
+                members.get(crate::parser::method_key(field).as_str())
             }
             _ => None,
         }
@@ -1661,7 +1691,10 @@ pub(super) fn type_constraint_has_explicit_throw(
                     || expr_has_throw(right, scope, captured, seen)
             }
             Expr::Call(callee, args) => {
-                expr_has_throw(callee, scope, captured, seen)
+                // A call names a method before any property of its name.
+                called_method(callee, scope, captured)
+                    .is_some_and(|value| lambda_has_throw(value, scope, seen))
+                    || expr_has_throw(callee, scope, captured, seen)
                     || args
                         .iter()
                         .any(|arg| expr_has_throw(arg, scope, captured, seen))

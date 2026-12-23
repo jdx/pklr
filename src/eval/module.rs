@@ -76,7 +76,14 @@ impl Evaluator {
         source: &str,
         name: &str,
     ) -> Result<Module> {
-        let (module, declarations) = parser::parse_named_declarations(tokens, source, name)?;
+        let parsed = parser::parse_named_declarations(tokens, source, name)?;
+        Ok(self.register_declarations(parsed))
+    }
+
+    pub(super) fn register_declarations(
+        &mut self,
+        (module, declarations): (Module, Arc<Vec<parser::Declaration>>),
+    ) -> Module {
         if !declarations.is_empty() {
             if self.parsed_declarations.len() >= 64 {
                 self.parsed_declarations
@@ -87,7 +94,7 @@ impl Evaluator {
                 (Arc::downgrade(&module.body), declarations),
             );
         }
-        Ok(module)
+        module
     }
 
     /// The annotations of the module's classes and type aliases as entries
@@ -679,6 +686,24 @@ impl Evaluator {
                 self.max_depth
             )));
         }
+        let requested_fields = requested_fields.map(|mut fields| {
+            // A request for `name` includes the method `name`, which is stored
+            // under its own name.
+            // An override of a base's method is only moved under its key once
+            // the base has been evaluated, so ask for both of its names.
+            for entry in module.body.iter() {
+                if let Entry::Property(prop) = entry
+                    && prop.is_method
+                {
+                    let name = crate::parser::method_name(&prop.name);
+                    if fields.contains(name) {
+                        fields.insert(crate::parser::method_key(name).into());
+                        fields.insert(prop.name.clone());
+                    }
+                }
+            }
+            fields
+        });
         self.open_bodies.push(Arc::clone(&module.body));
         let result = self.eval_open_module(module, path, depth, inherited_scope, requested_fields);
         self.open_bodies.pop();
@@ -1329,7 +1354,7 @@ impl Evaluator {
             out.retain(|_, v| !matches!(v, Value::Lambda(..)));
         }
         if let Some(fields) = &requested_output_fields {
-            out.retain(|name, _| fields.contains(&**name));
+            out.retain(|name, _| fields.contains(crate::parser::method_name(name)));
         }
         // If the module declares any `@Deprecated` properties, attach a
         // minimal ObjectSource carrying just the deprecation map so field
