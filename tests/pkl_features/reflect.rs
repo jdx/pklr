@@ -537,3 +537,27 @@ fn many_properties_can_reflect_their_own_module() {
     assert_eq!(json["p0"], "test");
     assert_eq!(json["p29"], "test");
 }
+
+#[test]
+fn a_module_evaluated_during_a_reflection_reflects_all_its_members() {
+    let temp = TestTempDir::new("pklr_reflect_nested");
+    let write = |name: &str, source: &str| {
+        let path = temp.path().join(name);
+        std::fs::write(&path, source).unwrap();
+        path
+    };
+    // `b` reflects the module before `y` exists, when `z` has no value yet.
+    write(
+        "dep.pkl",
+        "import \"pkl:reflect\"\nb = reflect.Module(module).name\ny = 2\nz = y + 1\nc = reflect.Module(module).moduleClass.properties[\"z\"].defaultValue\n",
+    );
+    let main = write(
+        "main.pkl",
+        "import \"pkl:reflect\"\nm = reflect.Module(module).name\nx = import(\"dep.pkl\")\n",
+    );
+    let json = pklr::eval_to_json(&main).unwrap();
+    assert_eq!(
+        json,
+        json!({"m": "main", "x": {"b": "dep", "c": 3, "y": 2, "z": 3}})
+    );
+}

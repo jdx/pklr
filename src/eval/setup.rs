@@ -542,6 +542,7 @@ impl Evaluator {
             std::mem::take(&mut self.resource_cache),
             std::mem::take(&mut self.module_scopes),
             std::mem::take(&mut self.layered_scopes),
+            std::mem::take(&mut self.module_methods),
             std::mem::take(&mut self.converters),
             std::mem::take(&mut self.builtin_classes),
             std::mem::take(&mut self.output_props),
