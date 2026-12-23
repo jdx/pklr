@@ -5350,3 +5350,15 @@ fn imported_methods_win_over_built_in_ones() {
     let value = pklr::eval_to_json(&dir.path().join("main.pkl")).unwrap();
     assert_eq!(value["r"], serde_json::json!([42, 42, 42]));
 }
+
+#[test]
+fn a_declared_int_seq_method_replaces_the_built_in() {
+    let json = eval(
+        r#"
+class S { function step(n) = 42 }
+function IntSeq(a, b) = new S {}
+r = IntSeq(1, 5).step(2)
+"#,
+    );
+    assert_eq!(json["r"], serde_json::json!(42));
+}
