@@ -1378,14 +1378,17 @@ fn reference_safe_members(map: &Arc<ObjectMap>, source: Option<&ObjectSource>) -
     without_methods(without_class_members(map, source))
 }
 
-/// Methods are not properties, so converting an object leaves them out.
+/// Methods are not properties, so converting an object leaves them out. A
+/// string key may end like a method's name, so only a function under one is.
 fn without_methods(map: Arc<ObjectMap>) -> Arc<ObjectMap> {
-    let is_method = |key: &str| key.ends_with(crate::parser::METHOD_KEY_SUFFIX);
-    if !map.keys().any(|key| is_method(key)) {
+    let is_method = |key: &str, value: &Value| {
+        key.ends_with(crate::parser::METHOD_KEY_SUFFIX) && matches!(value, Value::Lambda(..))
+    };
+    if !map.iter().any(|(key, value)| is_method(key, value)) {
         return map;
     }
     let mut members = Arc::unwrap_or_clone(map);
-    members.retain(|key, _| !is_method(key));
+    members.retain(|key, value| !is_method(key, value));
     Arc::new(members)
 }
 
