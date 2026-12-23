@@ -5430,3 +5430,18 @@ r = new C {}.d
     );
     assert_eq!(json["r"], serde_json::json!(1));
 }
+
+#[test]
+fn a_parsed_method_reports_its_declared_name() {
+    let tokens = pklr::lexer::lex("function go() = 1\np = 2\n").unwrap();
+    let module = pklr::parser::parse(&tokens).unwrap();
+    let names: Vec<&str> = module
+        .body
+        .iter()
+        .filter_map(|entry| match entry {
+            pklr::parser::Entry::Property(property) => Some(property.declared_name()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(names, ["go", "p"]);
+}

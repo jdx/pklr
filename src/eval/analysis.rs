@@ -2223,14 +2223,21 @@ pub(super) fn module_evaluation_plan(entries: &[Entry]) -> EvaluationPlan {
             // signature need the class. A method that shares its name with a
             // type never goes first.
             if let Entry::ClassDef(_, _, _, body) = &entries[i] {
+                // Found once per class, and only if a method is in a cycle.
+                let mut construction = None;
                 deps.retain(|&j| {
                     let Some(key) = module_member_name(&entries[j]) else {
                         return true;
                     };
                     let method = crate::parser::method_name(key);
                     let goes_after = method != key
-                        && (type_names.contains(method) || !construction_may_call(body, key));
-                    !(goes_after && reaches(j, i))
+                        && reaches(j, i)
+                        && (type_names.contains(method)
+                            || !construction
+                                .get_or_insert_with(|| construction_entries(body))
+                                .iter()
+                                .any(|entry| entry_mentions(entry, key)));
+                    !goes_after
                 });
             }
             if dynamic[i] {
@@ -3103,17 +3110,15 @@ impl Needle for NeedleSet<'_> {
 /// Whether `name` appears as an identifier anywhere in `entries`, including
 /// nested bodies, lambdas and type constraints, ignoring shadowing. Cheaper
 /// than collecting every name when only one matters.
-/// Whether building an instance of the class with this `body` may call the
-/// method stored as `key`: a property mentions it, directly or through the
-/// methods of the class that the property mentions.
-fn construction_may_call(body: &[Entry], key: &str) -> bool {
+/// The entries of a class `body` that building an instance may run: its
+/// properties, and the methods they mention, directly or through each other.
+fn construction_entries(body: &[Entry]) -> Vec<&Entry> {
     let (mut uncalled, mut called): (Vec<&Entry>, Vec<&Entry>) = body
         .iter()
         .partition(|entry| matches!(entry, Entry::Property(prop) if prop.is_method));
-    while let Some(entry) = called.pop() {
-        if entry_mentions(entry, key) {
-            return true;
-        }
+    let mut next = 0;
+    while let Some(&entry) = called.get(next) {
+        next += 1;
         uncalled.retain(|method| {
             let mentioned = matches!(method, Entry::Property(prop)
                 if entry_mentions(entry, &*prop.name));
@@ -3123,7 +3128,7 @@ fn construction_may_call(body: &[Entry], key: &str) -> bool {
             !mentioned
         });
     }
-    false
+    called
 }
 
 pub(super) fn entries_mention<N: Needle + ?Sized>(entries: &[Entry], name: &N) -> bool {

@@ -154,6 +154,15 @@ pub struct Property {
     pub is_method: bool,
 }
 
+impl Property {
+    /// The name the member was declared with. Prefer this to
+    /// [`name`](Property::name), which for a method also carries a marker that
+    /// keeps it apart from properties and types.
+    pub fn declared_name(&self) -> &str {
+        crate::parser::method_name(&self.name)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum Modifier {
