@@ -5385,3 +5385,15 @@ fn a_parameter_does_not_hide_a_non_const_method_from_a_const_function() {
         "{error}"
     );
 }
+
+#[test]
+fn a_class_method_can_call_a_function_that_builds_the_class() {
+    let json = eval(
+        r#"
+class C { n = 7; function go() = make() }
+const function make() = new C {}.n
+r = new C {}.go()
+"#,
+    );
+    assert_eq!(json["r"], serde_json::json!(7));
+}

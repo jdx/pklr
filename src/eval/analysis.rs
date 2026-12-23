@@ -2217,17 +2217,20 @@ pub(super) fn module_evaluation_plan(entries: &[Entry]) -> EvaluationPlan {
     let deps: Vec<Vec<usize>> = (0..entries.len())
         .map(|i| {
             let mut deps = static_deps[i].clone();
-            // A class and a method that shares its name with a type may use
-            // each other. The class goes first: a call on one of its
-            // instances still finds the method, while the method's body and
-            // signature need the class.
-            if matches!(entries[i], Entry::ClassDef(..)) {
+            // A class and a method may use each other. The class goes first
+            // unless building an instance may call the method: a later call on
+            // an instance still finds it, while the method's body and
+            // signature need the class. A method that shares its name with a
+            // type never goes first.
+            if let Entry::ClassDef(_, _, _, body) = &entries[i] {
                 deps.retain(|&j| {
-                    let shares_type_name = module_member_name(&entries[j]).is_some_and(|name| {
-                        let method = crate::parser::method_name(name);
-                        method != name && type_names.contains(method)
-                    });
-                    !(shares_type_name && reaches(j, i))
+                    let Some(key) = module_member_name(&entries[j]) else {
+                        return true;
+                    };
+                    let method = crate::parser::method_name(key);
+                    let goes_after = method != key
+                        && (type_names.contains(method) || !construction_may_call(body, key));
+                    !(goes_after && reaches(j, i))
                 });
             }
             if dynamic[i] {
@@ -3100,6 +3103,20 @@ impl Needle for NeedleSet<'_> {
 /// Whether `name` appears as an identifier anywhere in `entries`, including
 /// nested bodies, lambdas and type constraints, ignoring shadowing. Cheaper
 /// than collecting every name when only one matters.
+/// Whether building an instance of the class with this `body` may call the
+/// method stored as `key`: a property mentions it, or mentions a method of the
+/// class, which may call it in turn.
+fn construction_may_call(body: &[Entry], key: &str) -> bool {
+    let is_method = |entry: &Entry| matches!(entry, Entry::Property(prop) if prop.is_method);
+    body.iter().filter(|entry| !is_method(entry)).any(|entry| {
+        entry_mentions(entry, key)
+            || body.iter().any(|other| {
+                matches!(other, Entry::Property(prop)
+                    if prop.is_method && entry_mentions(entry, &*prop.name))
+            })
+    })
+}
+
 pub(super) fn entries_mention<N: Needle + ?Sized>(entries: &[Entry], name: &N) -> bool {
     entries.iter().any(|entry| entry_mentions(entry, name))
 }
