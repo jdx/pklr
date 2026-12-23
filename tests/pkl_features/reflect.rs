@@ -685,3 +685,70 @@ fn a_reflected_default_reads_the_type_aliases_of_its_module() {
     );
     assert_eq!(json, json!({"z": 4, "r": 4, "q": 4}));
 }
+
+#[test]
+fn a_type_alias_does_not_construct_the_inherited_class_it_hides() {
+    let temp = TestTempDir::new("pklr_alias_hides_class");
+    std::fs::write(
+        temp.path().join("base.pkl"),
+        "open module base\nclass K { v = 6 }\nclass C { w = 7 }\ntypealias A = K\n",
+    )
+    .unwrap();
+    let path = temp.path().join("test.pkl");
+    let default = "reflect.Module(module).moduleClass.properties[\"z\"].defaultValue";
+    for (alias, new, expected) in [
+        (
+            "local typealias A = Listing<Int>",
+            "new A { 1 }",
+            json!([1]),
+        ),
+        ("typealias A = Listing<Int>", "new A { 1 }", json!([1])),
+        (
+            "local typealias C = Listing<Int>",
+            "new C { 1 }",
+            json!([1]),
+        ),
+        (
+            "local typealias A = Mapping<String, Int>",
+            "new A { [\"k\"] = 1 }",
+            json!({"k": 1}),
+        ),
+    ] {
+        std::fs::write(
+            &path,
+            format!("extends \"base.pkl\"\nimport \"pkl:reflect\"\n{alias}\nz = {new}\nr = {default}\nfunction f(A, C) = {default}\ns = f(1, 2)\n"),
+        )
+        .unwrap();
+        let json = pklr::eval_to_json(&path).unwrap();
+        assert_eq!(
+            json,
+            json!({"z": expected, "r": expected, "s": expected}),
+            "{alias}"
+        );
+    }
+}
+
+#[test]
+fn a_reflected_default_reads_the_imports_and_inherited_classes_of_its_module() {
+    // The functions mention neither, so they do not capture them.
+    let temp = TestTempDir::new("pklr_reflect_outer");
+    std::fs::write(
+        temp.path().join("base.pkl"),
+        "open module base\nclass K { v = 6 }\n",
+    )
+    .unwrap();
+    let path = temp.path().join("test.pkl");
+    let default = "reflect.Module(module).moduleClass.properties[\"z\"].defaultValue";
+    for (header, class) in [
+        ("extends \"base.pkl\"\nimport \"pkl:reflect\"", "K"),
+        ("import \"pkl:reflect\"\nimport \"base.pkl\" as b", "b.K"),
+    ] {
+        std::fs::write(
+            &path,
+            format!("{header}\nz = new {class} {{}}.v\nfunction f() = {default}\nr = f()\n"),
+        )
+        .unwrap();
+        let json = pklr::eval_to_json(&path).unwrap();
+        assert_eq!(json, json!({"z": 6, "r": 6}), "{class}");
+    }
+}

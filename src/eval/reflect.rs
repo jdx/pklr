@@ -579,6 +579,24 @@ pub(super) struct Reflection {
     pending: Vec<(String, Name)>,
 }
 
+/// What a module evaluates its members with, for reflecting their defaults.
+pub(super) struct ModuleScope {
+    /// Its imports and what it inherits: its scope before its own members.
+    outer: Scope,
+    /// Its `local` members and what its type aliases are bound to. The former
+    /// are no members of the module object.
+    pub(super) locals: HashMap<Name, Value>,
+}
+
+impl ModuleScope {
+    pub(super) fn new(outer: &Scope) -> Self {
+        Self {
+            outer: outer.clone(),
+            locals: HashMap::default(),
+        }
+    }
+}
+
 /// The error of reading a default value that is needed to find itself.
 const PENDING_DEFAULT: &str =
     "Cannot read the default value of a property while it is being evaluated.";
@@ -913,9 +931,10 @@ impl Evaluator {
                 _ => {}
             }
         }
-        // The members read the module's own, whatever a parameter or an object
-        // around the call to `reflect.Module` has under their names.
-        let mut module_scope = scope.child();
+        // The members read what the module has under a name, not what the code
+        // around the call to `reflect.Module` has, or lacks, under it.
+        let known = self.reflected_modules.get(namespace);
+        let mut module_scope = known.map_or(scope, |known| &known.outer).child();
         if scope.type_namespace.as_deref() == Some(namespace)
             && let Some(module @ Value::Object(props, _)) = scope.get("module")
         {
@@ -941,7 +960,6 @@ impl Evaluator {
                     _ => None,
                 })
             };
-            let known = self.module_locals.get(namespace);
             if let Some(known) = known {
                 let alias_names: HashSet<&str> =
                     aliases().map(|(name, ..)| name.as_str()).collect();
@@ -949,7 +967,7 @@ impl Evaluator {
                     if alias_names.contains(&**name) {
                         continue;
                     }
-                    match known.get(&**name) {
+                    match known.locals.get(&**name) {
                         Some(value) => module_scope.declare(&**name, value.clone()),
                         // It has not been evaluated yet, or failed.
                         None => module_scope.declare_poisoned(
@@ -964,13 +982,12 @@ impl Evaluator {
             }
             for (name, ty, generic) in aliases() {
                 self.eval_type_alias(name, ty, generic.as_ref(), &mut module_scope);
-                // An alias of a union, say, is bound to nothing, and would read
-                // as what the caller has by its name. Bound to anything that is
-                // no object, it reads as the alias and `new` finds its type.
-                let value = known.and_then(|known| known.get(name.as_str()).cloned());
-                module_scope.declare(name, value.unwrap_or(Value::Bool(true)));
+                if let Some(value) = known.and_then(|known| known.locals.get(name.as_str())) {
+                    module_scope.declare(name, value.clone());
+                }
             }
             module_scope.set("this", module.clone());
+            module_scope.set("module", module.clone());
         }
         let scope = &module_scope;
         let mut members = Vec::new();

@@ -507,33 +507,26 @@ impl Evaluator {
         // captures (its alias map is not), so `new Alias {}` inside one is
         // still known to name a type.
         scope.declare(type_alias_marker(name), Value::Bool(true));
-        match ty {
-            crate::parser::TypeExpr::Named(target) => {
-                // Alias to a class or another alias already in scope, possibly
-                // qualified by an imported module (`Config.Script`)
-                if let Some(val) = resolve_dotted(scope, target) {
-                    scope.declare(name, val);
-                }
-            }
-            crate::parser::TypeExpr::Nullable(inner) => {
-                // typealias Foo = Bar? -- alias to the inner type
-                if let crate::parser::TypeExpr::Named(target) = inner.as_ref()
-                    && let Some(val) = resolve_dotted(scope, target)
-                {
-                    scope.declare(name, val);
-                }
-            }
-            crate::parser::TypeExpr::Constrained(base, _, _) => {
-                self.bind_type_alias_value(name, base, scope);
-            }
+        // Alias to a class or another alias already in scope, possibly
+        // qualified by an imported module (`Config.Script`)
+        let target = match ty {
+            crate::parser::TypeExpr::Named(target) => Some(target.as_str()),
+            // typealias Foo = Bar? -- alias to the inner type
+            crate::parser::TypeExpr::Nullable(inner) => match inner.as_ref() {
+                crate::parser::TypeExpr::Named(target) => Some(target.as_str()),
+                _ => None,
+            },
+            crate::parser::TypeExpr::Constrained(base, _, _) => Some(base.trim_end_matches('?')),
             // Union types, generics, etc. -- no runtime representation needed
-            _ => {}
-        }
-    }
-
-    pub(super) fn bind_type_alias_value(&self, name: &str, target: &str, scope: &mut Scope) {
-        if let Some(val) = resolve_dotted(scope, target.trim_end_matches('?')) {
-            scope.declare(name, val);
+            _ => None,
+        };
+        if let Some(value) = target.and_then(|target| resolve_dotted(scope, target)) {
+            scope.declare(name, value);
+        } else if scope.get(name).is_some() {
+            // What the alias hides, such as an inherited class, is not what it
+            // names. Bound to anything that is no object, it reads as the
+            // alias and `new` finds its type.
+            scope.declare(name, Value::Bool(true));
         }
     }
 

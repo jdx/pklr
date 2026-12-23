@@ -277,3 +277,55 @@ fn a_local_does_not_give_an_inherited_property_a_value() {
         json!({"name": "x", "uses": "hi x"})
     );
 }
+
+#[test]
+fn a_type_alias_can_hide_an_inherited_type_or_property() {
+    let base = (
+        "base.pkl",
+        "open module base\nclass K { v = 6 }\nclass C { w = 7 }\ntypealias A = K\n",
+    );
+    let data = ("data.pkl", "open module data\nA = 5\n");
+    // The inherited class is not output, so the module still renders.
+    for (alias, value, expected) in [
+        ("typealias A = Listing<Int>", "new A { 1 }", json!([1])),
+        ("local typealias A = C", "new A {}.w", json!(7)),
+        (
+            "local typealias A = String | Int",
+            "A.toString()",
+            json!("main#A"),
+        ),
+    ] {
+        let main = format!("extends \"base.pkl\"\n{alias}\nz = {value}\n");
+        assert_eq!(
+            eval_files(&[base], &main).unwrap(),
+            json!({"z": expected}),
+            "{alias}"
+        );
+    }
+    // An importer sees the alias, unless it is `local`.
+    for (alias, value, expected) in [
+        ("typealias A = C", "new m.A {}.w", 7),
+        ("local typealias A = C", "new m.A {}.v", 6),
+    ] {
+        let mid = format!("extends \"base.pkl\"\n{alias}\n");
+        let main = format!("import \"mid.pkl\" as m\nz = {value}\n");
+        assert_eq!(
+            eval_files(&[base, ("mid.pkl", &mid)], &main).unwrap(),
+            json!({"z": expected}),
+            "{alias}"
+        );
+    }
+    // A `local` alias leaves an inherited property alone; a public one
+    // replaces it, and cannot be rendered.
+    let main = "extends \"data.pkl\"\nlocal typealias A = String\nz = A.toString()\n";
+    assert_eq!(
+        eval_files(&[data], main).unwrap(),
+        json!({"A": 5, "z": "main#A"})
+    );
+    let main = "extends \"data.pkl\"\ntypealias A = String\nz = 1\n";
+    let error = eval_files(&[data], main).unwrap_err();
+    assert!(
+        error.contains("Cannot render value of type `TypeAlias`"),
+        "{error}"
+    );
+}

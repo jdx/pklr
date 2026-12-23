@@ -1037,10 +1037,30 @@ impl Evaluator {
             };
             // A type alias named like an inherited property replaces that
             // member, so rendering the module renders the alias, which Pkl
-            // rejects.
+            // rejects. A `local` alias replaces no member, and an inherited
+            // class or alias is not rendered.
             if let Entry::TypeAlias(name, ..) = entry
-                && out.contains_key(name.as_str())
+                && !module.local_type_aliases.contains(name)
+                && let Some(replaced) = out.get(name.as_str())
             {
+                let is_class = |value: &Value| {
+                    matches!(
+                        value,
+                        Value::Object(_, Some(source)) if source.kind == ObjectKind::Class
+                    )
+                };
+                if is_class(replaced) {
+                    match scope.get(name).filter(|value| is_class(value)) {
+                        Some(value) => {
+                            let value = value.clone().declared_as_member(name);
+                            out.insert(name.as_str().into(), value);
+                        }
+                        None => {
+                            out.shift_remove(name.as_str());
+                        }
+                    }
+                    continue;
+                }
                 let module_name = path.file_stem().and_then(|stem| stem.to_str());
                 let message = format!(
                     "Cannot render value of type `TypeAlias` as JSON.\nValue: {}#{name}",
@@ -2340,8 +2360,8 @@ impl Evaluator {
                 .any(|import| import.uri == reflect::MODULE)
         });
         if let Some(namespace) = &reflecting {
-            self.module_locals
-                .insert(namespace.clone(), HashMap::default());
+            self.reflected_modules
+                .insert(namespace.clone(), reflect::ModuleScope::new(scope));
         }
         let mut awaited: HashMap<&str, String> = HashMap::default();
         for _ in 0..=plan.order.len() {
@@ -2631,9 +2651,9 @@ impl Evaluator {
     /// `namespace`, if that may be reflected.
     fn keep_reflected_local(&mut self, namespace: Option<&str>, name: &str, value: &Value) {
         if let Some(namespace) = namespace
-            && let Some(locals) = self.module_locals.get_mut(namespace)
+            && let Some(module) = self.reflected_modules.get_mut(namespace)
         {
-            locals.insert(nm(name), value.clone());
+            module.locals.insert(nm(name), value.clone());
         }
     }
 

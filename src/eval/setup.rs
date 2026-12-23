@@ -173,7 +173,7 @@ impl Evaluator {
             layered_scopes: HashMap::default(),
             rendered_member_failed: false,
             module_methods: HashMap::default(),
-            module_locals: HashMap::default(),
+            reflected_modules: HashMap::default(),
             module_arg_members: HashMap::default(),
             module_arg_used: false,
             env_reads: BTreeMap::new(),
@@ -435,7 +435,7 @@ impl Evaluator {
         self.layered_scopes.clear();
         self.rendered_member_failed = false;
         self.module_methods.clear();
-        self.module_locals.clear();
+        self.reflected_modules.clear();
         self.module_arg_members.clear();
         self.scoped_imports_in_flight.clear();
         self.converters.clear();
@@ -545,7 +545,7 @@ impl Evaluator {
             std::mem::take(&mut self.layered_scopes),
             (
                 std::mem::take(&mut self.module_methods),
-                std::mem::take(&mut self.module_locals),
+                std::mem::take(&mut self.reflected_modules),
             ),
             std::mem::take(&mut self.converters),
             std::mem::take(&mut self.builtin_classes),
