@@ -28,6 +28,7 @@ pub(crate) use ast::{
 use checks::*;
 use cursor::*;
 use decls::*;
+use expr::MethodScopes;
 pub use imports::collect_imports;
 pub(crate) use imports::collect_imports_with_kind;
 use objects::*;
@@ -224,9 +225,11 @@ impl MemberKind {
 
 struct Parser<'a> {
     tokens: &'a [Token],
+    /// Where `tokens` declare methods, found when first asked for.
+    method_scopes: std::rc::Rc<std::cell::OnceCell<MethodScopes>>,
     /// The tokens of the module, and of the interpolations in it, that hold the
-    /// interpolation being parsed.
-    enclosing_tokens: Vec<&'a [Token]>,
+    /// interpolation being parsed, with their `method_scopes`.
+    enclosing: Vec<(&'a [Token], std::rc::Rc<std::cell::OnceCell<MethodScopes>>)>,
     source: &'a str,
     name: &'a str,
     /// See [`parse_embedded`].

@@ -98,6 +98,40 @@ fn a_declared_method_wins_over_one_of_this() {
 }
 
 #[test]
+fn a_bare_call_finds_the_methods_of_every_body_around_it() {
+    let json = eval(
+        r#"
+class A {
+  function toString() = "A"
+  o { p { r = toString(); s = "\(toString())" } }
+}
+class B { function g() = toString() }
+class C { function toString() = "C"; function g() = toString() }
+a = new A {}
+b = new B {}.g()
+c = new C {}.g()
+"#,
+    );
+    assert_eq!(json["a"]["o"]["p"], json!({"r": "A", "s": "A"}));
+    assert_eq!(json["b"], "new test#B {}");
+    assert_eq!(json["c"], "C");
+}
+
+#[test]
+fn a_bare_call_reaches_this_before_a_method_the_module_inherits() {
+    // As in pkl, only the methods the enclosing bodies declare come first.
+    let json = eval_files(
+        &[(
+            "base.pkl",
+            "open module base\nfunction isBetween(a, b) = false\n",
+        )],
+        "extends \"base.pkl\"\nl = new Listing { 1; 5 } { [[isBetween(0, 3)]] = 0 }",
+    )
+    .unwrap();
+    assert_eq!(json, json!({"l": [0, 5]}));
+}
+
+#[test]
 fn a_method_of_an_imported_class_calls_a_function_that_builds_the_class() {
     let lib = "const function make() = new Thing {}\nconst function twice(n) = new Thing { v = n * 2 }\nlocal const function secret(n) = new Thing { v = n }\nclass Thing {\n  v = 0\n  function again() = make()\n  function more(n) = twice(n)\n  function same() = secret(v)\n}\n";
     let json = eval_files(
