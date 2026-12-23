@@ -76,6 +76,7 @@ impl Evaluator {
                         .then(|| stdlib::stdlib_class(name))?
                 })
                 .or_else(|| type_alias_value(name, scope))
+                .or_else(|| method_value(name, scope))
                 .ok_or_else(|| {
                     Error::Eval(
                         scope
@@ -729,6 +730,8 @@ impl Evaluator {
                             .get(field.as_str())
                             .cloned()
                             .or_else(hidden)
+                            // A method read without calling it.
+                            .or_else(|| map.get(crate::parser::method_key(field).as_str()).cloned())
                             .ok_or_else(|| {
                                 Error::Eval(
                                     missing_member_error(source, obj_expr, field, scope)
@@ -1585,6 +1588,7 @@ pub(super) fn eval_simple_expr(
                     .then(|| stdlib::stdlib_class(name))?
             })
             .or_else(|| type_alias_value(name, scope))
+            .or_else(|| method_value(name, scope))
             .ok_or_else(|| {
                 Error::Eval(
                     scope
@@ -2111,4 +2115,16 @@ fn captures_this_under_a_name(captured: &ScopeMap) -> bool {
     captured.iter().any(|(name, value)| {
         &**name != "this" && matches!(value, Value::List(list) if list.shares_items(this))
     })
+}
+
+/// A method read without calling it, which Pkl rejects but is accepted here.
+/// Methods are stored under their own names.
+#[cold]
+#[inline(never)]
+fn method_value(name: &str, scope: &Scope) -> Option<Value> {
+    // A property of that name that failed hides the method.
+    if scope.poison_of(name).is_some() {
+        return None;
+    }
+    scope.get(&crate::parser::method_key(name)).cloned()
 }

@@ -12,18 +12,14 @@ macro_rules! insert_name {
     }};
 }
 
-/// The member name a call may also read: a method that shares its name with a
-/// type is stored apart from it (see [`method_key`](crate::parser::method_key)),
-/// so whatever collects the names an expression reads has to add that one. Also
-/// gives the receiver of the call, if it has one.
-fn called_method_key(callee: &Expr) -> Option<(Option<&Expr>, String)> {
-    if !super::calls::method_shares_type_name() {
-        return None;
-    }
+/// The member name and receiver a call `base.name()` may read besides `name`:
+/// methods are stored under their own names (see
+/// [`method_key`](crate::parser::method_key)). Bare names are handled where
+/// identifiers are collected.
+fn called_method_key(callee: &Expr) -> Option<(&Expr, String)> {
     match callee {
-        Expr::Ident(name) => Some((None, crate::parser::method_key(name))),
         Expr::Field(base, name) | Expr::NullSafeField(base, name) => {
-            Some((Some(base), crate::parser::method_key(name)))
+            Some((base, crate::parser::method_key(name)))
         }
         _ => None,
     }
@@ -1131,9 +1127,8 @@ fn collect_sibling_field_refs_expr_in(
         }
         Expr::Call(callee, args) => {
             if let Some((receiver, key)) = called_method_key(callee)
-                && receiver.is_none_or(|base| {
-                    is_module_sibling_ref(base, include_this) && !(shadowed && is_module_name(base))
-                })
+                && is_module_sibling_ref(receiver, include_this)
+                && !(shadowed && is_module_name(receiver))
             {
                 insert_name!(refs, &key);
             }
@@ -2656,6 +2651,8 @@ fn collect_expr_refs_in(
             if !shadows.values.contains(name.as_str()) {
                 insert_name!(refs.values, name);
             }
+            // A method is not shadowed by a variable of its name.
+            insert_name!(refs.values, &crate::parser::method_key(name));
         }
         Expr::New(type_name, entries, generic_params) => {
             if let Some(type_name) = type_name {
@@ -2674,9 +2671,8 @@ fn collect_expr_refs_in(
             collect_expr_refs_in(index, refs, shadows, aliases, definitions);
         }
         Expr::Call(callee, args) => {
-            // A method is not shadowed by a variable of its name.
             if let Some((receiver, key)) = called_method_key(callee)
-                && receiver.is_none_or(|base| is_module_sibling_ref(base, true))
+                && is_module_sibling_ref(receiver, true)
             {
                 insert_name!(refs.values, &key);
             }
@@ -2887,6 +2883,8 @@ pub(super) fn collect_unshadowed_names(expr: &Expr, names: &mut HashSet<Name>) {
     match expr {
         Expr::Ident(name) => {
             insert_name!(names, name);
+            // A method of that name, which is stored under its own.
+            insert_name!(names, &crate::parser::method_key(name));
         }
         Expr::New(type_name, entries, generic_params) => {
             if type_name.is_some() || !generic_params.is_empty() {
@@ -2903,9 +2901,6 @@ pub(super) fn collect_unshadowed_names(expr: &Expr, names: &mut HashSet<Name>) {
             collect_unshadowed_names(index, names);
         }
         Expr::Call(callee, args) => {
-            if let Some((None, key)) = called_method_key(callee) {
-                insert_name!(names, &key);
-            }
             collect_unshadowed_names(callee, names);
             for arg in args {
                 collect_unshadowed_names(arg, names);
@@ -3149,7 +3144,7 @@ fn type_name_mentions<N: Needle + ?Sized>(type_name: &str, name: &N) -> bool {
 
 pub(super) fn expr_mentions<N: Needle + ?Sized>(expr: &Expr, name: &N) -> bool {
     match expr {
-        Expr::Ident(ident) => name.is(ident),
+        Expr::Ident(ident) => name.is(ident) || name.is(&crate::parser::method_key(ident)),
         Expr::New(type_name, entries, generic_params) => {
             type_name
                 .iter()

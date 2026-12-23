@@ -251,7 +251,7 @@ pub(crate) fn mapping_storage_keys_equal(a: &str, b: &str) -> bool {
 pub(crate) fn display_storage_key(key: &str) -> &str {
     key.strip_prefix(MAPPING_KEY_PREFIX)
         .and_then(|key| key.rsplit_once(':').map(|(_, display)| display))
-        .unwrap_or(key)
+        .unwrap_or_else(|| crate::parser::method_name(key))
 }
 
 pub(crate) fn mapping_storage_value(key: &str) -> Value {

@@ -687,8 +687,8 @@ impl Evaluator {
             )));
         }
         let requested_fields = requested_fields.map(|mut fields| {
-            // A request for `name` includes the method stored apart from the
-            // type of that name.
+            // A request for `name` includes the method `name`, which is stored
+            // under its own name.
             // An override of a base's method is only moved under its key once
             // the base has been evaluated, so ask for both of its names.
             for entry in module.body.iter() {
@@ -898,25 +898,6 @@ impl Evaluator {
             self.inherit_module_property_types(&module.body, &late_inherited_properties, &mut scope)
         });
         let body = typed_body.as_ref().unwrap_or(&module.body);
-        // An override of a base's method that is stored apart from a type of
-        // its name is stored there too.
-        let keyed_body: Option<Body> =
-            (module.extends.is_some() && super::calls::method_shares_type_name()).then(|| {
-                let mut entries = body.to_vec();
-                for entry in &mut entries {
-                    if let Entry::Property(prop) = entry
-                        && prop.is_method
-                        && !has_modifier(&prop.modifiers, Modifier::Local)
-                    {
-                        let key = crate::parser::method_key(&prop.name);
-                        if base_obj.contains_key(key.as_str()) {
-                            Arc::make_mut(prop).name = key.into();
-                        }
-                    }
-                }
-                entries.into()
-            });
-        let body = keyed_body.as_ref().unwrap_or(body);
         // These annotations were reconstructed from the amended module, not
         // written in this body. They guide `new` and body evaluation above.
         // A failed check remains attached to its member rather than eagerly

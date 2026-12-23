@@ -123,9 +123,6 @@ impl Evaluator {
             for a in args {
                 evaled_args.push(self.eval_expr(a, scope, depth + 1)?);
             }
-            if let Some(result) = self.shadowed_method_call(&obj, method, &evaled_args, depth)? {
-                return Ok(result);
-            }
             if let Value::Lambda(..) = obj {
                 match (method.as_str(), evaled_args.as_slice()) {
                     ("apply", _) => {
@@ -202,9 +199,6 @@ impl Evaluator {
             for a in args {
                 evaled_args.push(self.eval_expr(a, scope, depth + 1)?);
             }
-            if let Some(result) = self.shadowed_method_call(&obj, method, &evaled_args, depth)? {
-                return Ok(result);
-            }
             if let Value::Lambda(..) = obj {
                 match (method.as_str(), evaled_args.as_slice()) {
                     ("apply", _) => {
@@ -247,13 +241,8 @@ impl Evaluator {
             )));
         }
 
-        // A method whose name is also a type's is stored apart from it.
-        if let Expr::Ident(name) = func_expr
-            && method_shares_type_name()
-            // The plain name holds the type, so a function under it is a
-            // nearer method, of an enclosing class.
-            && !matches!(scope.get(name), Some(Value::Lambda(..)))
-        {
+        // A bare call names a method, whatever else has its name.
+        if let Expr::Ident(name) = func_expr {
             let key = crate::parser::method_key(name);
             if scope.get(&key).is_some() {
                 return self.eval_call(&Expr::Ident(key), args, scope, depth);
@@ -461,26 +450,6 @@ impl Evaluator {
         Ok(None)
     }
 
-    /// Call the method `method` of `obj` that is stored apart from a type of
-    /// its name, if it has one.
-    fn shadowed_method_call(
-        &mut self,
-        obj: &Value,
-        method: &str,
-        evaled_args: &[Value],
-        depth: usize,
-    ) -> Result<Option<Value>> {
-        if method_shares_type_name()
-            && let Value::Object(members, _) = obj
-        {
-            let key = crate::parser::method_key(method);
-            if members.contains_key(key.as_str()) {
-                return self.eval_object_method_call(obj, &key, evaled_args, depth);
-            }
-        }
-        Ok(None)
-    }
-
     pub(super) fn eval_object_method_call(
         &mut self,
         obj: &Value,
@@ -489,7 +458,9 @@ impl Evaluator {
         depth: usize,
     ) -> Result<Option<Value>> {
         if let Value::Object(map, _) = obj
-            && let Some(Value::Lambda(params, body, captured)) = map.get(method)
+            && let Some(Value::Lambda(params, body, captured)) = map
+                .get(crate::parser::method_key(method).as_str())
+                .or_else(|| map.get(method))
         {
             if params.len() != evaled_args.len() {
                 return Err(Error::Eval(format!(
@@ -1095,10 +1066,8 @@ impl Evaluator {
         let Some(Value::Object(map, source)) = scope.get("super") else {
             return Ok(None);
         };
-        // A base module's method may be stored apart from a type of its name.
-        let key = method_shares_type_name()
-            .then(|| crate::parser::method_key(method))
-            .filter(|key| map.contains_key(key.as_str()));
+        let key =
+            Some(crate::parser::method_key(method)).filter(|key| map.contains_key(key.as_str()));
         let method = key.as_deref().unwrap_or(method);
         let function = match source {
             Some(source) => {
@@ -1406,7 +1375,18 @@ fn reference_safe_members(map: &Arc<ObjectMap>, source: Option<&ObjectSource>) -
     if source.is_some_and(|s| s.kind == ObjectKind::Reference) {
         return Arc::default();
     }
-    without_class_members(map, source)
+    without_methods(without_class_members(map, source))
+}
+
+/// Methods are not properties, so converting an object leaves them out.
+fn without_methods(map: Arc<ObjectMap>) -> Arc<ObjectMap> {
+    let is_method = |key: &str| key.ends_with(crate::parser::METHOD_KEY_SUFFIX);
+    if !map.keys().any(|key| is_method(key)) {
+        return map;
+    }
+    let mut members = Arc::unwrap_or_clone(map);
+    members.retain(|key, _| !is_method(key));
+    Arc::new(members)
 }
 
 /// Whether `expr` is `super.default`.
@@ -1527,10 +1507,4 @@ fn rebind_module_this(call_scope: &mut Scope, this: &Value, captured: &ScopeMap)
     {
         call_scope.set("this", this.clone());
     }
-}
-
-/// Whether calls have to look for methods stored under a
-/// [`method_key`](crate::parser::method_key).
-pub(super) fn method_shares_type_name() -> bool {
-    crate::parser::METHOD_SHARES_TYPE_NAME.load(std::sync::atomic::Ordering::Relaxed)
 }

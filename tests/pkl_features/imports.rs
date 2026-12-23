@@ -5306,3 +5306,26 @@ fn a_narrowed_import_keeps_an_override_of_a_method_sharing_a_type_name() {
     let value = pklr::eval_to_json(&dir.path().join("main.pkl")).unwrap();
     assert_eq!(value["r"], 2);
 }
+
+#[test]
+fn methods_are_kept_apart_from_parameters_properties_and_members() {
+    let json = eval(
+        r#"
+class C {
+  a = 1
+  function a() = 2
+}
+function f() = 1
+function g(f) = f()
+c = new C {}
+both = c.a + c.a()
+shadowed = g(5)
+keys = c.toMap().keys.toList()
+declaresProperty = c.hasProperty("a")
+"#,
+    );
+    assert_eq!(json["both"], serde_json::json!(3));
+    assert_eq!(json["shadowed"], serde_json::json!(1));
+    assert_eq!(json["keys"], serde_json::json!(["a"]));
+    assert_eq!(json["declaresProperty"], serde_json::json!(true));
+}

@@ -101,17 +101,12 @@ fn nesting_limit() -> usize {
 pub(crate) static BARE_GET_CLASS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Whether any module parsed so far declares a method named like one of its
-/// types. Only then do calls have to look for a [`method_key`].
-pub(crate) static METHOD_SHARES_TYPE_NAME: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
 /// What [`method_key`] adds to a name. Source cannot spell it: the lexer refuses
 /// a NUL in an identifier.
-const METHOD_KEY_SUFFIX: &str = "\0()";
+pub(crate) const METHOD_KEY_SUFFIX: &str = "\0()";
 
-/// The member name of the method `name` when its module also declares a type
-/// called `name`.
+/// The member name of the method `name`. Pkl looks methods up separately from
+/// properties and types, which members and bindings here do not.
 pub(crate) fn method_key(name: &str) -> String {
     format!("{name}{METHOD_KEY_SUFFIX}")
 }

@@ -218,7 +218,8 @@ impl<'a> Parser<'a> {
                     } else {
                         &mut members
                     };
-                    (!names.insert(property.name.to_string())).then(|| property.name.to_string())
+                    let name = crate::parser::method_name(&property.name);
+                    (!names.insert(name.to_string())).then(|| name.to_string())
                 }
                 Entry::ClassDef(name, ..) => (!members.insert(name.clone())).then(|| name.clone()),
                 Entry::TypeAlias(name, ..) => {
