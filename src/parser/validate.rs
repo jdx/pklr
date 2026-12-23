@@ -981,7 +981,8 @@ impl<'m> Walker<'m> {
         for (index, frame) in self.frames.iter().enumerate().rev() {
             match frame.kind {
                 Kind::Vars => {
-                    if frame.own.props.contains_key(name) {
+                    // A call names a method whatever variables are in scope.
+                    if !method && frame.own.props.contains_key(name) {
                         return None;
                     }
                 }

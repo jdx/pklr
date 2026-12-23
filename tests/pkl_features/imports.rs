@@ -5362,3 +5362,26 @@ r = IntSeq(1, 5).step(2)
     );
     assert_eq!(json["r"], serde_json::json!(42));
 }
+
+#[test]
+fn a_class_default_can_call_a_const_method_that_names_the_class() {
+    let json = eval(
+        r#"
+class C { x = make() }
+const function make() = if (false) new C {} else 1
+r = new C {}.x
+"#,
+    );
+    assert_eq!(json["r"], serde_json::json!(1));
+}
+
+#[test]
+fn a_parameter_does_not_hide_a_non_const_method_from_a_const_function() {
+    let error = eval_fails(
+        "const function bar(foo) = List(1).map((x) -> foo())\nfunction foo() = 1\nr = bar(0)\n",
+    );
+    assert!(
+        error.contains("Cannot call method `foo` from here because it is not `const`."),
+        "{error}"
+    );
+}

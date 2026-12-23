@@ -1624,6 +1624,28 @@ pub(super) fn type_constraint_has_explicit_throw(
         }
     }
 
+    fn called_method<'a>(
+        callee: &Expr,
+        scope: &'a Scope,
+        captured: Option<&'a ScopeMap>,
+    ) -> Option<&'a Value> {
+        match callee {
+            Expr::Ident(name) => {
+                let key = crate::parser::method_key(name);
+                captured
+                    .and_then(|bindings| bindings.get(key.as_str()))
+                    .or_else(|| scope.get(&key))
+            }
+            Expr::Field(receiver, field) | Expr::NullSafeField(receiver, field) => {
+                let Value::Object(members, _) = static_value(receiver, scope, captured)? else {
+                    return None;
+                };
+                members.get(crate::parser::method_key(field).as_str())
+            }
+            _ => None,
+        }
+    }
+
     fn expr_has_throw(
         expr: &Expr,
         scope: &Scope,
@@ -1669,7 +1691,10 @@ pub(super) fn type_constraint_has_explicit_throw(
                     || expr_has_throw(right, scope, captured, seen)
             }
             Expr::Call(callee, args) => {
-                expr_has_throw(callee, scope, captured, seen)
+                // A call names a method before any property of its name.
+                called_method(callee, scope, captured)
+                    .is_some_and(|value| lambda_has_throw(value, scope, seen))
+                    || expr_has_throw(callee, scope, captured, seen)
                     || args
                         .iter()
                         .any(|arg| expr_has_throw(arg, scope, captured, seen))

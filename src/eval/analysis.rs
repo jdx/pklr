@@ -2207,18 +2207,27 @@ pub(super) fn module_evaluation_plan(entries: &[Entry]) -> EvaluationPlan {
         }
         false
     };
+    let type_names: HashSet<&str> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            Entry::ClassDef(name, ..) | Entry::TypeAlias(name, ..) => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
     let deps: Vec<Vec<usize>> = (0..entries.len())
         .map(|i| {
             let mut deps = static_deps[i].clone();
-            // A class and a method stored apart from a type of its name may
-            // use each other. The class goes first: a call on one of its
+            // A class and a method that shares its name with a type may use
+            // each other. The class goes first: a call on one of its
             // instances still finds the method, while the method's body and
             // signature need the class.
             if matches!(entries[i], Entry::ClassDef(..)) {
                 deps.retain(|&j| {
-                    let stored_apart = module_member_name(&entries[j])
-                        .is_some_and(|name| crate::parser::method_name(name) != name);
-                    !(stored_apart && reaches(j, i))
+                    let shares_type_name = module_member_name(&entries[j]).is_some_and(|name| {
+                        let method = crate::parser::method_name(name);
+                        method != name && type_names.contains(method)
+                    });
+                    !(shares_type_name && reaches(j, i))
                 });
             }
             if dynamic[i] {
