@@ -633,12 +633,12 @@ fn aliased_and_recursive_late_local_functions_work() {
         "aliased-and-recursive-late-fn",
         "name: String\n\
          local function f() = suffix\n\
-         local alias = f\n\
+         local alias = () -> f()\n\
          local suffix = name\n\
          local function count(n) = if (n <= 0) name else count(n - 1) + \"!\"\n\
          local function even(n) = if (n == 0) name + \":even\" else odd(n - 1)\n\
          local function odd(n) = if (n == 0) name + \":odd\" else even(n - 1)\n\
-         res = alias()\n\
+         res = alias.apply()\n\
          rec = count(8)\n\
          par = even(8)\n",
         "amends \"Base.pkl\"\n\

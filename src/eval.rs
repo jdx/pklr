@@ -69,6 +69,7 @@ use members::*;
 use module::*;
 pub(crate) use package::write_atomic;
 use package::*;
+pub(crate) use reflect_base::is_builtin_class_method;
 use remote::*;
 pub(crate) use remote::{parse_triple_dot_path, resolve_triple_dot};
 pub(crate) use resource::DEFAULT_ALLOWED_RESOURCES;
@@ -225,6 +226,9 @@ pub struct Evaluator {
     scope_keys: HashMap<String, PathBuf>,
     /// The scope each module's saved bindings make, built once per run.
     layered_scopes: HashMap<PathBuf, Scope>,
+    /// The methods of modules that a class or method they depend on calls,
+    /// by [`module_method_name`](calls::module_method_name).
+    module_methods: HashMap<String, Value>,
     /// Whether a module evaluated in this run has a failed property that
     /// rendering it would output (see `PoisonedMember::rendered`), so the
     /// output must be checked for one.
@@ -311,6 +315,12 @@ pub struct Evaluator {
     /// The classes `pkl:reflect` is mirroring, so a class that reaches itself
     /// through a member's type is not mirrored again.
     reflecting_classes: Vec<String>,
+    /// How many modules `pkl:reflect` is describing, one inside another.
+    reflecting_modules: usize,
+    /// The default values of module properties found since the outermost of
+    /// them, by module and name. `None` while one is being evaluated: what it
+    /// reads may reflect the module again.
+    reflected_defaults: HashMap<(String, Name), Option<Value>>,
     /// Whether an evaluation moved to the large stack, so what the evaluator
     /// holds may be nested too deeply to free on a small one.
     grew: bool,

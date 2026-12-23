@@ -523,3 +523,17 @@ name = reflect.Class(A).methods["f"].returnType.referent.name
     std::fs::remove_dir_all(&dir).ok();
     assert_eq!(result["name"], json!("C"));
 }
+
+#[test]
+fn many_properties_can_reflect_their_own_module() {
+    let mut source = "import \"pkl:reflect\"\n".to_string();
+    for i in 0..30 {
+        source += &format!("p{i} = reflect.Module(module).name\n");
+    }
+    let temp = TestTempDir::new("pklr_reflect_many");
+    let path = temp.path().join("test.pkl");
+    std::fs::write(&path, source).unwrap();
+    let json = pklr::eval_to_json(&path).unwrap();
+    assert_eq!(json["p0"], "test");
+    assert_eq!(json["p29"], "test");
+}

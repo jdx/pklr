@@ -301,7 +301,9 @@ pub(super) fn infers_new(ty: &TypeExpr) -> bool {
             matches!(base.split('<').next(), Some("Mapping" | "Listing"))
         }
         TypeExpr::Named(name) => {
-            name.starts_with(|c: char| c.is_ascii_uppercase())
+            // A type of an imported module is qualified: `lib.Names`.
+            let simple = name.rsplit('.').next().unwrap_or(name);
+            simple.starts_with(|c: char| c.is_ascii_uppercase())
                 && !matches!(
                     name.as_str(),
                     "Dynamic" | "Any" | "Map" | "List" | "Set" | "Object"

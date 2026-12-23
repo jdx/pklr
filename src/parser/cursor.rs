@@ -7,6 +7,7 @@ impl<'a> Parser<'a> {
         let first = tokens.first();
         let mut p = Self {
             tokens,
+            enclosing_tokens: Vec::new(),
             source,
             name,
             embedded: false,

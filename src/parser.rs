@@ -224,6 +224,9 @@ impl MemberKind {
 
 struct Parser<'a> {
     tokens: &'a [Token],
+    /// The tokens of the module, and of the interpolations in it, that hold the
+    /// interpolation being parsed.
+    enclosing_tokens: Vec<&'a [Token]>,
     source: &'a str,
     name: &'a str,
     /// See [`parse_embedded`].

@@ -76,7 +76,6 @@ impl Evaluator {
                         .then(|| stdlib::stdlib_class(name))?
                 })
                 .or_else(|| type_alias_value(name, scope))
-                .or_else(|| method_value(name, scope))
                 .ok_or_else(|| {
                     Error::Eval(
                         scope
@@ -730,8 +729,6 @@ impl Evaluator {
                             .get(field.as_str())
                             .cloned()
                             .or_else(hidden)
-                            // A method read without calling it.
-                            .or_else(|| map.get(crate::parser::method_key(field).as_str()).cloned())
                             .ok_or_else(|| {
                                 Error::Eval(
                                     missing_member_error(source, obj_expr, field, scope)
@@ -976,7 +973,17 @@ impl Evaluator {
             Expr::TemplateLocals(locals, inner) => {
                 let mut template_scope = scope.child();
                 for (name, value) in locals.0.iter() {
-                    template_scope.set(name, value.clone());
+                    match value {
+                        // A property the base left undefined, which a `local`
+                        // hides: a later module may have given it a value.
+                        Value::Failed(message) => match scope.get("module") {
+                            Some(Value::Object(members, _)) if members.contains_key(&**name) => {
+                                template_scope.set(name, members[&**name].clone());
+                            }
+                            _ => template_scope.declare_poisoned(name.clone(), message.to_string()),
+                        },
+                        value => template_scope.set(name, value.clone()),
+                    }
                 }
                 self.eval_expr(inner, &template_scope, depth)
             }
@@ -1588,7 +1595,6 @@ pub(super) fn eval_simple_expr(
                     .then(|| stdlib::stdlib_class(name))?
             })
             .or_else(|| type_alias_value(name, scope))
-            .or_else(|| method_value(name, scope))
             .ok_or_else(|| {
                 Error::Eval(
                     scope
@@ -1927,7 +1933,7 @@ fn mapping_property_error(field: &str) -> Option<String> {
 /// A built-in property of a list, set or listing, or `None` when `name` is not
 /// one. Shared by `.` and `?.` access.
 #[inline(never)]
-fn list_property(list: &Value, items: &ListValue, name: &str) -> Option<Result<Value>> {
+pub(super) fn list_property(list: &Value, items: &ListValue, name: &str) -> Option<Result<Value>> {
     Some(match name {
         "length" => Ok(Value::Int(items.len() as i64)),
         "isEmpty" => Ok(Value::Bool(items.is_empty())),
@@ -2117,16 +2123,4 @@ fn captures_this_under_a_name(captured: &ScopeMap) -> bool {
     captured.iter().any(|(name, value)| {
         &**name != "this" && matches!(value, Value::List(list) if list.shares_items(this))
     })
-}
-
-/// A method read without calling it, which Pkl rejects but is accepted here.
-/// Methods are stored under their own names.
-#[cold]
-#[inline(never)]
-fn method_value(name: &str, scope: &Scope) -> Option<Value> {
-    // A property of that name that failed hides the method.
-    if scope.poison_of(name).is_some() {
-        return None;
-    }
-    scope.get(&crate::parser::method_key(name)).cloned()
 }

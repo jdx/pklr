@@ -706,6 +706,7 @@ impl Evaluator {
                 .map(|(at, namespace)| Location::in_module(namespace, at));
             members.push(self.member_data(
                 prop,
+                None,
                 location,
                 declaration.map_or(&[][..], |d| d.signatures.as_slice()),
                 &class_scope,
@@ -853,9 +854,24 @@ impl Evaluator {
         Ok(mirror("Module", members))
     }
 
-    /// The name of the module with class identity `identity` and the mirror of
-    /// its class, and its parsed source.
+    /// The mirror of the class of the module with class identity `identity`,
+    /// and the module's parsed source.
     fn module_mirror(
+        &mut self,
+        identity: &str,
+        scope: &Scope,
+        depth: usize,
+    ) -> Result<(Arc<Module>, Value)> {
+        self.reflecting_modules += 1;
+        let mirrored = self.mirror_module(identity, scope, depth);
+        self.reflecting_modules -= 1;
+        if self.reflecting_modules == 0 {
+            self.reflected_defaults.clear();
+        }
+        mirrored
+    }
+
+    fn mirror_module(
         &mut self,
         identity: &str,
         scope: &Scope,
@@ -882,7 +898,7 @@ impl Evaluator {
             if prop.modifiers.contains(&Modifier::Local) {
                 continue;
             }
-            members.push(self.member_data(prop, None, &[], scope, depth)?);
+            members.push(self.member_data(prop, Some(identity), None, &[], scope, depth)?);
         }
         let data = ClassData {
             name,
@@ -1015,10 +1031,40 @@ impl Evaluator {
         Ok(values)
     }
 
-    /// A property or method of a user's class or module.
+    /// The value `prop` declares, or null when evaluating it fails. A property
+    /// of the module `module` is evaluated once, however often its module is
+    /// reflected on the way, and is null while it is being evaluated.
+    fn default_value(
+        &mut self,
+        prop: &Property,
+        module: Option<&str>,
+        scope: &Scope,
+        depth: usize,
+    ) -> Value {
+        let key = module.map(|module| (module.to_string(), prop.name.clone()));
+        if let Some(key) = &key {
+            if let Some(known) = self.reflected_defaults.get(key) {
+                return known.clone().unwrap_or_default();
+            }
+            self.reflected_defaults.insert(key.clone(), None);
+        }
+        let value = self
+            .eval_property(prop, scope, depth + 1)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if let Some(key) = key {
+            self.reflected_defaults.insert(key, Some(value.clone()));
+        }
+        value
+    }
+
+    /// A property or method of a user's class, or of the module `module`.
+    #[allow(clippy::too_many_arguments)]
     fn member_data(
         &mut self,
         prop: &Property,
+        module: Option<&str>,
         location: Option<Location>,
         signatures: &[MethodSignature],
         scope: &Scope,
@@ -1035,11 +1081,7 @@ impl Evaluator {
         });
         let (ty, parameter_types) = self.signature_types(prop, signature, scope, depth)?;
         let default = match &prop.value {
-            Some(_) if !prop.is_method => self
-                .eval_property(prop, scope, depth + 1)
-                .ok()
-                .flatten()
-                .unwrap_or(Value::Null),
+            Some(_) if !prop.is_method => self.default_value(prop, module, scope, depth),
             _ => Value::Null,
         };
         Ok(MemberData {

@@ -1111,7 +1111,7 @@ fn resolve_alias_chain<'a>(
             TypeExpr::Nullable(inner) => ty = inner,
             TypeExpr::Named(name) => {
                 let name = name.trim_start_matches('*').trim_end_matches('?');
-                let Some(alias) = scope.get_type_alias(name) else {
+                let Some(alias) = alias_of(scope, name) else {
                     return Some(ty);
                 };
                 if !seen.insert(name.to_string()) {
@@ -1235,7 +1235,7 @@ impl Evaluator {
         if is_never_listing_type(
             ty,
             &|name| scope.get(name).is_some_and(is_class_value),
-            &|name| scope.get_type_alias(name).is_some(),
+            &|name| alias_of(scope, name).is_some(),
         ) {
             return None;
         }

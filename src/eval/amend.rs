@@ -1326,7 +1326,7 @@ impl Evaluator {
                         // leave it to the object path, which binds them. Any
                         // other failure is final, so it does not run twice.
                         Err(Error::Eval(message))
-                            if message.starts_with("Cannot find property") => {}
+                            if is_missing_name_error(&message) => {}
                         Err(err) => return Err(err),
                     }
                 }
@@ -3129,9 +3129,8 @@ fn literal_key(key: &Expr) -> Option<String> {
     }
 }
 
-/// Let a member predicate's condition read the members of a `Listing` element
-/// by bare name, as it reads those of an object element: the properties by
-/// value, and the methods that take no arguments as functions.
+/// Let a member predicate's condition read the properties of a `Listing`
+/// element by bare name, as it reads those of an object element.
 fn bind_listing_receiver(scope: &mut Scope, item: &Value) {
     let Value::List(items) = item else {
         return;
@@ -3149,29 +3148,10 @@ fn bind_listing_receiver(scope: &mut Scope, item: &Value) {
         scope.set("first", first.clone());
         scope.set("last", last.clone());
     }
-    let captured = Arc::new(scope.flatten());
-    for method in [
-        "toList",
-        "toSet",
-        "isDistinct",
-        "firstOrNull",
-        "lastOrNull",
-        "single",
-    ] {
-        scope.set(
-            method,
-            Value::Lambda(
-                Arc::new([]),
-                Arc::new(Expr::Call(
-                    Box::new(Expr::Field(
-                        Box::new(Expr::Ident("this".into())),
-                        method.to_string(),
-                    )),
-                    Vec::new(),
-                )),
-                Arc::clone(&captured),
-            ),
-        );
+    for name in ["isDistinct", "firstOrNull", "lastOrNull", "single"] {
+        if let Some(Ok(value)) = list_property(item, items, name) {
+            scope.set(name, value);
+        }
     }
 }
 

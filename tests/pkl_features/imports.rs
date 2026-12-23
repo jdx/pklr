@@ -1796,7 +1796,7 @@ broken = missing.field
         dir.join("main.pkl"),
         r#"
 import "dep.pkl" as Dep
-result = Dep.map(41)
+result = Dep.map.apply(41)
 "#,
     )
     .unwrap();

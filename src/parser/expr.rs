@@ -84,12 +84,49 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Whether a body that encloses the source offset `at`, or the module,
+    /// declares the method `name`.
+    fn method_declared_around(&self, name: &str, at: usize) -> bool {
+        self.enclosing_tokens
+            .iter()
+            .copied()
+            .chain([self.tokens])
+            .any(|tokens| {
+                // Where each open body starts, and whether it declares the method.
+                let mut bodies = vec![(0, false)];
+                for (index, token) in tokens.iter().enumerate() {
+                    match &token.kind {
+                        TokenKind::LBrace => bodies.push((token.offset, false)),
+                        TokenKind::RBrace if bodies.len() > 1 => {
+                            if let Some((start, true)) = bodies.pop()
+                                && start < at
+                                && at < token.offset
+                            {
+                                return true;
+                            }
+                        }
+                        TokenKind::KwFunction
+                            if matches!(tokens.get(index + 1).map(|next| &next.kind),
+                                Some(TokenKind::Ident(declared)) if declared == name) =>
+                        {
+                            if let Some((_, declares)) = bodies.last_mut() {
+                                *declares = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                bodies[0].1
+            })
+    }
+
     /// If the current token is `(` on the same line, parse call arguments
     /// and wrap `callee` in a call.
     pub(super) fn parse_call_args(&mut self, callee: Expr) -> Result<Expr> {
         if !matches!(self.peek(), TokenKind::LParen) || !self.on_same_line() {
             return Ok(callee);
         }
+        let call_at = self.peek_tok().offset;
         self.advance();
         let mut args = Vec::new();
         if !matches!(self.peek(), TokenKind::RParen) {
@@ -105,9 +142,24 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect2(&TokenKind::RParen, ")", ",")?;
-        if args.is_empty() && matches!(&callee, Expr::Ident(name) if name == "getClass") {
-            BARE_GET_CLASS.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
+        let callee = match callee {
+            Expr::Ident(name) if name == "getClass" => {
+                if args.is_empty() {
+                    BARE_GET_CLASS.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                Expr::Ident(name)
+            }
+            // Like pkl, resolve a method that no enclosing body declares through
+            // `this`. Only the methods of built-in classes need it: the others
+            // are found in scope.
+            Expr::Ident(name)
+                if crate::eval::is_builtin_class_method(&name)
+                    && !self.method_declared_around(&name, call_at) =>
+            {
+                Expr::Field(Box::new(Expr::Ident("this".into())), name)
+            }
+            callee => callee,
+        };
         Ok(Expr::Call(Box::new(callee), args))
     }
 
@@ -205,6 +257,8 @@ impl<'a> Parser<'a> {
                         }
                         StringPart::Tokens(tokens) => {
                             let mut nested = Parser::new(&tokens, self.source, self.name);
+                            nested.enclosing_tokens = self.enclosing_tokens.clone();
+                            nested.enclosing_tokens.push(self.tokens);
                             let expr = nested.parse_expr()?;
                             if !nested.at_eof() {
                                 let text = nested.token_text(nested.peek_tok());

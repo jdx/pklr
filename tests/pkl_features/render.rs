@@ -777,7 +777,7 @@ output {{
 
     let (_dir, path) = module_file(
         "pklr_render_output_called_super_text_lambda",
-        "a = 1\noutput {\n  local delayed = () -> super.text\n  text = delayed()\n}\n",
+        "a = 1\noutput {\n  local delayed = () -> super.text\n  text = delayed.apply()\n}\n",
     );
     assert_eq!(pklr::eval_to_text(&path).unwrap(), "a = 1\n");
 }
@@ -1027,7 +1027,10 @@ fn jsonnet_renderer() {
 #[test]
 fn unrelated_renderer_class_is_not_a_jsonnet_renderer() {
     let err = eval_fails("class Renderer {}\nres = new Renderer {}.renderValue(1)");
-    assert!(err.contains("unknown method 'renderValue'"), "{err}");
+    assert!(
+        err.contains("Cannot find method `renderValue` in class `test#Renderer`."),
+        "{err}"
+    );
 }
 
 #[test]

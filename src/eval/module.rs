@@ -589,6 +589,7 @@ impl Evaluator {
             return;
         };
         let mut shadowed: Vec<(Name, Value)> = Vec::new();
+        let mut undefined: Vec<Name> = Vec::new();
         for entry in module.body.iter() {
             let (name, child_local, is_class) = match entry {
                 Entry::Property(prop) => (
@@ -604,6 +605,16 @@ impl Evaluator {
                 _ => continue,
             };
             let Some(value) = base.values.get(name.as_ref()) else {
+                // The base's own reads still fail on a property it left
+                // undefined, rather than finding this module's local.
+                if child_local
+                    && !is_class
+                    && base.late_properties.iter().any(|prop| {
+                        prop.name == name && prop.value.is_none() && prop.body.is_none()
+                    })
+                {
+                    undefined.push(name);
+                }
                 continue;
             };
             let base_member = if is_class {
@@ -630,6 +641,12 @@ impl Evaluator {
                 shadowed.push((name_of(name), value.clone()));
             }
         }
+        for name in undefined {
+            if self.inherited_property_is_undefined(path, &name, late_inherited) {
+                let message = undefined_property_message(&name);
+                shadowed.push((name, Value::Failed(message.into())));
+            }
+        }
         if shadowed.is_empty() {
             return;
         }
@@ -640,6 +657,39 @@ impl Evaluator {
                 *prop = wrapped;
             }
         }
+    }
+
+    /// Whether the modules `path` amends or extends declare the property
+    /// `name`, one of `late_inherited`, with a type that has no default and
+    /// never give it a value.
+    fn inherited_property_is_undefined(
+        &mut self,
+        path: &Path,
+        name: &str,
+        late_inherited: &[Arc<Property>],
+    ) -> bool {
+        let declared = || late_inherited.iter().filter(|prop| &*prop.name == name);
+        if declared().any(|prop| prop.value.is_some() || prop.body.is_some()) {
+            return false;
+        }
+        let Some(ty) = declared().rev().find_map(|prop| prop.type_ann.as_ref()) else {
+            return false;
+        };
+        // The type names what the module declaring it has under that name.
+        let mut seen: Vec<PathBuf> = Vec::new();
+        let mut current = self.inherited_bases.get(path).cloned();
+        while let Some(base) = current.filter(|base| !seen.contains(base)) {
+            let declares = self
+                .module_scopes
+                .get(&base)
+                .is_some_and(|saved| saved.late_properties.iter().any(|prop| &*prop.name == name));
+            if declares && type_lacks_default(ty, &self.layered_module_scope(&base)) {
+                return true;
+            }
+            current = self.inherited_bases.get(&base).cloned();
+            seen.push(base);
+        }
+        false
     }
 
     /// The member view a derived module exposes through `super`.
@@ -1292,6 +1342,43 @@ impl Evaluator {
                         },
                     );
                 }
+            }
+
+            // A property the base leaves undefined fails this module when it is
+            // rendered, unless this module gives it a value. A `local` of the
+            // same name does not.
+            for prop in &late_inherited_properties {
+                if prop.value.is_some()
+                    || prop.body.is_some()
+                    || has_modifier(&prop.modifiers, Modifier::Hidden)
+                    || has_modifier(&prop.modifiers, Modifier::Abstract)
+                    || out.contains_key(prop.name.as_ref())
+                    || all_props.contains_key(prop.name.as_ref())
+                    || poisoned_members.contains_key(&prop.name)
+                    || requested_output_fields
+                        .as_ref()
+                        .is_some_and(|fields| !fields.contains(&prop.name))
+                    || body.iter().any(|entry| {
+                        matches!(entry, Entry::Property(own) if own.name == prop.name
+                            && !has_modifier(&own.modifiers, Modifier::Local))
+                    })
+                    || !self.inherited_property_is_undefined(
+                        path,
+                        &prop.name,
+                        &late_inherited_properties,
+                    )
+                {
+                    continue;
+                }
+                self.rendered_member_failed = true;
+                self.failed_seen = true;
+                poisoned_members.insert(
+                    prop.name.clone(),
+                    PoisonedMember {
+                        message: undefined_property_message(&prop.name),
+                        rendered: true,
+                    },
+                );
             }
         }
 
@@ -2238,6 +2325,8 @@ impl Evaluator {
         // account for. Members that failed are evaluated again, along with
         // the members that read them, until a pass changes nothing.
         let mut previous_failures: Option<HashMap<&str, String>> = None;
+        let methods = module_methods(body);
+        let mut awaited: HashMap<&str, String> = HashMap::default();
         for _ in 0..=plan.order.len() {
             for index in todo {
                 let entry = &body[index];
@@ -2245,6 +2334,7 @@ impl Evaluator {
                     failed.remove(name);
                     failed_indices.remove(&index);
                 }
+                bind_later_methods(&methods, entry, scope, &mut awaited);
                 match entry {
                     Entry::Property(prop)
                         if has_modifier(&prop.modifiers, Modifier::Local)
@@ -2266,7 +2356,12 @@ impl Evaluator {
                                 }
                             });
                         match evaluated {
-                            Ok(val) => scope.declare(&prop.name, val),
+                            Ok(val) => {
+                                if let Some(name) = awaited.get(prop.name.as_ref()) {
+                                    self.module_methods.insert(name.clone(), val.clone());
+                                }
+                                scope.declare(&prop.name, val);
+                            }
                             Err(Error::Eval(message)) => {
                                 scope.declare_poisoned(prop.name.clone(), message.clone());
                                 failed.insert(&prop.name, message);
@@ -2415,7 +2510,7 @@ impl Evaluator {
                         // while it is built: give it the members that do not
                         // read it, then build it in full.
                         if matches!(&property_result, Err(Error::Eval(message))
-                            if message.starts_with("Cannot find property"))
+                            if is_missing_name_error(message))
                             && let Some(partial) =
                                 self.partial_self_reading_member(prop, scope, depth)
                         {
@@ -2461,6 +2556,9 @@ impl Evaluator {
                             {
                                 return Err(Error::Eval(message));
                             }
+                            if let Some(name) = awaited.get(prop.name.as_ref()) {
+                                self.module_methods.insert(name.clone(), v.clone());
+                            }
                             // Always add to scope so other properties can reference it
                             scope.declare(&prop.name, v.clone());
                             // Track in all_props (including hidden) for `this`/`module`
@@ -2470,6 +2568,16 @@ impl Evaluator {
                             scope.set("this", snapshot.clone());
                             scope.set("module", snapshot);
                             evaluated.insert(&prop.name, v);
+                        } else if prop.value.is_none()
+                            && prop.body.is_none()
+                            && scope.get(&prop.name).is_none()
+                            && prop
+                                .type_ann
+                                .as_ref()
+                                .is_some_and(|ty| type_lacks_default(ty, scope))
+                        {
+                            let message = undefined_property_message(&prop.name);
+                            scope.declare_poisoned(prop.name.clone(), message);
                         }
                     }
                     _ => {}
@@ -3520,7 +3628,10 @@ pub(super) fn stdlib_module(name: &str) -> Value {
     }
     if name == "test" {
         for (method, builtin) in [("catch", TEST_CATCH), ("catchOrNull", TEST_CATCH_OR_NULL)] {
-            map.insert(method.into(), builtin_function(builtin, &["fun"]));
+            map.insert(
+                crate::parser::method_key(method).into(),
+                builtin_function(builtin, &["fun"]),
+            );
         }
     }
     Value::Object(Arc::new(map), None)
@@ -4066,4 +4177,48 @@ fn module_local_names(module: &Module) -> HashSet<Arc<str>> {
             _ => None,
         })
         .collect()
+}
+
+/// The names and parameters of the methods a module body declares.
+fn module_methods(body: &[Entry]) -> Vec<(&str, &[String])> {
+    body.iter()
+        .filter_map(|entry| match entry {
+            Entry::Property(prop) if prop.is_method => match &prop.value {
+                Some(Expr::Lambda(params, ..)) => Some((prop.name.as_ref(), &params[..])),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// Gives a class or method that calls one of the module's `methods` before
+/// that is evaluated, because each depends on the other, a reference to it.
+/// Without one, a caller outside the module would not find it. `awaited`
+/// collects the methods referred to, with the name to register each under.
+fn bind_later_methods<'b>(
+    methods: &[(&'b str, &'b [String])],
+    entry: &Entry,
+    scope: &mut Scope,
+    awaited: &mut HashMap<&'b str, String>,
+) {
+    if !matches!(entry, Entry::ClassDef(..))
+        && !matches!(entry, Entry::Property(prop) if prop.is_method)
+    {
+        return;
+    }
+    for (key, params) in methods {
+        if scope.get(key).is_some()
+            || scope.poison_of(key).is_some()
+            || !entries_mention(std::slice::from_ref(entry), *key)
+        {
+            continue;
+        }
+        let Some(namespace) = scope.type_namespace.as_deref() else {
+            return;
+        };
+        let name = module_method_name(namespace, key);
+        scope.set(key, module_method_reference(&name, params));
+        awaited.insert(key, name);
+    }
 }

@@ -172,6 +172,7 @@ impl Evaluator {
             scope_keys: HashMap::default(),
             layered_scopes: HashMap::default(),
             rendered_member_failed: false,
+            module_methods: HashMap::default(),
             module_arg_members: HashMap::default(),
             module_arg_used: false,
             env_reads: BTreeMap::new(),
@@ -207,6 +208,8 @@ impl Evaluator {
             module_declarations: HashMap::default(),
             parsed_declarations: HashMap::default(),
             reflecting_classes: Vec::new(),
+            reflecting_modules: 0,
+            reflected_defaults: HashMap::default(),
             grew: false,
         }
     }
@@ -431,6 +434,7 @@ impl Evaluator {
         self.scope_keys.clear();
         self.layered_scopes.clear();
         self.rendered_member_failed = false;
+        self.module_methods.clear();
         self.module_arg_members.clear();
         self.scoped_imports_in_flight.clear();
         self.converters.clear();
