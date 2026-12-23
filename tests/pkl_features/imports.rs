@@ -5333,3 +5333,20 @@ suffixed = Map("x\u{0}()", 1).filter((key, value) -> true).values
     assert_eq!(json["mapped"], serde_json::json!({ "a": 9 }));
     assert_eq!(json["suffixed"], serde_json::json!([1]));
 }
+
+#[test]
+fn imported_methods_win_over_built_in_ones() {
+    let dir = TestTempDir::new("pklr_test_imported_methods_over_built_ins");
+    std::fs::write(
+        dir.path().join("lib.pkl"),
+        "function getOrNull(key) = 42\nfunction fold(key) = 42\nfunction toMap(key) = 42\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("main.pkl"),
+        "import \"lib.pkl\"\nr = List(lib.getOrNull(0), lib.fold(0), lib.toMap(0))\n",
+    )
+    .unwrap();
+    let value = pklr::eval_to_json(&dir.path().join("main.pkl")).unwrap();
+    assert_eq!(value["r"], serde_json::json!([42, 42, 42]));
+}

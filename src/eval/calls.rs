@@ -555,6 +555,15 @@ impl Evaluator {
     ) -> Result<Option<Value>> {
         self.raise_failed_conversion(obj, method)?;
         self.raise_failed_members(obj, method)?;
+        // A declared method wins over a built-in one of the same name.
+        if let Value::Object(map, _) = obj
+            && matches!(
+                map.get(crate::parser::method_key(method).as_str()),
+                Some(Value::Lambda(..))
+            )
+        {
+            return Ok(None);
+        }
         if let Some(result) = self.stdlib_method(obj, method, args, depth) {
             return result.map(Some);
         }
