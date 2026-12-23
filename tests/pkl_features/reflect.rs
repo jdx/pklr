@@ -752,3 +752,50 @@ fn a_reflected_default_reads_the_imports_and_inherited_classes_of_its_module() {
         assert_eq!(json, json!({"z": 6, "r": 6}), "{class}");
     }
 }
+
+#[test]
+fn a_reflected_default_does_not_need_its_caller_to_have_the_module() {
+    // The function is given the module's class and mentions no other member.
+    let get = "reflect.Class(c).properties[\"z\"].defaultValue";
+    for y in ["y = 2", "local y = 2"] {
+        let json = eval_reflecting_defaults(&format!(
+            "{y}\nz = y + 1\nfunction g(c) = {get}\nr = g(module.getClass())\nfunction h(c, y) = List(y, {get})\ns = h(module.getClass(), 8)\n"
+        ));
+        assert_eq!(json["r"], json!(3), "{y}");
+        assert_eq!(json["s"], json!([8, 3]), "{y}");
+    }
+}
+
+#[test]
+fn an_imported_module_can_reflect_the_members_its_importer_does_not_read() {
+    let temp = TestTempDir::new("pklr_reflect_import");
+    let write = |name: &str, source: &str| {
+        let path = temp.path().join(name);
+        std::fs::write(&path, source).unwrap();
+        path
+    };
+    let default = "reflect.Module(module).moduleClass.properties[\"z\"].defaultValue";
+    write(
+        "lib.pkl",
+        &format!("import \"pkl:reflect\"\ny = 2\nz = y + 1\na = 1\nfunction g() = {default}\n"),
+    );
+    write("other.pkl", "import \"lib.pkl\"\nv = lib.a\n");
+    let main = write(
+        "main.pkl",
+        "import \"lib.pkl\"\nimport \"other.pkl\"\nr = lib.g()\ns = other.v\nt = lib.g()\n",
+    );
+    let json = pklr::eval_to_json(&main).unwrap();
+    assert_eq!(json, json!({"r": 3, "s": 1, "t": 3}));
+
+    // A member that fails, or needs a file that is missing, still only fails
+    // an importer that reads it.
+    write(
+        "bad.pkl",
+        "import \"pkl:reflect\"\nimport \"missing.pkl\"\na = 1\nb: Int(isPositive) = -1\nc = missing.x\n",
+    );
+    let main = write("main.pkl", "import \"bad.pkl\"\nr = bad.a\n");
+    assert_eq!(pklr::eval_to_json(&main).unwrap(), json!({"r": 1}));
+    let main = write("main.pkl", "import \"bad.pkl\"\nr = bad.b\n");
+    let error = pklr::eval_to_json(&main).unwrap_err().to_string();
+    assert!(error.contains("`isPositive` violated"), "{error}");
+}

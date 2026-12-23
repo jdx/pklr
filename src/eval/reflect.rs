@@ -579,19 +579,28 @@ pub(super) struct Reflection {
     pending: Vec<(String, Name)>,
 }
 
+/// Whether `module` imports `pkl:reflect`.
+pub(super) fn is_imported_by(module: &Module) -> bool {
+    module.imports.iter().any(|import| import.uri == MODULE)
+}
+
 /// What a module evaluates its members with, for reflecting their defaults.
 pub(super) struct ModuleScope {
     /// Its imports and what it inherits: its scope before its own members.
     outer: Scope,
+    /// The members of the module object, as far as they are evaluated. A
+    /// function that reflects the module may not have captured it.
+    pub(super) members: Arc<ObjectMap>,
     /// Its `local` members and what its type aliases are bound to. The former
     /// are no members of the module object.
     pub(super) locals: HashMap<Name, Value>,
 }
 
 impl ModuleScope {
-    pub(super) fn new(outer: &Scope) -> Self {
+    pub(super) fn new(outer: &Scope, inherited: &Arc<ObjectMap>) -> Self {
         Self {
             outer: outer.clone(),
+            members: Arc::clone(inherited),
             locals: HashMap::default(),
         }
     }
@@ -935,9 +944,14 @@ impl Evaluator {
         // around the call to `reflect.Module` has, or lacks, under it.
         let known = self.reflected_modules.get(namespace);
         let mut module_scope = known.map_or(scope, |known| &known.outer).child();
-        if scope.type_namespace.as_deref() == Some(namespace)
-            && let Some(module @ Value::Object(props, _)) = scope.get("module")
-        {
+        let module = match known {
+            Some(known) => Some(Value::Object(Arc::clone(&known.members), None)),
+            None => scope
+                .get("module")
+                .filter(|_| scope.type_namespace.as_deref() == Some(namespace))
+                .cloned(),
+        };
+        if let Some(module @ Value::Object(props, _)) = &module {
             // What the module declares itself, unlike what it inherits, comes
             // before the members of an object that reads it.
             let declared: HashSet<&str> =

@@ -2141,7 +2141,7 @@ impl Evaluator {
                             can_stop,
                         );
                         scope.set(&prop.name, value.clone());
-                        module_props_insert(scope, all_props, prop.name.clone(), value.clone());
+                        self.set_module_member(scope, all_props, prop.name.clone(), value.clone());
                         if !has_modifier(&prop.modifiers, Modifier::Hidden)
                             && (depth > 0 || should_render_property_value(prop, &value))
                             && requested_output_fields
@@ -2229,7 +2229,7 @@ impl Evaluator {
                             continue;
                         }
                         change = change.then(all_props.get(prop.name.as_ref()), &value, can_stop);
-                        module_props_insert(scope, all_props, prop.name.clone(), value.clone());
+                        self.set_module_member(scope, all_props, prop.name.clone(), value.clone());
                         if !has_modifier(&prop.modifiers, Modifier::Hidden)
                             && (depth > 0 || should_render_property_value(prop, &value))
                             && requested_output_fields
@@ -2353,15 +2353,15 @@ impl Evaluator {
         // the members that read them, until a pass changes nothing.
         let mut previous_failures: Option<HashMap<&str, String>> = None;
         let methods = module_methods(body);
-        let reflecting = scope.type_namespace.clone().filter(|_| {
-            module
-                .imports
-                .iter()
-                .any(|import| import.uri == reflect::MODULE)
-        });
+        let reflecting = scope
+            .type_namespace
+            .clone()
+            .filter(|_| reflect::is_imported_by(module));
         if let Some(namespace) = &reflecting {
-            self.reflected_modules
-                .insert(namespace.clone(), reflect::ModuleScope::new(scope));
+            self.reflected_modules.insert(
+                namespace.clone(),
+                reflect::ModuleScope::new(scope, all_props),
+            );
         }
         let mut awaited: HashMap<&str, String> = HashMap::default();
         for _ in 0..=plan.order.len() {
@@ -2442,7 +2442,7 @@ impl Evaluator {
                                 // declared member too, so rendering them skips it.
                                 // A `local` class is no member of the module.
                                 if !class_mods.contains(&Modifier::Local) {
-                                    module_props_insert(
+                                    self.set_module_member(
                                         scope,
                                         all_props,
                                         name.clone(),
@@ -2566,7 +2566,7 @@ impl Evaluator {
                                 self.partial_self_reading_member(prop, scope, depth)
                         {
                             scope.declare(&prop.name, partial.clone());
-                            module_props_insert(scope, all_props, prop.name.clone(), partial);
+                            self.set_module_member(scope, all_props, prop.name.clone(), partial);
                             let snapshot = Value::Object(Arc::clone(all_props), None);
                             scope.set("this", snapshot.clone());
                             scope.set("module", snapshot);
@@ -2613,7 +2613,7 @@ impl Evaluator {
                             // Always add to scope so other properties can reference it
                             scope.declare(&prop.name, v.clone());
                             // Track in all_props (including hidden) for `this`/`module`
-                            module_props_insert(scope, all_props, prop.name.clone(), v.clone());
+                            self.set_module_member(scope, all_props, prop.name.clone(), v.clone());
                             // Update `this` and `module` with all properties (including hidden)
                             let snapshot = Value::Object(Arc::clone(all_props), None);
                             scope.set("this", snapshot.clone());
@@ -2645,6 +2645,24 @@ impl Evaluator {
             evaluated,
             failed,
         })
+    }
+
+    /// Set a member of the module `scope` belongs to, and keep it if that may
+    /// be reflected.
+    fn set_module_member(
+        &mut self,
+        scope: &mut Scope,
+        all_props: &mut Arc<ObjectMap>,
+        name: impl Into<Arc<str>>,
+        value: Value,
+    ) {
+        let name = name.into();
+        if let Some(namespace) = scope.type_namespace.as_deref()
+            && let Some(module) = self.reflected_modules.get_mut(namespace)
+        {
+            Arc::make_mut(&mut module.members).insert(name.clone(), value.clone());
+        }
+        module_props_insert(scope, all_props, name, value);
     }
 
     /// Keep the value of a `local` member or type alias of the module

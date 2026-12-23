@@ -174,6 +174,7 @@ impl Evaluator {
             rendered_member_failed: false,
             module_methods: HashMap::default(),
             reflected_modules: HashMap::default(),
+            partly_failing_imports: HashSet::default(),
             module_arg_members: HashMap::default(),
             module_arg_used: false,
             env_reads: BTreeMap::new(),
@@ -436,6 +437,7 @@ impl Evaluator {
         self.rendered_member_failed = false;
         self.module_methods.clear();
         self.reflected_modules.clear();
+        self.partly_failing_imports.clear();
         self.module_arg_members.clear();
         self.scoped_imports_in_flight.clear();
         self.converters.clear();

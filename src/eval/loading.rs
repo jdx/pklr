@@ -803,9 +803,27 @@ impl Evaluator {
                 return Ok(self.cached_import(&canonical).unwrap_or_default());
             }
             self.placeholder_reads += 1;
+            // This leaves out members the evaluation under way has.
+            let namespace = self.module_type_namespace(path);
+            let reflected = self.reflected_modules.remove(&namespace);
             let result = self.eval_file_requested_fields_inner(path, depth, requested_fields);
+            if let Some(module) = reflected {
+                self.reflected_modules.insert(namespace, module);
+            }
             self.narrowed_in_flight.remove(&key);
             return result;
+        }
+        // A module can read any of its members by reflecting itself. One that
+        // fails must not fail an import that does not read it, though.
+        if !self.partly_failing_imports.contains(&canonical)
+            && reflect::is_imported_by(&*self.parse_file(path)?)
+        {
+            match self.eval_import_file(path, depth) {
+                Err(_) => {
+                    self.partly_failing_imports.insert(canonical.clone());
+                }
+                result => return result,
+            }
         }
         if let Some(cached) = self.cached_import(&canonical) {
             return Ok(cached);
