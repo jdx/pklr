@@ -55,3 +55,7 @@ Source (.pkl) → lexer.rs (tokens) → parser.rs (AST) → eval.rs (Value) → 
 - Conventional commits for changelog generation (git-cliff)
 - Dependencies: `fancy-regex` (pkl `Regex`, which needs backreferences and lookaround), `indexmap` (ordered maps), `md-5`, `sha1`, `sha2` (`String.md5`/`sha1`/`sha256`), `miette` (error diagnostics), `rustc-hash` (fast hasher for evaluator scopes), `serde_json` (JSON output), `thiserror` (error derive)
 - Property modifiers: `Local` affects evaluation. `const` is checked at parse time by `src/parser/validate.rs` (a const scope, such as a class body, type alias or `const` member, may read only `const` members), and `const`/`fixed` on a subclass's redeclared property must match its parent (`validate.rs` for in-module parents, `eval_class_def` for imported ones)
+
+## Replies about fixes
+
+When you reply to someone about a fix for a problem they reported, end the reply with this text, above any AI disclosure: "If this works for you, a 👍 is all we need. No need to write up what you tested or how the fix works. If something's still broken or you need something else, say so in the first line, and put any supporting detail in a `<details>` block." Don't list what you haven't tested unless the maintainer needs that person to check it.
