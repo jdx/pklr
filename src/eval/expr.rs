@@ -384,17 +384,10 @@ impl Evaluator {
                     }
                     _ => {
                         // Check if type name matches a class in scope (supports dotted names)
-                        let base = type_name.as_ref().and_then(|name| {
-                            let parts: Vec<&str> = name.split('.').collect();
-                            let mut val = scope.get(parts[0])?.clone();
-                            for part in &parts[1..] {
-                                val = match val {
-                                    Value::Object(ref map, _) => map.get(*part)?.clone(),
-                                    _ => return None,
-                                };
-                            }
-                            Some(val)
-                        });
+                        // or the qualified name an imported alias binds its class under.
+                        let base = type_name
+                            .as_deref()
+                            .and_then(|name| resolve_dotted(scope, name));
                         let base = match base {
                             Some(base) => Some(base),
                             None => match type_name.as_deref() {

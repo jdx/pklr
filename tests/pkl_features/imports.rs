@@ -5445,3 +5445,112 @@ fn a_parsed_method_reports_its_declared_name() {
         .collect();
     assert_eq!(names, ["go", "p"]);
 }
+
+/// Evaluate `main` next to `Base.pkl`, which declares the class `Step`,
+/// `Pkg.pkl`, which re-exports it as an alias, and `Outer.pkl`, which
+/// re-exports that alias in turn.
+fn eval_with_reexported_step(name: &str, main: &str) -> pklr::Result<serde_json::Value> {
+    let temp = TestTempDir::new(name);
+    let write = |file: &str, source: &str| std::fs::write(temp.path().join(file), source).unwrap();
+    write("Base.pkl", "module x.Base\nclass Step { check: String? }\n");
+    write(
+        "Pkg.pkl",
+        "module x.Pkg\nimport \"Base.pkl\"\ntypealias Step = Base.Step\n",
+    );
+    write(
+        "Outer.pkl",
+        r#"
+module x.Outer
+import "Pkg.pkl"
+typealias Step = Pkg.Step
+typealias MaybeStep = Pkg.Step?
+typealias StepOrName = *Pkg.Step|String
+typealias GoodStep = Pkg.Step(check != "bad")
+"#,
+    );
+    write("main.pkl", main);
+    pklr::eval_to_json(&temp.path().join("main.pkl"))
+}
+
+#[test]
+fn new_without_a_type_builds_the_class_a_reexported_alias_names() {
+    let json = eval_with_reexported_step(
+        "pklr_test_inferred_new_reexported_alias",
+        r#"
+import "Base.pkl"
+import "Pkg.pkl"
+import "Pkg.pkl" as Renamed
+
+class Job { step: Pkg.Step = new { check = "default" } }
+
+step: Pkg.Step = new { check = "true" }
+nullable: Pkg.Step? = new { check = "nullable" }
+renamed: Renamed.Step = new { check = "renamed" }
+local hiddenStep: Pkg.Step = new { check = "local" }
+fromLocal = hiddenStep
+amended = (step) { check = "amended" }
+job: Job = new { step { check = "job" } }
+isStep = step is Base.Step
+sameClass = step.getClass() == Base.Step
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "step": { "check": "true" },
+            "nullable": { "check": "nullable" },
+            "renamed": { "check": "renamed" },
+            "fromLocal": { "check": "local" },
+            "amended": { "check": "amended" },
+            "job": { "step": { "check": "job" } },
+            "isStep": true,
+            "sameClass": true,
+        })
+    );
+}
+
+#[test]
+fn new_without_a_type_follows_aliases_through_several_modules() {
+    let json = eval_with_reexported_step(
+        "pklr_test_inferred_new_alias_chain",
+        r#"
+import "Outer.pkl"
+step: Outer.Step = new { check = "chain" }
+maybe: Outer.MaybeStep = new { check = "maybe" }
+union: Outer.StepOrName = new { check = "union" }
+good: Outer.GoodStep = new { check = "good" }
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "step": { "check": "chain" },
+            "maybe": { "check": "maybe" },
+            "union": { "check": "union" },
+            "good": { "check": "good" },
+        })
+    );
+}
+
+#[test]
+fn new_through_a_reexported_alias_still_checks_the_value() {
+    let error = eval_with_reexported_step(
+        "pklr_test_inferred_new_alias_mismatch",
+        "import \"Pkg.pkl\"\nstep: Pkg.Step = new { check = 1 }\n",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("Expected value of type `String`, but got type `Int`."),
+        "{error}"
+    );
+    let error = eval_with_reexported_step(
+        "pklr_test_inferred_new_alias_constraint",
+        "import \"Outer.pkl\"\nstep: Outer.GoodStep = new { check = \"bad\" }\n",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("Type constraint"), "{error}");
+}
