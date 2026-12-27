@@ -5554,3 +5554,28 @@ fn new_through_a_reexported_alias_still_checks_the_value() {
     .to_string();
     assert!(error.contains("Type constraint"), "{error}");
 }
+
+#[test]
+fn new_prefers_an_imported_class_to_a_class_with_its_quoted_name() {
+    let json = eval_with_reexported_step(
+        "pklr_test_new_quoted_name_collision",
+        r#"
+import "Base.pkl"
+import "Pkg.pkl"
+class `Base.Step` { other: String? }
+class `Pkg.Step` { other: String? }
+explicit = new Base.Step { check = "explicit" }
+inferred: Base.Step = new { check = "inferred" }
+alias = new Pkg.Step { check = "alias" }
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "explicit": { "check": "explicit" },
+            "inferred": { "check": "inferred" },
+            "alias": { "check": "alias" },
+        })
+    );
+}

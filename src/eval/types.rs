@@ -1110,6 +1110,18 @@ pub(super) fn resolve_dotted(scope: &Scope, name: &str) -> Option<Value> {
     {
         return Some(value.clone());
     }
+    resolve_members(scope, name)
+}
+
+/// The value `new` finds for the type `name`. The members of an import come
+/// before a binding of the whole name, which can also be a class declared with
+/// a quoted name (``class `Pkg.Step` ``).
+pub(super) fn resolve_new_type(scope: &Scope, name: &str) -> Option<Value> {
+    resolve_members(scope, name).or_else(|| resolve_dotted(scope, name))
+}
+
+/// The value reached from the first part of `name` through its members.
+fn resolve_members(scope: &Scope, name: &str) -> Option<Value> {
     let parts: Vec<&str> = name.split('.').collect();
     let mut val = scope.get(parts[0])?.clone();
     for part in &parts[1..] {

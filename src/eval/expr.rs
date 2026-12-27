@@ -387,7 +387,7 @@ impl Evaluator {
                         // or the qualified name an imported alias binds its class under.
                         let base = type_name
                             .as_deref()
-                            .and_then(|name| resolve_dotted(scope, name));
+                            .and_then(|name| resolve_new_type(scope, name));
                         let base = match base {
                             Some(base) => Some(base),
                             None => match type_name.as_deref() {
