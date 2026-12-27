@@ -1104,9 +1104,8 @@ pub(super) fn entries_are_listing_amendment(entries: &[Entry]) -> bool {
 }
 
 pub(super) fn resolve_dotted(scope: &Scope, name: &str) -> Option<Value> {
-    // An imported alias binds the classes it names under their qualified name.
     if name.contains('.')
-        && let Some(value) = scope.get(name)
+        && let Some(value) = imported_alias_class(scope, name).or_else(|| scope.get(name))
     {
         return Some(value.clone());
     }
@@ -1114,10 +1113,24 @@ pub(super) fn resolve_dotted(scope: &Scope, name: &str) -> Option<Value> {
 }
 
 /// The value `new` finds for the type `name`. The members of an import come
-/// before a binding of the whole name, which can also be a class declared with
-/// a quoted name (``class `Pkg.Step` ``).
+/// before a class declared with the same name in quotes (``class `Pkg.Step` ``).
 pub(super) fn resolve_new_type(scope: &Scope, name: &str) -> Option<Value> {
-    resolve_members(scope, name).or_else(|| resolve_dotted(scope, name))
+    if name.contains('.')
+        && let Some(value) = imported_alias_class(scope, name)
+    {
+        return Some(value.clone());
+    }
+    resolve_members(scope, name).or_else(|| scope.get(name).cloned())
+}
+
+/// The name an imported alias binds a class it names under (`Pkg.Base.Step`).
+/// The prefix keeps it apart from a class declared with that name in quotes.
+pub(super) fn imported_alias_class_key(name: &str) -> String {
+    format!("\0pklr:alias_class:{name}")
+}
+
+fn imported_alias_class<'a>(scope: &'a Scope, name: &str) -> Option<&'a Value> {
+    scope.get(&imported_alias_class_key(name))
 }
 
 /// The value reached from the first part of `name` through its members.

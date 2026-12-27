@@ -509,7 +509,7 @@ impl Evaluator {
             scope.set_type_alias(format!("{alias}#{name}"), ty);
         }
         for (name, class) in bound {
-            scope.declare(format!("{alias}.{name}"), class);
+            scope.declare(imported_alias_class_key(&format!("{alias}.{name}")), class);
         }
     }
 

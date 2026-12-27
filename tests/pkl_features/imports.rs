@@ -5579,3 +5579,26 @@ alias = new Pkg.Step { check = "alias" }
         })
     );
 }
+
+#[test]
+fn a_quoted_class_name_does_not_replace_the_class_an_imported_alias_names() {
+    let json = eval_with_reexported_step(
+        "pklr_test_quoted_name_alias_binding",
+        r#"
+import "Pkg.pkl"
+class `Pkg.Base.Step` { other: String? }
+step: Pkg.Step = new { check = "step" }
+list: Listing<Pkg.Step> = new { new { check = "list" } }
+map: Mapping<String, Pkg.Step> = new { ["a"] { check = "map" } }
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "step": { "check": "step" },
+            "list": [{ "check": "list" }],
+            "map": { "a": { "check": "map" } },
+        })
+    );
+}
