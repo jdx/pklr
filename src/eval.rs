@@ -10,11 +10,11 @@ use std::path::{Path, PathBuf};
 use crate::capabilities::EvalCapabilities;
 use crate::error::{Error, Result};
 use crate::lexer;
-use crate::parser::ALIAS_CLASS_PREFIX;
 use crate::parser::{
     self, BinOp, Body, Entry, Expr, LateLocalBindings, LocalBindings, Modifier, Module, Property,
     StringInterpPart, UnOp,
 };
+use crate::parser::{alias_class_key, alias_class_name};
 use crate::value::{
     CapturedScope, ListKind, ListValue, NameSet, ObjectKind, ObjectMap, ObjectSource,
     PoisonedMember, ScopeMap, TypeAliasMap, Value,

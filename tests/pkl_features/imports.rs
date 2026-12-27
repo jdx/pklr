@@ -5741,3 +5741,39 @@ many: Lib.ManyOrName = new { new { check = "a" } }
     .unwrap();
     assert_eq!(json, serde_json::json!({ "many": [{ "check": "a" }] }));
 }
+
+#[test]
+fn aliases_of_local_classes_with_unusual_names_build_them() {
+    let temp = TestTempDir::new("pklr_test_unusual_local_class_names");
+    let path = temp.path().join("main.pkl");
+    std::fs::write(
+        temp.path().join("Lib.pkl"),
+        r#"
+module x.Lib
+local class `my step` { check: String = "quoted" }
+local class alias_class_Hidden { check: String = "stand-in" }
+typealias Quoted = `my step`
+typealias QuotedMap = Mapping<String, `my step`>
+typealias StandIn = *Listing<alias_class_Hidden>|String
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &path,
+        r#"
+import "Lib.pkl"
+quoted: Lib.Quoted = new {}
+map: Lib.QuotedMap = new { ["a"] {} }
+standIn: Lib.StandIn = new { new {} }
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        pklr::eval_to_json(&path).unwrap(),
+        serde_json::json!({
+            "quoted": { "check": "quoted" },
+            "map": { "a": { "check": "quoted" } },
+            "standIn": [{ "check": "stand-in" }],
+        })
+    );
+}

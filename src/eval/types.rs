@@ -2386,7 +2386,7 @@ impl TypeResolver<'_> {
         if STDLIB_TYPE_NAMES.contains(&name)
             || name == "module"
             // Written only for a class that was found.
-            || name.starts_with(ALIAS_CLASS_PREFIX)
+            || alias_class_name(name).is_some()
         {
             return None;
         }

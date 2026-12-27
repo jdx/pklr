@@ -85,23 +85,52 @@ pub(crate) fn parse_type_name(name: &str) -> Result<TypeExpr> {
     Parser::new(&tokens, name, "<type>").parse_type()
 }
 
-/// The prefix of the name an imported alias binds a class it names under,
-/// when the class is no member of the module imported (`Pkg.Base.Step`, or a
-/// `local` class). Source cannot spell it, so only the alias names the class.
+/// What [`alias_class_key`] starts with. Source cannot spell it: the lexer
+/// refuses a NUL.
 #[cfg(feature = "eval-core")]
-pub(crate) const ALIAS_CLASS_PREFIX: &str = "\0pklr:alias_class:";
+const ALIAS_CLASS_PREFIX: &str = "\0pklr:alias_class:";
 
-/// [`parse_type_name`] for a type whose text holds an [`ALIAS_CLASS_PREFIX`],
-/// which the lexer refuses: it reads a stand-in, and the parser the prefix.
+/// The name an imported alias binds the class `name` under, when the class is
+/// no member of the module imported (`Pkg.Base.Step`, or a `local` class), so
+/// that only the alias names it. After the prefix it is one plain identifier,
+/// whatever characters a quoted `name` holds.
+#[cfg(feature = "eval-core")]
+pub(crate) fn alias_class_key(name: &str) -> String {
+    use std::fmt::Write;
+    let mut key = format!("{ALIAS_CLASS_PREFIX}x");
+    for byte in name.bytes() {
+        let _ = write!(key, "{byte:02x}");
+    }
+    key
+}
+
+/// The class name that `key` was made from by [`alias_class_key`].
+#[cfg(feature = "eval-core")]
+pub(crate) fn alias_class_name(key: &str) -> Option<String> {
+    let hex = key.strip_prefix(ALIAS_CLASS_PREFIX)?.strip_prefix('x')?;
+    let bytes = (0..hex.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok())
+        .collect::<Option<Vec<u8>>>()?;
+    String::from_utf8(bytes).ok()
+}
+
+/// [`parse_type_name`] for a type whose text holds an [`alias_class_key`],
+/// which the lexer refuses: it reads a stand-in, and the parser the key.
 #[cfg(feature = "eval-core")]
 #[cold]
 fn parse_type_name_with_alias_classes(name: &str) -> Result<TypeExpr> {
-    const STAND_IN: &str = "pklr__alias_class__";
-    let text = name.replace(ALIAS_CLASS_PREFIX, STAND_IN);
+    // No name in the text can start with the stand-in, so each token that
+    // does was a key.
+    let mut stand_in = "alias_class_".to_string();
+    while name.contains(&stand_in) {
+        stand_in.push('_');
+    }
+    let text = name.replace(ALIAS_CLASS_PREFIX, &stand_in);
     let mut tokens = crate::lexer::lex(&text)?;
     for token in &mut tokens {
         if let TokenKind::Ident(ident) = &mut token.kind
-            && let Some(rest) = ident.strip_prefix(STAND_IN)
+            && let Some(rest) = ident.strip_prefix(&stand_in)
         {
             *ident = format!("{ALIAS_CLASS_PREFIX}{rest}");
         }

@@ -494,7 +494,7 @@ impl Evaluator {
                 Some(class @ Value::Object(_, Some(source)))
                     if source.kind == ObjectKind::Class =>
                 {
-                    let key = format!("{ALIAS_CLASS_PREFIX}{alias}.{name}");
+                    let key = alias_class_key(&format!("{alias}.{name}"));
                     classes.borrow_mut().push((key.clone(), class.clone()));
                     Some(key)
                 }

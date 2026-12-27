@@ -387,13 +387,10 @@ impl Evaluator {
                         // which errors and the object's type leave out.
                         let written;
                         let mut base = None;
-                        let type_name = match type_name
-                            .as_deref()
-                            .and_then(|name| name.strip_prefix(ALIAS_CLASS_PREFIX))
-                        {
+                        let type_name = match type_name.as_deref().and_then(alias_class_name) {
                             Some(name) => {
                                 base = type_name.as_deref().and_then(|key| scope.get(key).cloned());
-                                written = Some(name.to_string());
+                                written = Some(name);
                                 &written
                             }
                             None => type_name,
