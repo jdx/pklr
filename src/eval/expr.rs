@@ -206,7 +206,7 @@ impl Evaluator {
                 let (name, params) = inferred_new_type(ty, scope, 0)?;
                 self.eval_expr(
                     &Expr::New(
-                        Some(name),
+                        Some(inferred_class_name(name, scope)),
                         infer_listing_elements(ty, entries, scope),
                         params,
                     ),
@@ -316,7 +316,10 @@ impl Evaluator {
                                 .any(|e| matches!(e, Entry::Property(p) if &*p.name == "default"))
                         {
                             // Inject a synthetic default property referencing the value type
-                            let vt_name = mapping_value_type_base(&generic_params[1]).to_string();
+                            let vt_name = inferred_class_name(
+                                mapping_value_type_base(&generic_params[1]).to_string(),
+                                scope,
+                            );
                             src_entries.push(Entry::Property(Arc::new(Property {
                                 annotations: vec![],
                                 doc: None,
@@ -383,11 +386,23 @@ impl Evaluator {
                         ))
                     }
                     _ => {
-                        // Check if type name matches a class in scope (supports dotted names)
-                        // or the qualified name an imported alias binds its class under.
-                        let base = type_name
+                        // A class an imported alias names goes by an internal key,
+                        // which errors and the object's type leave out.
+                        let written;
+                        let mut base = None;
+                        let type_name = match type_name
                             .as_deref()
-                            .and_then(|name| resolve_new_type(scope, name));
+                            .and_then(|name| name.strip_prefix(ALIAS_CLASS_PREFIX))
+                        {
+                            Some(name) => {
+                                base = type_name.as_deref().and_then(|key| scope.get(key).cloned());
+                                written = Some(name.to_string());
+                                &written
+                            }
+                            None => type_name,
+                        };
+                        // Check if type name matches a class in scope (supports dotted names)
+                        let base = base.or_else(|| resolve_members(scope, type_name.as_deref()?));
                         let base = match base {
                             Some(base) => Some(base),
                             None => match type_name.as_deref() {

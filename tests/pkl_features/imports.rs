@@ -5611,3 +5611,47 @@ fn new_does_not_take_a_value_with_a_quoted_name_for_a_type() {
         "{error}"
     );
 }
+
+#[test]
+fn an_importer_cannot_build_the_local_class_an_alias_names_by_its_own_name() {
+    let temp = TestTempDir::new("pklr_test_local_class_behind_alias");
+    let path = temp.path().join("main.pkl");
+    std::fs::write(
+        temp.path().join("Lib.pkl"),
+        "module x.Lib\nlocal class Hidden { check: String? }\ntypealias Public = Hidden\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &path,
+        r#"
+import "Lib.pkl"
+one: Lib.Public = new { check = "one" }
+function make(): Lib.Public = new { check = "made" }
+made = make()
+map: Mapping<String, Lib.Public> = new { ["a"] { check = "a" } }
+amended = (map) { ["b"] { check = "b" } }
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        pklr::eval_to_json(&path).unwrap(),
+        serde_json::json!({
+            "one": { "check": "one" },
+            "made": { "check": "made" },
+            "map": { "a": { "check": "a" } },
+            "amended": { "a": { "check": "a" }, "b": { "check": "b" } },
+        })
+    );
+
+    std::fs::write(
+        &path,
+        r#"
+import "Lib.pkl"
+one: Lib.Public = new { check = "one" }
+two = new Lib.Hidden { check = "two" }
+"#,
+    )
+    .unwrap();
+    let error = pklr::eval_to_json(&path).unwrap_err().to_string();
+    assert!(error.contains("Cannot find type `Hidden`"), "{error}");
+}

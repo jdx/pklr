@@ -65,7 +65,11 @@ pub(super) fn capture_method_result_types(expr: &mut Expr, scope: &Scope) {
     match expr {
         Expr::InferredNew(ty, entries) => {
             *expr = match inferred_new_type(ty, scope, 0) {
-                Ok((name, params)) => Expr::New(Some(name), std::mem::take(entries), params),
+                Ok((name, params)) => Expr::New(
+                    Some(inferred_class_name(name, scope)),
+                    std::mem::take(entries),
+                    params,
+                ),
                 Err(error) => Expr::Throw(Box::new(Expr::String(error.to_string().into()))),
             };
         }
@@ -1112,30 +1116,34 @@ pub(super) fn resolve_dotted(scope: &Scope, name: &str) -> Option<Value> {
     resolve_members(scope, name)
 }
 
-/// The value `new` finds for the type `name`: a class an imported alias names,
-/// or else a member of an import. Unlike [`resolve_dotted`], it never reads a
-/// binding whose quoted name is the same text (``class `Pkg.Step` ``).
-pub(super) fn resolve_new_type(scope: &Scope, name: &str) -> Option<Value> {
-    if name.contains('.')
-        && let Some(value) = imported_alias_class(scope, name)
-    {
-        return Some(value.clone());
-    }
-    resolve_members(scope, name)
-}
+/// The prefix of the name an imported alias binds a class it names under
+/// (`Pkg.Base.Step`). It keeps the class apart from one declared with that
+/// name in quotes, and from what a written `new Pkg.Base.Step` can name.
+pub(super) const ALIAS_CLASS_PREFIX: &str = "\0pklr:alias_class:";
 
-/// The name an imported alias binds a class it names under (`Pkg.Base.Step`).
-/// The prefix keeps it apart from a class declared with that name in quotes.
 pub(super) fn imported_alias_class_key(name: &str) -> String {
-    format!("\0pklr:alias_class:{name}")
+    format!("{ALIAS_CLASS_PREFIX}{name}")
 }
 
 fn imported_alias_class<'a>(scope: &'a Scope, name: &str) -> Option<&'a Value> {
     scope.get(&imported_alias_class_key(name))
 }
 
+/// The name for `new` to build when it takes the type `name` from a
+/// declaration. A class an imported alias names goes by its key, which source
+/// cannot write, as its module may not export it.
+pub(super) fn inferred_class_name(name: String, scope: &Scope) -> String {
+    if name.contains('.') {
+        let key = imported_alias_class_key(&name);
+        if scope.get(&key).is_some() {
+            return key;
+        }
+    }
+    name
+}
+
 /// The value reached from the first part of `name` through its members.
-fn resolve_members(scope: &Scope, name: &str) -> Option<Value> {
+pub(super) fn resolve_members(scope: &Scope, name: &str) -> Option<Value> {
     let parts: Vec<&str> = name.split('.').collect();
     let mut val = scope.get(parts[0])?.clone();
     for part in &parts[1..] {
