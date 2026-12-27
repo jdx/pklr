@@ -5602,3 +5602,12 @@ map: Mapping<String, Pkg.Step> = new { ["a"] { check = "map" } }
         })
     );
 }
+
+#[test]
+fn new_does_not_take_a_value_with_a_quoted_name_for_a_type() {
+    let error = eval_fails("value = let (`Pkg.Step` = 1) new Pkg.Step {}");
+    assert!(
+        error.contains("Cannot find module import `Pkg`."),
+        "{error}"
+    );
+}

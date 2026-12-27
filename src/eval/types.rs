@@ -1112,15 +1112,16 @@ pub(super) fn resolve_dotted(scope: &Scope, name: &str) -> Option<Value> {
     resolve_members(scope, name)
 }
 
-/// The value `new` finds for the type `name`. The members of an import come
-/// before a class declared with the same name in quotes (``class `Pkg.Step` ``).
+/// The value `new` finds for the type `name`: a class an imported alias names,
+/// or else a member of an import. Unlike [`resolve_dotted`], it never reads a
+/// binding whose quoted name is the same text (``class `Pkg.Step` ``).
 pub(super) fn resolve_new_type(scope: &Scope, name: &str) -> Option<Value> {
     if name.contains('.')
         && let Some(value) = imported_alias_class(scope, name)
     {
         return Some(value.clone());
     }
-    resolve_members(scope, name).or_else(|| scope.get(name).cloned())
+    resolve_members(scope, name)
 }
 
 /// The name an imported alias binds a class it names under (`Pkg.Base.Step`).
