@@ -13,7 +13,31 @@ pkl = "0.33.1"
 tak = "v0.0.19"
 
 # Update pull requests, opened by .github/workflows/dependency-updates.yml.
+# These are mise's built-in groups, except that tak gets a pull request of its
+# own, which waits for review.
 [upgrade_prs]
+minimum_release_age = "7d"
+
+[upgrade_prs.groups.tools]
+tools = ["*"]
+exclude_tools = ["tak"]
+bump = true
+automerge = true
+
+[upgrade_prs.groups.tak]
+tools = ["tak"]
+bump = true
+
+[upgrade_prs.groups.cargo]
+cargo = ["*"]
+bump = true
+breaking = "separate"
+automerge = true
+
+[upgrade_prs.groups.github-actions]
+github-actions = ["*"]
+bump = true
+breaking = "separate"
 automerge = true
 
 # Instruction-counted benchmarks (see tak.toml). Without valgrind tak reports
