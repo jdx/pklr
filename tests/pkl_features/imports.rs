@@ -5445,3 +5445,335 @@ fn a_parsed_method_reports_its_declared_name() {
         .collect();
     assert_eq!(names, ["go", "p"]);
 }
+
+/// Evaluate `main` next to `Base.pkl`, which declares the class `Step`,
+/// `Pkg.pkl`, which re-exports it as an alias, and `Outer.pkl`, which
+/// re-exports that alias in turn.
+fn eval_with_reexported_step(name: &str, main: &str) -> pklr::Result<serde_json::Value> {
+    let temp = TestTempDir::new(name);
+    let write = |file: &str, source: &str| std::fs::write(temp.path().join(file), source).unwrap();
+    write("Base.pkl", "module x.Base\nclass Step { check: String? }\n");
+    write(
+        "Pkg.pkl",
+        "module x.Pkg\nimport \"Base.pkl\"\ntypealias Step = Base.Step\n",
+    );
+    write(
+        "Outer.pkl",
+        r#"
+module x.Outer
+import "Pkg.pkl"
+typealias Step = Pkg.Step
+typealias MaybeStep = Pkg.Step?
+typealias StepOrName = *Pkg.Step|String
+typealias GoodStep = Pkg.Step(check != "bad")
+"#,
+    );
+    write("main.pkl", main);
+    pklr::eval_to_json(&temp.path().join("main.pkl"))
+}
+
+#[test]
+fn new_without_a_type_builds_the_class_a_reexported_alias_names() {
+    let json = eval_with_reexported_step(
+        "pklr_test_inferred_new_reexported_alias",
+        r#"
+import "Base.pkl"
+import "Pkg.pkl"
+import "Pkg.pkl" as Renamed
+
+class Job { step: Pkg.Step = new { check = "default" } }
+
+step: Pkg.Step = new { check = "true" }
+nullable: Pkg.Step? = new { check = "nullable" }
+renamed: Renamed.Step = new { check = "renamed" }
+local hiddenStep: Pkg.Step = new { check = "local" }
+fromLocal = hiddenStep
+amended = (step) { check = "amended" }
+job: Job = new { step { check = "job" } }
+isStep = step is Base.Step
+sameClass = step.getClass() == Base.Step
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "step": { "check": "true" },
+            "nullable": { "check": "nullable" },
+            "renamed": { "check": "renamed" },
+            "fromLocal": { "check": "local" },
+            "amended": { "check": "amended" },
+            "job": { "step": { "check": "job" } },
+            "isStep": true,
+            "sameClass": true,
+        })
+    );
+}
+
+#[test]
+fn new_without_a_type_follows_aliases_through_several_modules() {
+    let json = eval_with_reexported_step(
+        "pklr_test_inferred_new_alias_chain",
+        r#"
+import "Outer.pkl"
+step: Outer.Step = new { check = "chain" }
+maybe: Outer.MaybeStep = new { check = "maybe" }
+union: Outer.StepOrName = new { check = "union" }
+good: Outer.GoodStep = new { check = "good" }
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "step": { "check": "chain" },
+            "maybe": { "check": "maybe" },
+            "union": { "check": "union" },
+            "good": { "check": "good" },
+        })
+    );
+}
+
+#[test]
+fn new_through_a_reexported_alias_still_checks_the_value() {
+    let error = eval_with_reexported_step(
+        "pklr_test_inferred_new_alias_mismatch",
+        "import \"Pkg.pkl\"\nstep: Pkg.Step = new { check = 1 }\n",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("Expected value of type `String`, but got type `Int`."),
+        "{error}"
+    );
+    let error = eval_with_reexported_step(
+        "pklr_test_inferred_new_alias_constraint",
+        "import \"Outer.pkl\"\nstep: Outer.GoodStep = new { check = \"bad\" }\n",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("Type constraint"), "{error}");
+}
+
+#[test]
+fn new_prefers_an_imported_class_to_a_class_with_its_quoted_name() {
+    let json = eval_with_reexported_step(
+        "pklr_test_new_quoted_name_collision",
+        r#"
+import "Base.pkl"
+import "Pkg.pkl"
+class `Base.Step` { other: String? }
+class `Pkg.Step` { other: String? }
+explicit = new Base.Step { check = "explicit" }
+inferred: Base.Step = new { check = "inferred" }
+alias = new Pkg.Step { check = "alias" }
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "explicit": { "check": "explicit" },
+            "inferred": { "check": "inferred" },
+            "alias": { "check": "alias" },
+        })
+    );
+}
+
+#[test]
+fn a_quoted_class_name_does_not_replace_the_class_an_imported_alias_names() {
+    let json = eval_with_reexported_step(
+        "pklr_test_quoted_name_alias_binding",
+        r#"
+import "Pkg.pkl"
+class `Pkg.Base.Step` { other: String? }
+step: Pkg.Step = new { check = "step" }
+list: Listing<Pkg.Step> = new { new { check = "list" } }
+map: Mapping<String, Pkg.Step> = new { ["a"] { check = "map" } }
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "step": { "check": "step" },
+            "list": [{ "check": "list" }],
+            "map": { "a": { "check": "map" } },
+        })
+    );
+}
+
+#[test]
+fn new_does_not_take_a_value_with_a_quoted_name_for_a_type() {
+    let error = eval_fails("value = let (`Pkg.Step` = 1) new Pkg.Step {}");
+    assert!(
+        error.contains("Cannot find module import `Pkg`."),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_importer_cannot_build_the_local_class_an_alias_names_by_its_own_name() {
+    let temp = TestTempDir::new("pklr_test_local_class_behind_alias");
+    let path = temp.path().join("main.pkl");
+    std::fs::write(
+        temp.path().join("Lib.pkl"),
+        "module x.Lib\nlocal class Hidden { check: String? }\ntypealias Public = Hidden\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &path,
+        r#"
+import "Lib.pkl"
+one: Lib.Public = new { check = "one" }
+function make(): Lib.Public = new { check = "made" }
+made = make()
+map: Mapping<String, Lib.Public> = new { ["a"] { check = "a" } }
+amended = (map) { ["b"] { check = "b" } }
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        pklr::eval_to_json(&path).unwrap(),
+        serde_json::json!({
+            "one": { "check": "one" },
+            "made": { "check": "made" },
+            "map": { "a": { "check": "a" } },
+            "amended": { "a": { "check": "a" }, "b": { "check": "b" } },
+        })
+    );
+
+    std::fs::write(
+        &path,
+        r#"
+import "Lib.pkl"
+one: Lib.Public = new { check = "one" }
+two = new Lib.Hidden { check = "two" }
+"#,
+    )
+    .unwrap();
+    let error = pklr::eval_to_json(&path).unwrap_err().to_string();
+    assert!(error.contains("Cannot find type `Hidden`"), "{error}");
+}
+
+/// Evaluate `main` next to `Lib.pkl`, whose exported alias `Public` names its
+/// `local` class `Hidden`, and `Outer.pkl`, which re-exports that alias.
+fn eval_with_hidden_class(name: &str, main: &str) -> pklr::Result<serde_json::Value> {
+    let temp = TestTempDir::new(name);
+    let write = |file: &str, source: &str| std::fs::write(temp.path().join(file), source).unwrap();
+    write(
+        "Lib.pkl",
+        r#"
+module x.Lib
+local class Hidden { check: String? }
+typealias Public = Hidden
+typealias ManyOrName = *Listing<Hidden>|String
+"#,
+    );
+    write(
+        "Outer.pkl",
+        "module x.Outer\nimport \"Lib.pkl\"\ntypealias Public = Lib.Public\n",
+    );
+    write("main.pkl", main);
+    pklr::eval_to_json(&temp.path().join("main.pkl"))
+}
+
+#[test]
+fn a_reexported_alias_of_a_local_class_builds_it() {
+    let json = eval_with_hidden_class(
+        "pklr_test_reexported_alias_of_local_class",
+        r#"
+import "Outer.pkl"
+one: Outer.Public = new { check = "one" }
+two = new Outer.Public { check = "two" }
+map: Mapping<String, Outer.Public> = new { ["a"] { check = "a" } }
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "one": { "check": "one" },
+            "two": { "check": "two" },
+            "map": { "a": { "check": "a" } },
+        })
+    );
+}
+
+#[test]
+fn a_written_type_does_not_reach_the_local_class_behind_an_alias() {
+    let error = eval_with_hidden_class(
+        "pklr_test_written_local_class_property",
+        r#"
+import "Lib.pkl"
+one: Lib.Public = new { check = "one" }
+two: Lib.Hidden = new { check = "two" }
+"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("Cannot find type `Hidden`"), "{error}");
+
+    // The class would reject the undeclared `other`. pklr does not report an
+    // unknown value type of a mapping, whose entries stay untyped.
+    let json = eval_with_hidden_class(
+        "pklr_test_written_local_class_mapping",
+        r#"
+import "Lib.pkl"
+one: Lib.Public = new { check = "one" }
+map = new Mapping<String, Lib.Hidden> {}
+amended = (map) { ["a"] { other = 1 } }
+"#,
+    )
+    .unwrap();
+    assert_eq!(json["amended"], serde_json::json!({ "a": { "other": 1 } }));
+}
+
+#[test]
+fn a_union_default_naming_a_local_class_keeps_its_type_arguments() {
+    let json = eval_with_hidden_class(
+        "pklr_test_union_default_local_class",
+        r#"
+import "Lib.pkl"
+many: Lib.ManyOrName = new { new { check = "a" } }
+"#,
+    )
+    .unwrap();
+    assert_eq!(json, serde_json::json!({ "many": [{ "check": "a" }] }));
+}
+
+#[test]
+fn aliases_of_local_classes_with_unusual_names_build_them() {
+    let temp = TestTempDir::new("pklr_test_unusual_local_class_names");
+    let path = temp.path().join("main.pkl");
+    std::fs::write(
+        temp.path().join("Lib.pkl"),
+        r#"
+module x.Lib
+local class `my step` { check: String = "quoted" }
+local class alias_class_Hidden { check: String = "stand-in" }
+typealias Quoted = `my step`
+typealias QuotedMap = Mapping<String, `my step`>
+typealias StandIn = *Listing<alias_class_Hidden>|String
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &path,
+        r#"
+import "Lib.pkl"
+quoted: Lib.Quoted = new {}
+map: Lib.QuotedMap = new { ["a"] {} }
+standIn: Lib.StandIn = new { new {} }
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        pklr::eval_to_json(&path).unwrap(),
+        serde_json::json!({
+            "quoted": { "check": "quoted" },
+            "map": { "a": { "check": "quoted" } },
+            "standIn": [{ "check": "stand-in" }],
+        })
+    );
+}

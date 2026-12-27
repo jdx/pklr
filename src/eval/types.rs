@@ -426,15 +426,14 @@ impl AliasResolver<'_> {
     }
 }
 
-/// The body of the alias `module.Alias`, written for the module that imports
-/// `module` as `prefix`: each name the module declares (`declared`) becomes
-/// `prefix.Name`, so it resolves from the importer to the same type it named
-/// where the alias was declared. Other names (built-ins) are left alone.
-/// Constraints are dropped, as imported aliases are not checked against them.
+/// The body of an alias of an imported module, written for the importer: each
+/// name the module declares becomes the name `qualified` gives for it, so it
+/// resolves from the importer to the same type it named where the alias was
+/// declared. Other names (built-ins) are left alone. Constraints are dropped,
+/// as imported aliases are not checked against them.
 pub(super) fn qualify_alias_body(
     ty: &crate::parser::TypeExpr,
-    prefix: &str,
-    declared: &dyn Fn(&str) -> bool,
+    qualified: &dyn Fn(&str) -> Option<String>,
 ) -> crate::parser::TypeExpr {
     use crate::parser::TypeExpr;
     let qualify_name = |name: &str| -> String {
@@ -449,36 +448,30 @@ pub(super) fn qualify_alias_body(
         let core = if core.contains('<') {
             // A generic name carries its arguments as text.
             match crate::parser::parse_type_name(core) {
-                Ok(parsed) => runtime_base_name(&qualify_alias_body(&parsed, prefix, declared))
+                Ok(parsed) => runtime_base_name(&qualify_alias_body(&parsed, qualified))
                     .unwrap_or_else(|| core.to_string()),
                 Err(_) => core.to_string(),
             }
-        } else if declared(core) {
-            format!("{prefix}.{core}")
         } else {
-            core.to_string()
+            qualified(core).unwrap_or_else(|| core.to_string())
         };
         format!("{marker}{core}{nullable}")
     };
     match ty {
         TypeExpr::Named(name) => TypeExpr::Named(qualify_name(name)),
         TypeExpr::Nullable(inner) => {
-            TypeExpr::Nullable(Box::new(qualify_alias_body(inner, prefix, declared)))
+            TypeExpr::Nullable(Box::new(qualify_alias_body(inner, qualified)))
         }
         TypeExpr::Union(types) => TypeExpr::Union(
             types
                 .iter()
-                .map(|ty| qualify_alias_body(ty, prefix, declared))
+                .map(|ty| qualify_alias_body(ty, qualified))
                 .collect(),
         ),
         TypeExpr::Generic(name, args) => TypeExpr::Generic(
-            if declared(name) {
-                format!("{prefix}.{name}")
-            } else {
-                name.clone()
-            },
+            qualified(name).unwrap_or_else(|| name.clone()),
             args.iter()
-                .map(|ty| qualify_alias_body(ty, prefix, declared))
+                .map(|ty| qualify_alias_body(ty, qualified))
                 .collect(),
         ),
         // A constraint is an expression of the declaring module, which names
@@ -489,7 +482,7 @@ pub(super) fn qualify_alias_body(
             match crate::parser::parse_type_name(plain) {
                 // A generic base without a `*` marker is the generic type itself.
                 Ok(parsed @ TypeExpr::Generic(..)) if !plain.starts_with('*') => {
-                    let parsed = qualify_alias_body(&parsed, prefix, declared);
+                    let parsed = qualify_alias_body(&parsed, qualified);
                     if plain.len() < base.len() {
                         TypeExpr::Nullable(Box::new(parsed))
                     } else {
@@ -1104,12 +1097,16 @@ pub(super) fn entries_are_listing_amendment(entries: &[Entry]) -> bool {
 }
 
 pub(super) fn resolve_dotted(scope: &Scope, name: &str) -> Option<Value> {
-    // An imported alias binds the classes it names under their qualified name.
     if name.contains('.')
         && let Some(value) = scope.get(name)
     {
         return Some(value.clone());
     }
+    resolve_members(scope, name)
+}
+
+/// The value reached from the first part of `name` through its members.
+pub(super) fn resolve_members(scope: &Scope, name: &str) -> Option<Value> {
     let parts: Vec<&str> = name.split('.').collect();
     let mut val = scope.get(parts[0])?.clone();
     for part in &parts[1..] {
@@ -2386,7 +2383,11 @@ impl TypeResolver<'_> {
 
     fn check_name(&mut self, name: &str) -> Option<String> {
         let scope = self.scope;
-        if STDLIB_TYPE_NAMES.contains(&name) || name == "module" {
+        if STDLIB_TYPE_NAMES.contains(&name)
+            || name == "module"
+            // Written only for a class that was found.
+            || alias_class_name(name).is_some()
+        {
             return None;
         }
         let Some((module, member)) = name.rsplit_once('.') else {

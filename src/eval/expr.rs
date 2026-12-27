@@ -383,18 +383,20 @@ impl Evaluator {
                         ))
                     }
                     _ => {
-                        // Check if type name matches a class in scope (supports dotted names)
-                        let base = type_name.as_ref().and_then(|name| {
-                            let parts: Vec<&str> = name.split('.').collect();
-                            let mut val = scope.get(parts[0])?.clone();
-                            for part in &parts[1..] {
-                                val = match val {
-                                    Value::Object(ref map, _) => map.get(*part)?.clone(),
-                                    _ => return None,
-                                };
+                        // A class an imported alias names goes by an internal key,
+                        // which errors and the object's type leave out.
+                        let written;
+                        let mut base = None;
+                        let type_name = match type_name.as_deref().and_then(alias_class_name) {
+                            Some(name) => {
+                                base = type_name.as_deref().and_then(|key| scope.get(key).cloned());
+                                written = Some(name);
+                                &written
                             }
-                            Some(val)
-                        });
+                            None => type_name,
+                        };
+                        // Check if type name matches a class in scope (supports dotted names)
+                        let base = base.or_else(|| resolve_members(scope, type_name.as_deref()?));
                         let base = match base {
                             Some(base) => Some(base),
                             None => match type_name.as_deref() {
