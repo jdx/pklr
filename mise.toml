@@ -7,7 +7,7 @@ hk = { version = "latest", minimum_release_age = "0s" }
 # Updates .github/workflows/actions.lock along with the actions.
 gh-actions-lock = "latest"
 arbitre = { version = "latest", minimum_release_age = "0s" }
-pkl = "0.33.1"
+pkl = "0.33.2"
 # Measures tak.toml's benchmarks. Bump deliberately, in a commit that changes
 # nothing else: a new tak can move the series without pklr changing.
 tak = "v0.0.19"
