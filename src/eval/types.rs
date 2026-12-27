@@ -65,11 +65,7 @@ pub(super) fn capture_method_result_types(expr: &mut Expr, scope: &Scope) {
     match expr {
         Expr::InferredNew(ty, entries) => {
             *expr = match inferred_new_type(ty, scope, 0) {
-                Ok((name, params)) => Expr::New(
-                    Some(inferred_class_name(name, scope)),
-                    std::mem::take(entries),
-                    params,
-                ),
+                Ok((name, params)) => Expr::New(Some(name), std::mem::take(entries), params),
                 Err(error) => Expr::Throw(Box::new(Expr::String(error.to_string().into()))),
             };
         }
@@ -430,15 +426,14 @@ impl AliasResolver<'_> {
     }
 }
 
-/// The body of the alias `module.Alias`, written for the module that imports
-/// `module` as `prefix`: each name the module declares (`declared`) becomes
-/// `prefix.Name`, so it resolves from the importer to the same type it named
-/// where the alias was declared. Other names (built-ins) are left alone.
-/// Constraints are dropped, as imported aliases are not checked against them.
+/// The body of an alias of an imported module, written for the importer: each
+/// name the module declares becomes the name `qualified` gives for it, so it
+/// resolves from the importer to the same type it named where the alias was
+/// declared. Other names (built-ins) are left alone. Constraints are dropped,
+/// as imported aliases are not checked against them.
 pub(super) fn qualify_alias_body(
     ty: &crate::parser::TypeExpr,
-    prefix: &str,
-    declared: &dyn Fn(&str) -> bool,
+    qualified: &dyn Fn(&str) -> Option<String>,
 ) -> crate::parser::TypeExpr {
     use crate::parser::TypeExpr;
     let qualify_name = |name: &str| -> String {
@@ -453,36 +448,30 @@ pub(super) fn qualify_alias_body(
         let core = if core.contains('<') {
             // A generic name carries its arguments as text.
             match crate::parser::parse_type_name(core) {
-                Ok(parsed) => runtime_base_name(&qualify_alias_body(&parsed, prefix, declared))
+                Ok(parsed) => runtime_base_name(&qualify_alias_body(&parsed, qualified))
                     .unwrap_or_else(|| core.to_string()),
                 Err(_) => core.to_string(),
             }
-        } else if declared(core) {
-            format!("{prefix}.{core}")
         } else {
-            core.to_string()
+            qualified(core).unwrap_or_else(|| core.to_string())
         };
         format!("{marker}{core}{nullable}")
     };
     match ty {
         TypeExpr::Named(name) => TypeExpr::Named(qualify_name(name)),
         TypeExpr::Nullable(inner) => {
-            TypeExpr::Nullable(Box::new(qualify_alias_body(inner, prefix, declared)))
+            TypeExpr::Nullable(Box::new(qualify_alias_body(inner, qualified)))
         }
         TypeExpr::Union(types) => TypeExpr::Union(
             types
                 .iter()
-                .map(|ty| qualify_alias_body(ty, prefix, declared))
+                .map(|ty| qualify_alias_body(ty, qualified))
                 .collect(),
         ),
         TypeExpr::Generic(name, args) => TypeExpr::Generic(
-            if declared(name) {
-                format!("{prefix}.{name}")
-            } else {
-                name.clone()
-            },
+            qualified(name).unwrap_or_else(|| name.clone()),
             args.iter()
-                .map(|ty| qualify_alias_body(ty, prefix, declared))
+                .map(|ty| qualify_alias_body(ty, qualified))
                 .collect(),
         ),
         // A constraint is an expression of the declaring module, which names
@@ -493,7 +482,7 @@ pub(super) fn qualify_alias_body(
             match crate::parser::parse_type_name(plain) {
                 // A generic base without a `*` marker is the generic type itself.
                 Ok(parsed @ TypeExpr::Generic(..)) if !plain.starts_with('*') => {
-                    let parsed = qualify_alias_body(&parsed, prefix, declared);
+                    let parsed = qualify_alias_body(&parsed, qualified);
                     if plain.len() < base.len() {
                         TypeExpr::Nullable(Box::new(parsed))
                     } else {
@@ -1109,37 +1098,11 @@ pub(super) fn entries_are_listing_amendment(entries: &[Entry]) -> bool {
 
 pub(super) fn resolve_dotted(scope: &Scope, name: &str) -> Option<Value> {
     if name.contains('.')
-        && let Some(value) = imported_alias_class(scope, name).or_else(|| scope.get(name))
+        && let Some(value) = scope.get(name)
     {
         return Some(value.clone());
     }
     resolve_members(scope, name)
-}
-
-/// The prefix of the name an imported alias binds a class it names under
-/// (`Pkg.Base.Step`). It keeps the class apart from one declared with that
-/// name in quotes, and from what a written `new Pkg.Base.Step` can name.
-pub(super) const ALIAS_CLASS_PREFIX: &str = "\0pklr:alias_class:";
-
-pub(super) fn imported_alias_class_key(name: &str) -> String {
-    format!("{ALIAS_CLASS_PREFIX}{name}")
-}
-
-fn imported_alias_class<'a>(scope: &'a Scope, name: &str) -> Option<&'a Value> {
-    scope.get(&imported_alias_class_key(name))
-}
-
-/// The name for `new` to build when it takes the type `name` from a
-/// declaration. A class an imported alias names goes by its key, which source
-/// cannot write, as its module may not export it.
-pub(super) fn inferred_class_name(name: String, scope: &Scope) -> String {
-    if name.contains('.') {
-        let key = imported_alias_class_key(&name);
-        if scope.get(&key).is_some() {
-            return key;
-        }
-    }
-    name
 }
 
 /// The value reached from the first part of `name` through its members.
@@ -2420,7 +2383,11 @@ impl TypeResolver<'_> {
 
     fn check_name(&mut self, name: &str) -> Option<String> {
         let scope = self.scope;
-        if STDLIB_TYPE_NAMES.contains(&name) || name == "module" {
+        if STDLIB_TYPE_NAMES.contains(&name)
+            || name == "module"
+            // Written only for a class that was found.
+            || name.starts_with(ALIAS_CLASS_PREFIX)
+        {
             return None;
         }
         let Some((module, member)) = name.rsplit_once('.') else {

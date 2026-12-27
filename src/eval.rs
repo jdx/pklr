@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use crate::capabilities::EvalCapabilities;
 use crate::error::{Error, Result};
 use crate::lexer;
+use crate::parser::ALIAS_CLASS_PREFIX;
 use crate::parser::{
     self, BinOp, Body, Entry, Expr, LateLocalBindings, LocalBindings, Modifier, Module, Property,
     StringInterpPart, UnOp,

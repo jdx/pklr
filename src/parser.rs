@@ -78,8 +78,35 @@ pub fn parse_expr_tokens(tokens: &[Token], source: &str, name: &str) -> Result<E
 
 #[cfg(feature = "eval-core")]
 pub(crate) fn parse_type_name(name: &str) -> Result<TypeExpr> {
+    if name.contains(ALIAS_CLASS_PREFIX) {
+        return parse_type_name_with_alias_classes(name);
+    }
     let tokens = crate::lexer::lex(name)?;
     Parser::new(&tokens, name, "<type>").parse_type()
+}
+
+/// The prefix of the name an imported alias binds a class it names under,
+/// when the class is no member of the module imported (`Pkg.Base.Step`, or a
+/// `local` class). Source cannot spell it, so only the alias names the class.
+#[cfg(feature = "eval-core")]
+pub(crate) const ALIAS_CLASS_PREFIX: &str = "\0pklr:alias_class:";
+
+/// [`parse_type_name`] for a type whose text holds an [`ALIAS_CLASS_PREFIX`],
+/// which the lexer refuses: it reads a stand-in, and the parser the prefix.
+#[cfg(feature = "eval-core")]
+#[cold]
+fn parse_type_name_with_alias_classes(name: &str) -> Result<TypeExpr> {
+    const STAND_IN: &str = "pklr__alias_class__";
+    let text = name.replace(ALIAS_CLASS_PREFIX, STAND_IN);
+    let mut tokens = crate::lexer::lex(&text)?;
+    for token in &mut tokens {
+        if let TokenKind::Ident(ident) = &mut token.kind
+            && let Some(rest) = ident.strip_prefix(STAND_IN)
+        {
+            *ident = format!("{ALIAS_CLASS_PREFIX}{rest}");
+        }
+    }
+    Parser::new(&tokens, &text, "<type>").parse_type()
 }
 
 /// The nesting limit of the parser and lexer on a stack of unknown size, such

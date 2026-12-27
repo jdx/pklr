@@ -206,7 +206,7 @@ impl Evaluator {
                 let (name, params) = inferred_new_type(ty, scope, 0)?;
                 self.eval_expr(
                     &Expr::New(
-                        Some(inferred_class_name(name, scope)),
+                        Some(name),
                         infer_listing_elements(ty, entries, scope),
                         params,
                     ),
@@ -316,10 +316,7 @@ impl Evaluator {
                                 .any(|e| matches!(e, Entry::Property(p) if &*p.name == "default"))
                         {
                             // Inject a synthetic default property referencing the value type
-                            let vt_name = inferred_class_name(
-                                mapping_value_type_base(&generic_params[1]).to_string(),
-                                scope,
-                            );
+                            let vt_name = mapping_value_type_base(&generic_params[1]).to_string();
                             src_entries.push(Entry::Property(Arc::new(Property {
                                 annotations: vec![],
                                 doc: None,

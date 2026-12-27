@@ -479,11 +479,12 @@ impl Evaluator {
             _ => None,
         };
         // A class the module declares is not always among the members the
-        // importer asked for, so bind the ones an alias names as `alias.Name`.
+        // importer asked for, or is not one it can name, so bind the ones an
+        // alias names under a key that only the alias holds.
         let classes = std::cell::RefCell::new(Vec::new());
-        let declared = |name: &str| {
+        let qualified_name = |name: &str| {
             if aliases.contains_key(name) || members.is_some_and(|m| m.contains_key(name)) {
-                return true;
+                return Some(format!("{alias}.{name}"));
             }
             let found = snapshot
                 .values
@@ -493,23 +494,24 @@ impl Evaluator {
                 Some(class @ Value::Object(_, Some(source)))
                     if source.kind == ObjectKind::Class =>
                 {
-                    classes.borrow_mut().push((name.to_string(), class.clone()));
-                    true
+                    let key = format!("{ALIAS_CLASS_PREFIX}{alias}.{name}");
+                    classes.borrow_mut().push((key.clone(), class.clone()));
+                    Some(key)
                 }
-                _ => false,
+                _ => None,
             }
         };
         let qualified: Vec<_> = aliases
             .iter()
             .filter(|(name, _)| !name.contains('.'))
-            .map(|(name, ty)| (name, qualify_alias_body(ty, alias, &declared)))
+            .map(|(name, ty)| (name, qualify_alias_body(ty, &qualified_name)))
             .collect();
         let bound = classes.into_inner();
         for (name, ty) in qualified {
             scope.set_type_alias(format!("{alias}#{name}"), ty);
         }
-        for (name, class) in bound {
-            scope.declare(imported_alias_class_key(&format!("{alias}.{name}")), class);
+        for (key, class) in bound {
+            scope.declare(key, class);
         }
     }
 

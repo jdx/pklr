@@ -5655,3 +5655,89 @@ two = new Lib.Hidden { check = "two" }
     let error = pklr::eval_to_json(&path).unwrap_err().to_string();
     assert!(error.contains("Cannot find type `Hidden`"), "{error}");
 }
+
+/// Evaluate `main` next to `Lib.pkl`, whose exported alias `Public` names its
+/// `local` class `Hidden`, and `Outer.pkl`, which re-exports that alias.
+fn eval_with_hidden_class(name: &str, main: &str) -> pklr::Result<serde_json::Value> {
+    let temp = TestTempDir::new(name);
+    let write = |file: &str, source: &str| std::fs::write(temp.path().join(file), source).unwrap();
+    write(
+        "Lib.pkl",
+        r#"
+module x.Lib
+local class Hidden { check: String? }
+typealias Public = Hidden
+typealias ManyOrName = *Listing<Hidden>|String
+"#,
+    );
+    write(
+        "Outer.pkl",
+        "module x.Outer\nimport \"Lib.pkl\"\ntypealias Public = Lib.Public\n",
+    );
+    write("main.pkl", main);
+    pklr::eval_to_json(&temp.path().join("main.pkl"))
+}
+
+#[test]
+fn a_reexported_alias_of_a_local_class_builds_it() {
+    let json = eval_with_hidden_class(
+        "pklr_test_reexported_alias_of_local_class",
+        r#"
+import "Outer.pkl"
+one: Outer.Public = new { check = "one" }
+two = new Outer.Public { check = "two" }
+map: Mapping<String, Outer.Public> = new { ["a"] { check = "a" } }
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "one": { "check": "one" },
+            "two": { "check": "two" },
+            "map": { "a": { "check": "a" } },
+        })
+    );
+}
+
+#[test]
+fn a_written_type_does_not_reach_the_local_class_behind_an_alias() {
+    let error = eval_with_hidden_class(
+        "pklr_test_written_local_class_property",
+        r#"
+import "Lib.pkl"
+one: Lib.Public = new { check = "one" }
+two: Lib.Hidden = new { check = "two" }
+"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("Cannot find type `Hidden`"), "{error}");
+
+    // The class would reject the undeclared `other`. pklr does not report an
+    // unknown value type of a mapping, whose entries stay untyped.
+    let json = eval_with_hidden_class(
+        "pklr_test_written_local_class_mapping",
+        r#"
+import "Lib.pkl"
+one: Lib.Public = new { check = "one" }
+map = new Mapping<String, Lib.Hidden> {}
+amended = (map) { ["a"] { other = 1 } }
+"#,
+    )
+    .unwrap();
+    assert_eq!(json["amended"], serde_json::json!({ "a": { "other": 1 } }));
+}
+
+#[test]
+fn a_union_default_naming_a_local_class_keeps_its_type_arguments() {
+    let json = eval_with_hidden_class(
+        "pklr_test_union_default_local_class",
+        r#"
+import "Lib.pkl"
+many: Lib.ManyOrName = new { new { check = "a" } }
+"#,
+    )
+    .unwrap();
+    assert_eq!(json, serde_json::json!({ "many": [{ "check": "a" }] }));
+}
