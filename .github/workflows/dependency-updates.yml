@@ -8,7 +8,7 @@ name: dependency-updates
 # arbitre ignore=dangerous-triggers
 on:
   schedule:
-    - cron: "51 9 * * 4"
+    - cron: "51 9 * * 1"
   workflow_dispatch:
   # Merging one update can leave others with conflicts, which a push redoes.
   push:
