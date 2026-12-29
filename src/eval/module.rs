@@ -1483,8 +1483,8 @@ impl Evaluator {
                     };
                     (name.clone(), member)
                 });
-                let mut source = match scope.get("module") {
-                    Some(Value::Object(_, Some(source))) => ObjectSource::clone(source),
+                let mut source = match self.module_with_class(&all_props, &scope) {
+                    Value::Object(_, Some(source)) => ObjectSource::clone(&source),
                     _ => ObjectSource::clone(&module_source(None)),
                 };
                 source.poisoned_members = Some(Arc::new(failed.collect()));
