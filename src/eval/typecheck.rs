@@ -771,6 +771,9 @@ impl Evaluator {
         if let Some(message) = self.element_mismatch(ty, val, scope) {
             return message.with_message(format!("{message}{location}"));
         }
+        if let Some(message) = class_argument_mismatch(ty, val, scope) {
+            return format!("{message}{location}").into();
+        }
         let expected = top_level_error_type(ty, scope);
         if is_null_value(val) && !matches!(ty, crate::parser::TypeExpr::Union(_)) {
             return format!("Expected value of type `{expected}`, but got `null`.{location}")
@@ -1304,23 +1307,8 @@ impl Evaluator {
         if resolving.contains(&key) {
             return Err(Error::eval(format!("type alias '{name}' refers to itself")));
         }
-        let mut inner = declaring.child();
-        for (param, arg) in params.iter().zip(args) {
-            // An argument that is the parameter's own name stands for
-            // itself in the scope it was written in.
-            if matches!(arg, TypeExpr::Named(arg) if arg == param) {
-                continue;
-            }
-            // An argument naming another parameter's name means what it
-            // means where it was written, not the parameter.
-            let written = match arg {
-                TypeExpr::Named(n) if params.contains(&n.as_str()) => {
-                    use_scope.get_type_alias(n).unwrap_or(arg)
-                }
-                _ => arg,
-            };
-            inner.set_type_alias(*param, written.clone());
-        }
+        let compares_class = leads_to_class(body, declaring, 0);
+        let inner = alias_parameter_scope(declaring, use_scope, &params, args, compares_class);
         let body = body.clone();
         // The parameters shadow aliases of the same name that are being
         // resolved outside, so the body starts with its own guard.
@@ -1369,6 +1357,9 @@ impl Evaluator {
                 }
                 Ok(true)
             }
+            ("Class", Value::Object(_, Some(class))) if class.kind == ObjectKind::Class => Ok(args
+                .first()
+                .is_none_or(|ty| self.class_argument_accepts(class, ty, scope, 0))),
             ("Pair", Value::Object(members, Some(source)))
                 if source.type_identity.as_deref() == Some("pkl:base#Pair") =>
             {
@@ -2008,6 +1999,52 @@ fn violating_value_display(value: &Value, text: &str) -> String {
 /// value failed the check.
 pub(super) const PROPERTY_CONTEXT: &str = "\n\nin property '";
 
+/// The error for a class that is not a `Class<T>`: both are named with their
+/// type arguments, which are all they differ in.
+fn class_argument_mismatch(
+    ty: &crate::parser::TypeExpr,
+    val: &Value,
+    scope: &Scope,
+) -> Option<String> {
+    use crate::parser::TypeExpr;
+    fn argument(ty: &TypeExpr, scope: &Scope) -> String {
+        match ty {
+            TypeExpr::Nullable(inner) => format!("{}?", argument(inner, scope)),
+            TypeExpr::Union(variants) => variants
+                .iter()
+                .map(|variant| argument(variant, scope))
+                .collect::<Vec<_>>()
+                .join(" | "),
+            TypeExpr::Named(name) => match scope.get_type_alias(name) {
+                Some(TypeExpr::Named(target)) if target != name => {
+                    top_level_error_type(&TypeExpr::Named(target.clone()), scope)
+                }
+                _ => match resolve_dotted(scope, name) {
+                    Some(_) => top_level_error_type(ty, scope),
+                    None => name.clone(),
+                },
+            },
+            _ => error_type_expr(ty, scope),
+        }
+    }
+    let ty = match ty {
+        TypeExpr::Nullable(inner) => inner,
+        ty => ty,
+    };
+    match (ty, val) {
+        (TypeExpr::Generic(name, args), Value::Object(_, Some(class)))
+            if name.trim_start_matches('*') == "Class" && class.kind == ObjectKind::Class =>
+        {
+            Some(format!(
+                "Expected value of type `Class<{}>`, but got type `Class<{}>`.",
+                argument(args.first()?, scope),
+                stdlib::render::class_display_name(class)
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// The type an error names for a value that is not one: the class of a
 /// generic or nullable type, without its arguments or its `?`.
 fn top_level_error_type(ty: &crate::parser::TypeExpr, scope: &Scope) -> String {
@@ -2019,16 +2056,87 @@ fn top_level_error_type(ty: &crate::parser::TypeExpr, scope: &Scope) -> String {
         TypeExpr::Named(name) => match resolve_dotted(scope, name) {
             Some(Value::Object(_, Some(source)))
                 if source.kind == ObjectKind::Class
-                    && source
-                        .type_identity
-                        .as_deref()
-                        .is_some_and(|identity| !identity.starts_with("pkl:")) =>
+                    && source.type_identity.as_deref().is_some_and(|identity| {
+                        !identity.starts_with("pkl:")
+                            || stdlib::render::library_class_name(identity).is_some()
+                    }) =>
             {
                 super::classes::qualified_class_name(source.type_identity.as_deref(), name)
             }
             _ => error_type_expr(ty, scope),
         },
         _ => error_type_expr(ty, scope),
+    }
+}
+
+/// The scope the body of a generic alias declared in `declaring` resolves in,
+/// with each of its `params` standing for the argument written in `use_scope`.
+/// `compares_class` is set when the body leads to a `Class<T>`.
+pub(super) fn alias_parameter_scope(
+    declaring: &Scope,
+    use_scope: &Scope,
+    params: &[&str],
+    args: &[crate::parser::TypeExpr],
+    compares_class: bool,
+) -> Scope {
+    use crate::parser::TypeExpr;
+    let mut inner = declaring.child();
+    for (param, arg) in params.iter().zip(args) {
+        // An argument naming another parameter's name means what it
+        // means where it was written, not the parameter.
+        let written = match arg {
+            TypeExpr::Named(n) if params.contains(&n.as_str()) => {
+                use_scope.get_type_alias(n).unwrap_or(arg)
+            }
+            _ => arg,
+        };
+        // A class that has the name of another one where the alias is declared
+        // needs a name of its own there. One that has no meaning there needs
+        // it only to be told apart from others: elsewhere the name it was
+        // written with finds it, and is the one errors show.
+        if let TypeExpr::Named(name) = written
+            && let Some(value) = resolve_dotted(use_scope, name)
+            && let Value::Object(_, Some(class)) = &value
+            && class.kind == ObjectKind::Class
+            && match resolve_dotted(declaring, name) {
+                Some(Value::Object(_, Some(other))) => other.type_identity != class.type_identity,
+                _ => compares_class,
+            }
+        {
+            let own_name = format!("\0argument:{name}");
+            inner.set(own_name.as_str(), value);
+            inner.set_type_alias(*param, TypeExpr::Named(own_name));
+            continue;
+        }
+        // An argument that is the parameter's own name stands for
+        // itself in the scope it was written in.
+        if matches!(arg, TypeExpr::Named(arg) if arg == param) {
+            continue;
+        }
+        inner.set_type_alias(*param, written.clone());
+    }
+    inner
+}
+
+/// Whether `body`, written in `declaring`, is a `Class<T>`, directly or
+/// through other generic aliases.
+fn leads_to_class(body: &crate::parser::TypeExpr, declaring: &Scope, depth: usize) -> bool {
+    use crate::parser::TypeExpr;
+    match body {
+        TypeExpr::Generic(name, _) if name == "Class" => true,
+        TypeExpr::Generic(name, _) if depth < 16 => {
+            match declaring.get_type_alias(&generic_alias_key(name)) {
+                Some(TypeExpr::Generic(_, target)) => target
+                    .first()
+                    .is_some_and(|target| leads_to_class(target, declaring, depth + 1)),
+                _ => false,
+            }
+        }
+        TypeExpr::Nullable(inner) => leads_to_class(inner, declaring, depth),
+        TypeExpr::Union(alternatives) => alternatives
+            .iter()
+            .any(|alternative| leads_to_class(alternative, declaring, depth)),
+        _ => false,
     }
 }
 

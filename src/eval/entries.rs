@@ -795,6 +795,7 @@ impl Evaluator {
         // Include generator bodies too: an untaken branch must not make a
         // const local capture an outer member of the same name.
         let pending_members = body_property_names(entries);
+        super::expr::mark_pending_stdlib_names(&mut child_scope, pending_members.iter());
         let bound_members: HashSet<Name> = HashSet::default();
         let mut cx = BodyContext {
             entries,
@@ -839,6 +840,7 @@ impl Evaluator {
             inherited_seeded,
             map: ObjectMap::default(),
             member_entry_indices: HashMap::default(),
+            entry_names: HashSet::default(),
             elements: Vec::new(),
             shadow: None,
             failed_iteration: 0,
@@ -1072,6 +1074,7 @@ impl Evaluator {
             parent_type_identities: Vec::new(),
             entry_scopes: cx.entry_scopes.map(<[_]>::to_vec).unwrap_or_default(),
             evaluated_properties: st.all_props.keys().cloned().collect(),
+            entry_names: (!st.entry_names.is_empty()).then(|| Arc::new(st.entry_names)),
             elements: st.elements,
             mapping_value_types: Vec::new(),
             deprecated: collect_deprecated(entries),
@@ -1434,6 +1437,7 @@ impl Evaluator {
             );
         }
         if !has_modifier(&prop.modifiers, Modifier::Hidden) {
+            st.entry_names.remove(&*prop.name);
             if recovered {
                 let index = st
                     .map
@@ -1559,6 +1563,7 @@ impl Evaluator {
                             cx.mapping_entries,
                         );
                         replace_failed_members(cx, st, &m);
+                        note_copied_names(cx, st, &m, source.as_deref());
                         extend_object_entries(&mut st.map, &m, cx.mapping_entries);
                         st.member_entry_indices
                             .extend(m.keys().cloned().map(|key| (key, entry_index)));
@@ -2105,6 +2110,7 @@ impl Evaluator {
             );
             st.member_entry_indices
                 .insert(storage_key.clone(), entry_index);
+            note_entry_name(cx, st, &storage_key);
             st.map.insert(storage_key, val);
             refresh_this_aliases(
                 &mut st.child_scope,
@@ -2148,6 +2154,7 @@ impl Evaluator {
                         parent_type_identities: src.parent_type_identities.clone(),
                         entry_scopes: Vec::new(),
                         evaluated_properties: Vec::new(),
+                        entry_names: None,
                         elements: Vec::new(),
                         mapping_value_types: Vec::new(),
                         deprecated: merge_deprecated(&src.deprecated, body),
@@ -2184,6 +2191,7 @@ impl Evaluator {
         );
         st.member_entry_indices
             .insert(storage_key.clone(), entry_index);
+        note_entry_name(cx, st, &storage_key);
         st.map.insert(storage_key, val);
         refresh_this_aliases(
             &mut st.child_scope,
@@ -2266,6 +2274,7 @@ impl Evaluator {
             &st.non_const_members,
         );
         st.generated.extend(m.keys().cloned());
+        note_copied_names(cx, st, m, source.as_deref());
         extend_object_entries(&mut st.map, m, cx.mapping_entries);
         if let Some(source) = &source {
             self.adopt_failed_members(cx, st, source);
@@ -2851,6 +2860,8 @@ struct BodyState<'a> {
     /// recovers after its local becomes available uses these to return to
     /// its declaration position instead of remaining appended at the end.
     member_entry_indices: HashMap<Arc<str>, usize>,
+    /// The names in `map` that are keys of entries (`["name"] = 1`).
+    entry_names: HashSet<Arc<str>>,
     /// A Dynamic body can contain bare elements as well as named members.
     /// Keep the former separately so XML elements can render precisely the
     /// values Pkl gives them, in source order.
@@ -3133,6 +3144,39 @@ fn declares(entries: &[Entry], name: &str) -> bool {
         Entry::Spread(_) => true,
         _ => false,
     })
+}
+
+/// Note that an entry of a `Dynamic` body binds `name`.
+fn note_entry_name(cx: &BodyContext, st: &mut BodyState, name: &Arc<str>) {
+    if !cx.mapping_entries && !st.map.contains_key(name) {
+        st.entry_names.insert(name.clone());
+    }
+}
+
+/// Note which of `members`, which a generator or a spread is about to copy from
+/// the object with the source `source`, are entries. A `Map`, which has no
+/// source, and a `Mapping` hold only entries.
+fn note_copied_names(
+    cx: &BodyContext,
+    st: &mut BodyState,
+    members: &ObjectMap,
+    source: Option<&ObjectSource>,
+) {
+    if cx.mapping_entries {
+        return;
+    }
+    let all = source.is_none_or(|source| source.kind == ObjectKind::Mapping);
+    let entries = source.and_then(|source| source.entry_names.as_deref());
+    if !all && entries.is_none() && st.entry_names.is_empty() {
+        return;
+    }
+    for name in members.keys() {
+        if all || entries.is_some_and(|entries| entries.contains(name)) {
+            note_entry_name(cx, st, name);
+        } else {
+            st.entry_names.remove(name);
+        }
+    }
 }
 
 pub(super) fn body_property_names(entries: &[Entry]) -> HashSet<Name> {

@@ -5,7 +5,7 @@
 //! gives it (see [`super::reflect_base`]).
 
 use super::amend::definition_type_scope;
-use super::reflect_base::{self, AnnotationValue, BaseClass};
+use super::reflect_base::{self, AnnotationValue, BASE, BaseClass, Library, MIRRORS, SYNTAX};
 use super::scope::object_source_type_namespace;
 use super::stdlib::{
     TYPE_ALIAS_IDENTITY_KEY, TYPE_ALIAS_NAME_KEY, module_class_name, module_class_namespace,
@@ -18,15 +18,146 @@ use crate::parser::{Annotation, BaseForm, Declaration, MethodSignature, SourcePo
 /// The identity of the `pkl:reflect` module object.
 pub(super) const MODULE: &str = "pkl:reflect";
 
+/// What a `Module` mirror keeps the class identity of its module under.
+const REFLECTED_MODULE: &str = "\0module";
+
+/// The module that declares `SourceLocation`, which `pkl:reflect` has an alias
+/// of.
+const SYNTAX_MODULE: &str = "pkl:syntax";
+
 /// The `pkl:reflect` module object. Its functions are answered by
 /// [`Evaluator::reflect_call`].
 pub(super) fn module() -> Value {
-    let Value::Object(members, Some(source)) = typed_object("reflect", ObjectMap::default()) else {
+    let Value::Object(_, Some(source)) = typed_object("reflect", ObjectMap::default()) else {
         unreachable!("typed_object builds an object with a source")
     };
     let mut source = Arc::unwrap_or_clone(source);
+    let mut members = ObjectMap::default();
+    for (name, modifiers) in MIRRORS.classes() {
+        members.insert(name.into(), mirror_class_value(MODULE, name, modifiers));
+    }
     source.type_identity = Some(MODULE.into());
+    Value::Object(Arc::new(members), Some(Arc::new(source)))
+}
+
+/// The class `name` of the standard library module `module`.
+fn mirror_class_value(module: &str, name: &str, modifiers: &str) -> Value {
+    let Value::Object(members, Some(source)) =
+        super::stdlib::class_value(name, format!("{module}#{name}"))
+    else {
+        unreachable!("class_value builds an object with a source")
+    };
+    let mut source = Arc::unwrap_or_clone(source);
+    source.is_abstract = modifiers.contains("abstract");
+    source.parent_type_identities = mirror_superclass_identities(name);
     Value::Object(members, Some(Arc::new(source)))
+}
+
+/// The identities of the superclasses in `pkl:reflect` of the class `name`.
+fn mirror_superclass_identities(name: &str) -> Vec<String> {
+    reflect_base::mirror_superclasses(name)
+        .iter()
+        .map(|parent| format!("{MODULE}#{parent}"))
+        .collect()
+}
+
+/// The name of the class of a mirror, or of `SourceLocation`, that `identity`
+/// belongs to, and the library that declares it.
+fn mirror_class_name(identity: &str) -> Option<(&'static Library, &str)> {
+    let (module, name) = identity.split_once('#')?;
+    match module {
+        MODULE => Some((&MIRRORS, name)),
+        SYNTAX_MODULE => Some((&SYNTAX, name)),
+        _ => None,
+    }
+}
+
+/// The type alias `name` of `pkl:reflect`. Like those of any module, it is no
+/// member of the module object.
+pub(super) fn mirror_alias_value(name: &str) -> Option<Value> {
+    is_mirror_alias(name).then(|| super::stdlib::type_alias_value(format!("{MODULE}.{name}"), name))
+}
+
+fn is_mirror_alias(name: &str) -> bool {
+    MIRRORS.alias_names().any(|alias| alias == name)
+}
+
+/// Whether the type `name` is an alias of `pkl:reflect`, read through an import
+/// (`reflect.Modifier`).
+pub(super) fn names_mirror_alias(scope: &Scope, name: &str) -> bool {
+    name.split_once('.').is_some_and(|(root, member)| {
+        scope.module_identity(root).map(String::as_str) == Some(MODULE) && is_mirror_alias(member)
+    })
+}
+
+/// Whether `value` is an instance of a class of `pkl:reflect`.
+pub(super) fn is_mirror(value: &Value) -> bool {
+    matches!(value, Value::Object(_, Some(source))
+        if source.type_identity.as_deref().and_then(mirror_class_name).is_some())
+}
+
+/// Whether `source` is a class of `pkl:reflect` that only the library makes
+/// instances of.
+pub(super) fn is_external_class(source: &ObjectSource) -> bool {
+    source
+        .type_identity
+        .as_deref()
+        .and_then(mirror_class_name)
+        .and_then(|(library, name)| reflect_base::find(library, name))
+        .is_some_and(|class| class.modifiers.contains(&"external"))
+}
+
+fn is_module_mirror(source: &ObjectSource) -> bool {
+    source.type_identity.as_deref() == Some("pkl:reflect#Module")
+}
+
+/// Whether `name` is a member of a `Module` mirror that is described when read.
+fn is_computed_member(name: &str) -> bool {
+    matches!(name, "classes" | "typeAliases")
+}
+
+impl Evaluator {
+    /// The class to amend for the class value `class` of a standard library
+    /// module that holds none of the class's members: `None` when `class` is not
+    /// one, and an error when it has no instances to amend.
+    pub(super) fn amendable_stdlib_class(&mut self, class: &ObjectSource) -> Result<Option<Value>> {
+        let identity = class.type_identity.as_deref().unwrap_or_default();
+        let external = |name: &str| {
+            Error::eval(format!(
+                "Cannot instantiate, or amend an instance of, external class `{name}`."
+            ))
+        };
+        if class.kind != ObjectKind::Class {
+            return match identity {
+                "pkl:base#TypeAlias" => Err(external("TypeAlias")),
+                _ => Ok(None),
+            };
+        }
+        let base = super::instances::base_class_name(identity);
+        let declared = match base {
+            Some(name) => reflect_base::find(&BASE, name),
+            None => mirror_class_name(identity)
+                .and_then(|(library, name)| reflect_base::find(library, name)),
+        };
+        let Some(declared) = declared else {
+            return Ok(None);
+        };
+        let name = qualified_class_name(Some(identity), class.type_name.as_deref().unwrap_or(""));
+        if declared.modifiers.contains(&"abstract") {
+            return Err(Error::eval(format!(
+                "Cannot instantiate abstract class `{name}`."
+            )));
+        }
+        if declared.modifiers.contains(&"external") {
+            return Err(external(&name));
+        }
+        match base {
+            Some(name) if class.entries.is_empty() => Ok(self.builtin_class(name)?.filter(
+                |class| matches!(class, Value::Object(_, Some(s)) if !s.entries.is_empty()),
+            )),
+            _ => Ok(None),
+        }
+    }
 }
 
 /// Whether `value` is the `pkl:reflect` module object.
@@ -100,12 +231,12 @@ impl Location {
         }
     }
 
-    /// A position in the standard library's `base.pkl`.
-    fn in_base(line: u32, column: u32) -> Location {
+    /// A position in a module of the standard library.
+    fn in_library(library: &Library, line: u32, column: u32) -> Location {
         Location {
             line,
             column,
-            display_uri: reflect_base::display_uri(line),
+            display_uri: library.display_uri(line),
         }
     }
 
@@ -422,21 +553,31 @@ fn find_declaration<'a>(
 
 /// The `pkl:base` class named `name`, with its superclasses.
 fn base_class_data(name: &str) -> Option<ClassData> {
-    let class = reflect_base::find(name)?;
+    let class = reflect_base::find(&BASE, name)?;
     Some(base_class_data_of(class))
+}
+
+/// The class of the standard library with this identity.
+fn library_class_data(identity: &str) -> Option<ClassData> {
+    if let Some(name) = instances::base_class_name(identity) {
+        return base_class_data(name);
+    }
+    let (library, name) = mirror_class_name(identity)?;
+    reflect_base::find(library, name).map(base_class_data_of)
 }
 
 fn base_class_data_of(class: BaseClass) -> ClassData {
     let superclass_name = match class.extends {
         Some(extends) => extends.split('<').next().unwrap_or(extends),
         None if class.name == "Any" => "",
-        // What a class without an `extends` clause extends: `Typed`, unless it
-        // is `external`, which extends `Any`.
-        None if class.modifiers.contains(&"external") => "Any",
         None => "Typed",
     };
     let superclass = (!superclass_name.is_empty())
-        .then(|| base_class_data(superclass_name))
+        .then(|| {
+            reflect_base::find(class.library, superclass_name)
+                .map(base_class_data_of)
+                .or_else(|| base_class_data(superclass_name))
+        })
         .flatten()
         .map(Box::new);
     let type_parameters = |params: &[reflect_base::TypeParam]| {
@@ -454,7 +595,7 @@ fn base_class_data_of(class: BaseClass) -> ClassData {
         .map(|member| MemberData {
             is_method: member.is_method,
             name: member.name.to_string(),
-            location: Some(Location::in_base(member.line, 3)),
+            location: Some(Location::in_library(class.library, member.line, 3)),
             doc: member.doc.clone(),
             annotations: member.annotations.iter().map(base_annotation).collect(),
             modifiers: member.modifiers.clone(),
@@ -467,7 +608,7 @@ fn base_class_data_of(class: BaseClass) -> ClassData {
         .collect();
     ClassData {
         name: class.name.to_string(),
-        location: Some(Location::in_base(class.line, 1)),
+        location: Some(Location::in_library(class.library, class.line, 1)),
         doc: class.doc.clone(),
         annotations: class.annotations.iter().map(base_annotation).collect(),
         modifiers: class.modifiers.clone(),
@@ -654,18 +795,21 @@ impl Evaluator {
             _ => {
                 let is_module_binding =
                     matches!(arg_exprs, [Expr::Ident(name)] if name == "module");
-                self.reflect_module(arg, is_module_binding, scope, depth)
+                // The value an import is bound to does not say which module it is.
+                let import = match arg_exprs {
+                    [Expr::Ident(name)] => scope
+                        .module_identity(name)
+                        .cloned()
+                        .map(|namespace| self.import_source(&namespace)),
+                    _ => None,
+                };
+                self.reflect_module(arg, is_module_binding, import.as_ref(), scope, depth)
             }
         })
     }
 
     fn reflect_class(&mut self, class: &Value, scope: &Scope, depth: usize) -> Result<Value> {
-        let Value::Object(_, Some(source)) = class else {
-            return Err(super::stdlib::type_mismatch("Class", class));
-        };
-        if source.kind != ObjectKind::Class {
-            return Err(super::stdlib::type_mismatch("Class", class));
-        }
+        let source = instances::class_arg(std::slice::from_ref(class))?;
         // The class of a module (`module.getClass()`).
         if let Some(identity) = source
             .type_identity
@@ -674,6 +818,16 @@ impl Evaluator {
         {
             return Ok(self.module_mirror(identity, scope, depth)?.1);
         }
+        // The class of an instance names the class without its members.
+        let definition = source
+            .entries
+            .is_empty()
+            .then(|| self.class_definition(source))
+            .flatten();
+        let source = match &definition {
+            Some(Value::Object(_, Some(definition))) => definition,
+            _ => source,
+        };
         let data = self.class_data(source, scope, depth)?;
         Ok(data.mirror().value)
     }
@@ -708,12 +862,7 @@ impl Evaluator {
         depth: usize,
     ) -> Result<ClassData> {
         let name = source.type_name().unwrap_or("Class");
-        if let Some(base) = source
-            .type_identity
-            .as_deref()
-            .and_then(|identity| identity.strip_prefix("pkl:base#"))
-            && let Some(data) = base_class_data(base)
-        {
+        if let Some(data) = source.type_identity.as_deref().and_then(library_class_data) {
             return Ok(data);
         }
         let namespace = object_source_type_namespace(source);
@@ -860,6 +1009,7 @@ impl Evaluator {
         &mut self,
         module: &Value,
         is_module_binding: bool,
+        import: Option<&Arc<ObjectSource>>,
         scope: &Scope,
         depth: usize,
     ) -> Result<Value> {
@@ -869,6 +1019,7 @@ impl Evaluator {
         let with_class;
         let source = match source {
             Some(source) => Some(source),
+            None if import.is_some() => import,
             None if is_module_binding => {
                 with_class = self.module_with_class(props, scope);
                 match &with_class {
@@ -901,7 +1052,114 @@ impl Evaluator {
         members.insert("name".into(), Value::String(name.as_str().into()));
         members.insert("imports".into(), Value::Object(Arc::new(imports), None));
         members.insert("moduleClass".into(), module_class);
-        Ok(mirror("Module", members))
+        let Value::Object(members, Some(source)) = mirror("Module", members) else {
+            unreachable!("mirror builds an object with a source")
+        };
+        let mut source = Arc::unwrap_or_clone(source);
+        source
+            .captured
+            .parts_mut()
+            .values
+            .insert(REFLECTED_MODULE.into(), Value::String(identity.into()));
+        Ok(Value::Object(members, Some(Arc::new(source))))
+    }
+
+    /// What `method`, one of `hasProperty`, `getProperty` and
+    /// `getPropertyOrNull`, returns for a member `name` of `mirror` that
+    /// [`Self::module_mirror_member`] answers.
+    pub(super) fn module_mirror_property(
+        &mut self,
+        mirror: &ObjectSource,
+        method: &str,
+        name: &str,
+        depth: usize,
+    ) -> Option<Result<Value>> {
+        if method == "hasProperty" {
+            return (is_module_mirror(mirror) && is_computed_member(name))
+                .then_some(Ok(Value::Bool(true)));
+        }
+        self.module_mirror_member(mirror, name, &Scope::default(), depth)
+    }
+
+    /// `classes` or `typeAliases` of a `Module` mirror, which are described when
+    /// they are read: each class describes everything it refers to.
+    pub(super) fn module_mirror_member(
+        &mut self,
+        mirror: &ObjectSource,
+        field: &str,
+        scope: &Scope,
+        depth: usize,
+    ) -> Option<Result<Value>> {
+        if !is_computed_member(field) || !is_module_mirror(mirror) {
+            return None;
+        }
+        let Some(Value::String(identity)) = mirror.scope().get(REFLECTED_MODULE) else {
+            return None;
+        };
+        let namespace = module_class_namespace(identity)?.to_string();
+        let parsed = match self.parse_file(Path::new(&namespace)) {
+            Ok(parsed) => parsed,
+            Err(error) => return Some(Err(error)),
+        };
+        let scope = self.declaring_scope(&parsed, &namespace, scope);
+        self.reflection.modules += 1;
+        let mirrors = self.declaration_mirrors(&namespace, field == "classes", &scope, depth);
+        self.reflection.modules -= 1;
+        if self.reflection.modules == 0 {
+            self.reflection = Reflection::default();
+        }
+        Some(Ok(map_of(mirrors)))
+    }
+
+    /// The mirrors of the classes, or of the type aliases, that the module with
+    /// type namespace `namespace` declares, but for its `local` ones. One that
+    /// cannot be reflected fails when it is read.
+    fn declaration_mirrors(
+        &mut self,
+        namespace: &str,
+        classes: bool,
+        scope: &Scope,
+        depth: usize,
+    ) -> ObjectMap {
+        let mut mirrors = ObjectMap::default();
+        let declarations = self.module_declarations.get(namespace).cloned();
+        for declaration in declarations.as_deref().into_iter().flatten() {
+            // The declaration of the module itself is named by a keyword.
+            if declaration.is_class != classes
+                || &*declaration.name == "module"
+                || declaration.nested
+                || declaration.modifiers.contains(&Modifier::Local)
+            {
+                continue;
+            }
+            let name = &*declaration.name;
+            let mirrored = if classes {
+                let class = match scope.get(name) {
+                    Some(class @ Value::Object(_, Some(source)))
+                        // The module may see another class under the name.
+                        if source.kind == ObjectKind::Class
+                            && source.type_identity.as_deref()
+                                == Some(&*format!("{namespace}.{name}")) =>
+                    {
+                        Some(class.clone())
+                    }
+                    _ => self.defined_class(&format!("{namespace}.{name}"), name),
+                };
+                match class {
+                    Some(class) => self.reflect_class(&class, scope, depth),
+                    None => Err(Error::eval(format!("Cannot find property `{name}`."))),
+                }
+            } else {
+                let namespace = Some(namespace.to_string());
+                self.alias_mirror(namespace, name, scope, depth, &mut Vec::new())
+            };
+            let mirrored = mirrored.unwrap_or_else(|error| {
+                self.failed_seen = true;
+                Value::Failed(error.to_string().into())
+            });
+            mirrors.insert(Arc::clone(&declaration.name), mirrored);
+        }
+        mirrors
     }
 
     /// The mirror of the class of the module with class identity `identity`,
@@ -940,6 +1198,44 @@ impl Evaluator {
                 _ => {}
             }
         }
+        let scope = &self.declaring_scope(&parsed, namespace, scope);
+        let mut members = Vec::new();
+        for entry in parsed.body.iter() {
+            let Entry::Property(prop) = entry else {
+                continue;
+            };
+            if prop.modifiers.contains(&Modifier::Local) {
+                continue;
+            }
+            members.push(self.member_data(prop, Some(identity), None, &[], scope, depth)?);
+        }
+        let data = ClassData {
+            name,
+            location: None,
+            doc: None,
+            annotations: Vec::new(),
+            modifiers,
+            type_parameters: Vec::new(),
+            members,
+            extends: None,
+            superclass: base_class_data("Module").map(Box::new),
+        };
+        Ok((parsed, data.mirror().value))
+    }
+
+    /// [`Self::reflected_scope`] of a module that may not be the one `scope` is
+    /// in: its types resolve in the module, and not where its mirror is read.
+    fn declaring_scope(&mut self, parsed: &Module, namespace: &str, scope: &Scope) -> Scope {
+        let own = (scope.type_namespace.as_deref() != Some(namespace)
+            && !self.reflected_modules.contains_key(namespace))
+        .then(|| self.module_type_scope(namespace))
+        .flatten();
+        self.reflected_scope(parsed, namespace, own.as_ref().unwrap_or(scope))
+    }
+
+    /// What the members of the module `parsed` with type namespace `namespace`
+    /// read, for code in `scope` that reflects it.
+    fn reflected_scope(&mut self, parsed: &Module, namespace: &str, scope: &Scope) -> Scope {
         // The members read what the module has under a name, not what the code
         // around the call to `reflect.Module` has, or lacks, under it.
         let known = self.reflected_modules.get(namespace);
@@ -956,7 +1252,7 @@ impl Evaluator {
             // before the members of an object that reads it.
             let declared: HashSet<&str> =
                 parsed.body.iter().filter_map(module_member_name).collect();
-            let locals = super::module::module_local_names(&parsed);
+            let locals = super::module::module_local_names(parsed);
             for (name, value) in props.iter() {
                 // An inherited member that a `local` hides.
                 if locals.contains(&**name) {
@@ -1004,29 +1300,7 @@ impl Evaluator {
             module_scope.set("this", module.clone());
             module_scope.set("module", module.clone());
         }
-        let scope = &module_scope;
-        let mut members = Vec::new();
-        for entry in parsed.body.iter() {
-            let Entry::Property(prop) = entry else {
-                continue;
-            };
-            if prop.modifiers.contains(&Modifier::Local) {
-                continue;
-            }
-            members.push(self.member_data(prop, Some(identity), None, &[], scope, depth)?);
-        }
-        let data = ClassData {
-            name,
-            location: None,
-            doc: None,
-            annotations: Vec::new(),
-            modifiers,
-            type_parameters: Vec::new(),
-            members,
-            extends: None,
-            superclass: base_class_data("Module").map(Box::new),
-        };
-        Ok((parsed, data.mirror().value))
+        module_scope
     }
 
     /// The annotations of the property `name` of an instance of the class
@@ -1274,6 +1548,40 @@ impl Evaluator {
         Ok((mirror_of(self, signature.return_type.as_ref())?, parameters))
     }
 
+    /// The module that declares the type alias `name` of the module `namespace`:
+    /// that one, or the nearest one it amends or extends that does.
+    fn alias_module(&mut self, namespace: String, name: &str) -> String {
+        let own = namespace.clone();
+        let declares = |this: &Self, namespace: &str| {
+            this.module_declarations
+                .get(namespace)
+                .and_then(|all| find_declaration(all, name, false))
+                // A `local` alias is not inherited.
+                .is_some_and(|found| {
+                    namespace == own || !found.modifiers.contains(&Modifier::Local)
+                })
+        };
+        if declares(self, &namespace) {
+            return namespace;
+        }
+        let inheriting: Vec<PathBuf> = self.inherited_bases.keys().cloned().collect();
+        let mut next = inheriting
+            .into_iter()
+            .find(|path| self.module_type_namespace(path) == namespace);
+        let mut seen: Vec<PathBuf> = Vec::new();
+        while let Some(path) = next.filter(|path| !seen.contains(path)) {
+            next = self.inherited_bases.get(&path).cloned();
+            seen.push(path);
+            if let Some(base) = &next {
+                let base = self.module_type_namespace(base);
+                if declares(self, &base) {
+                    return base;
+                }
+            }
+        }
+        namespace
+    }
+
     fn reflect_type_alias(
         &mut self,
         alias: &Value,
@@ -1312,6 +1620,15 @@ impl Evaluator {
         depth: usize,
         seen: &mut Vec<String>,
     ) -> Result<Value> {
+        let library = match namespace.as_deref() {
+            Some("pkl:base") => Some(&BASE),
+            Some(MODULE) => Some(&MIRRORS),
+            _ => None,
+        };
+        if let Some(mirror) = library.and_then(|library| self.library_alias(library, name, depth)) {
+            return mirror;
+        }
+        let namespace = namespace.map(|namespace| self.alias_module(namespace, name));
         let key = format!("{}.{name}", namespace.as_deref().unwrap_or_default());
         if seen.contains(&key) {
             return Ok(mirror("UnknownType", ObjectMap::default()));
@@ -1383,6 +1700,65 @@ impl Evaluator {
         Ok(mirror("TypeAlias", mirror_members))
     }
 
+    /// The mirror of the type alias `name` that `library` declares.
+    fn library_alias(
+        &mut self,
+        library: &'static Library,
+        name: &str,
+        depth: usize,
+    ) -> Option<Result<Value>> {
+        let alias = library.find_alias(name)?;
+        let referent = if alias.target == "syntax.SourceLocation" {
+            library_class_data("pkl:syntax#SourceLocation")
+                .map(|data| declared_type_value(data.mirror().value, Vec::new()))
+        } else {
+            // The constraint is not reflected; the type it constrains is.
+            let written = match alias.target.split_once('(') {
+                Some((constrained, _)) if !constrained.is_empty() => constrained,
+                _ => alias.target,
+            };
+            let parameters: Vec<String> = alias
+                .type_params
+                .iter()
+                .map(|parameter| parameter.name.to_string())
+                .collect();
+            match crate::parser::parse_type_name(written) {
+                Ok(ty) => {
+                    let scope = Scope::default();
+                    match self.type_mirror(&ty, &parameters, &scope, depth, &mut Vec::new()) {
+                        Ok(referent) => Some(referent),
+                        Err(error) => return Some(Err(error)),
+                    }
+                }
+                Err(_) => None,
+            }
+        };
+        let mut members = ObjectMap::default();
+        members.insert(
+            "location".into(),
+            Location::in_library(alias.library, alias.line, 1).value(),
+        );
+        members.insert("docComment".into(), string_or_null(alias.doc.as_deref()));
+        let annotations = alias.annotations.iter().map(base_annotation).collect();
+        members.insert("annotations".into(), list_of(ListKind::List, annotations));
+        members.insert("modifiers".into(), strings(alias.modifiers));
+        members.insert("name".into(), Value::String(alias.name.into()));
+        let parameters = alias
+            .type_params
+            .iter()
+            .map(|parameter| {
+                TypeParameter {
+                    variance: parameter.variance,
+                    name: parameter.name.to_string(),
+                }
+                .value()
+            })
+            .collect();
+        members.insert("typeParameters".into(), list_of(ListKind::List, parameters));
+        members.insert("referent".into(), referent.unwrap_or_else(unknown_type));
+        Some(Ok(mirror("TypeAlias", members)))
+    }
+
     /// The `pkl:reflect` mirror of the type `ty` written in `scope`.
     /// `parameters` are the type parameters of the declaration it is part of.
     fn type_mirror(
@@ -1403,6 +1779,10 @@ impl Evaluator {
                 );
                 mirror("NullableType", members)
             }
+            // The result of a function type.
+            TypeExpr::Union(alternatives) if alternatives.len() == 1 => {
+                self.type_mirror(&alternatives[0], parameters, scope, depth, seen)?
+            }
             TypeExpr::Union(alternatives) => {
                 let mut members = Vec::with_capacity(alternatives.len());
                 for alternative in alternatives {
@@ -1420,6 +1800,17 @@ impl Evaluator {
             },
             TypeExpr::Named(name) => {
                 self.named_type_mirror(name, &[], parameters, scope, depth, seen)?
+            }
+            TypeExpr::Generic(name, types) if is_function_type(name, types) => {
+                let mut types = types
+                    .iter()
+                    .map(|ty| self.type_mirror(ty, parameters, scope, depth, seen))
+                    .collect::<Result<Vec<_>>>()?;
+                let result = types.pop().unwrap_or_else(unknown_type);
+                let mut members = ObjectMap::default();
+                members.insert("parameterTypes".into(), list_of(ListKind::List, types));
+                members.insert("returnType".into(), result);
+                mirror("FunctionType", members)
             }
             TypeExpr::Generic(name, arguments) => {
                 self.named_type_mirror(name, arguments, parameters, scope, depth, seen)?
@@ -1492,12 +1883,17 @@ impl Evaluator {
                     Some(self.reflect_class(&class, scope, depth)?)
                 }
             }
-            _ => base_class_data(name).map(|data| data.mirror().value),
+            _ => self.unbound_type_mirror(name, scope, depth)?,
         };
         let Some(referent) = referent else {
             return Ok(unknown());
         };
+        let is_alias = matches!(&referent, Value::Object(_, Some(source))
+            if source.type_identity.as_deref() == Some("pkl:reflect#TypeAlias"));
         let count = match &referent {
+            // Unlike those of a class, the arguments of an alias are only the
+            // ones that are written.
+            _ if is_alias && arguments.is_empty() => 0,
             Value::Object(members, _) => match members.get("typeParameters") {
                 Some(Value::List(list)) => list.len(),
                 _ => 0,
@@ -1513,6 +1909,87 @@ impl Evaluator {
         }
         Ok(declared_type_value(referent, types))
     }
+
+    /// The mirror of the class or type alias of `pkl:base` that `name`, which
+    /// nothing in `scope` is bound to, stands for: `UInt8`, or `base.UInt8`
+    /// through an import.
+    fn unbound_type_mirror(
+        &mut self,
+        name: &str,
+        scope: &Scope,
+        depth: usize,
+    ) -> Result<Option<Value>> {
+        let name = match name.split_once('.') {
+            Some((root, member))
+                if scope.module_identity(root).map(String::as_str) == Some("pkl:base") =>
+            {
+                member
+            }
+            _ => name,
+        };
+        let alias = reflect_base::is_base_alias(name)
+            .then(|| self.library_alias(&BASE, name, depth))
+            .flatten();
+        match alias {
+            Some(alias) => alias.map(Some),
+            None => Ok(base_class_data(name).map(|data| data.mirror().value)),
+        }
+    }
+
+    /// Make the type aliases of `pkl:reflect` known to the name check of
+    /// types, as those of an imported module are. Its classes are members of
+    /// the module object.
+    pub(super) fn register_mirror_aliases(&mut self) {
+        let path = PathBuf::from(MODULE);
+        if self.module_scopes.contains_key(&path) {
+            return;
+        }
+        let mut type_aliases = crate::value::TypeAliasMap::default();
+        for name in MIRRORS.alias_names() {
+            if let Some(alias) = MIRRORS.find_alias(name)
+                && let Ok(ty) = crate::parser::parse_type_name(alias.target)
+            {
+                type_aliases.insert(name.into(), Arc::new(ty));
+            }
+        }
+        let mut syntax = ObjectMap::default();
+        for (name, modifiers) in SYNTAX.classes() {
+            syntax.insert(
+                name.into(),
+                mirror_class_value(SYNTAX_MODULE, name, modifiers),
+            );
+        }
+        let mut values = crate::value::ScopeMap::default();
+        for (name, modifiers) in MIRRORS.classes() {
+            values.insert(name.into(), mirror_class_value(MODULE, name, modifiers));
+        }
+        let exported_types = type_aliases.keys().chain(values.keys()).cloned().collect();
+        values.insert("syntax".into(), map_of(syntax));
+        self.module_scopes.insert(
+            path,
+            ModuleScopeSnapshot {
+                values: Arc::new(values),
+                exported_types,
+                type_aliases: Arc::new(type_aliases),
+                alias_definers: HashMap::default(),
+                local_names: HashSet::default(),
+                dynamic_local_names: HashSet::default(),
+                module_identities: IndexMap::from_iter([(
+                    "syntax".to_string(),
+                    SYNTAX_MODULE.to_string(),
+                )]),
+                late_properties: Vec::new(),
+                annotations: None,
+            },
+        );
+    }
+}
+
+/// Whether `name<types>` is written as a function type, `(A) -> B`, and not as
+/// the class `Function1<A, B>`: the parser wraps the result of the former.
+fn is_function_type(name: &str, types: &[TypeExpr]) -> bool {
+    name.starts_with("Function")
+        && matches!(types.last(), Some(TypeExpr::Union(result)) if result.len() == 1)
 }
 
 /// A class with nothing declared, for one that cannot be found.
@@ -1536,8 +2013,6 @@ fn unsupported_module() -> Error {
     )
 }
 
-/// A `pkl:reflect` mirror of the given type, which names its own class rather
-/// than a `pkl:base` one.
 /// A mirror with hidden members: ones a read finds but rendering skips.
 fn mirror_with_hidden(
     type_name: &str,
@@ -1559,11 +2034,22 @@ fn mirror_with_hidden(
     Value::Object(members, Some(Arc::new(source)))
 }
 
+/// A `pkl:reflect` mirror of the given type, which names its own class rather
+/// than a `pkl:base` one.
 fn mirror(type_name: &str, members: ObjectMap) -> Value {
     let Value::Object(members, Some(source)) = typed_object(type_name, members) else {
         unreachable!("typed_object builds an object with a source")
     };
     let mut source = Arc::unwrap_or_clone(source);
-    source.type_identity = Some(format!("pkl:reflect#{type_name}"));
+    if type_name == "SourceLocation" {
+        source.type_identity = Some(format!("{SYNTAX_MODULE}#{type_name}"));
+    } else {
+        source.type_identity = Some(format!("{MODULE}#{type_name}"));
+    }
+    source.parent_type_names = reflect_base::mirror_superclasses(type_name)
+        .iter()
+        .map(|parent| (*parent).to_string())
+        .collect();
+    source.parent_type_identities = mirror_superclass_identities(type_name);
     Value::Object(members, Some(Arc::new(source)))
 }

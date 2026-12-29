@@ -504,7 +504,7 @@ fn import_expression_reports_missing_modules() {
 
 #[test]
 fn import_expression_imports_the_standard_library() {
-    let json = eval(r#"regex = import("pkl:base").Regex"#);
+    let json = eval(r#"regex = import("pkl:base").Regex.simpleName"#);
     assert_eq!(json["regex"], "Regex");
 }
 

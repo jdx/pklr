@@ -86,6 +86,7 @@ impl Evaluator {
                         .then(|| stdlib::stdlib_class(name))?
                 })
                 .or_else(|| type_alias_value(name, scope))
+                .or_else(|| unbound_stdlib_type(name, scope))
                 .ok_or_else(|| {
                     Error::eval(
                         scope
@@ -159,6 +160,12 @@ impl Evaluator {
                     }
                     if let Some(value) = type_alias_value(name, scope) {
                         captured.insert(nm(format!("{TYPE_ALIAS_VALUE_PREFIX}{name}")), value);
+                    }
+                    if may_be_stdlib_type(name) {
+                        let pending = format!("{PENDING_MEMBER_PREFIX}{name}");
+                        if scope.get(&pending).is_some() {
+                            captured.insert(nm(pending), Value::Null);
+                        }
                     }
                 }
                 if names.contains(NAMES_A_TYPE) || names.contains("module") {
@@ -363,6 +370,7 @@ impl Evaluator {
                             parent_type_identities: Vec::new(),
                             entry_scopes: Vec::new(),
                             evaluated_properties: map.keys().cloned().collect(),
+                            entry_names: None,
                             elements: Vec::new(),
                             mapping_value_types: generic_params.iter().skip(1).cloned().collect(),
                             deprecated,
@@ -518,6 +526,7 @@ impl Evaluator {
                                             .clone(),
                                         entry_scopes: Vec::new(),
                                         evaluated_properties: Vec::new(),
+                                        entry_names: None,
                                         elements: Vec::new(),
                                         mapping_value_types: Vec::new(),
                                         deprecated: merge_deprecated(&base_src.deprecated, entries),
@@ -563,6 +572,7 @@ impl Evaluator {
                                 parent_type_identities: Vec::new(),
                                 entry_scopes: Vec::new(),
                                 evaluated_properties: Vec::new(),
+                                entry_names: None,
                                 elements: Vec::new(),
                                 mapping_value_types: Vec::new(),
                                 deprecated,
@@ -730,6 +740,15 @@ impl Evaluator {
                     // A `Class` has the members of `Class`, not those of the
                     // class it stands for.
                     Value::Object(map, source) => {
+                        if let Some(ty) = stdlib_member_type(map, source.as_deref(), field) {
+                            return Ok(ty);
+                        }
+                        if let Some(source) = source
+                            && let Some(member) =
+                                self.module_mirror_member(source, field, scope, depth)
+                        {
+                            return member;
+                        }
                         if let Some(message) = member_read_error(source.as_deref(), field) {
                             return Err(Error::eval(message));
                         }
@@ -1642,6 +1661,14 @@ fn eval_simple(
         Expr::Int(n) => Ok(Value::Int(*n)),
         Expr::Float(f) => Ok(Value::Float(*f)),
         Expr::String(s) => Ok(Value::String(Arc::clone(s))),
+        // The evaluator decides whether an unbound name is a class.
+        Expr::Ident(name)
+            if name.starts_with(|c: char| c.is_ascii_uppercase())
+                && scope.get(name).is_none()
+                && stdlib::is_stdlib_type(name) =>
+        {
+            return None;
+        }
         Expr::Ident(name) => scope
             .get(name)
             .map(|value| {
@@ -1958,6 +1985,67 @@ fn type_alias_value(name: &str, scope: &Scope) -> Option<Value> {
         scope.runtime_type_identity(name),
         name,
     ))
+}
+
+/// Prefix of the hidden binding that says the body of an object declares a
+/// member named like a class or type alias of `pkl:base`.
+const PENDING_MEMBER_PREFIX: &str = "\0pending:";
+
+/// Mark in `scope`, the scope of an object's body, those of the `members` the
+/// body declares that are named like a class or type alias of `pkl:base`: a
+/// read of one before it is bound is not a read of the class.
+pub(super) fn mark_pending_stdlib_names<'a>(
+    scope: &mut Scope,
+    members: impl Iterator<Item = &'a Name>,
+) {
+    for name in members.filter(|name| may_be_stdlib_type(name)) {
+        scope.set(format!("{PENDING_MEMBER_PREFIX}{name}"), Value::Null);
+    }
+}
+
+fn may_be_stdlib_type(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_uppercase()) && stdlib::is_stdlib_type(name)
+}
+
+/// The class or type alias of `pkl:base` that `name` stands for when nothing
+/// in scope has that name, unless a body around it declares a member of that
+/// name, which may not be bound yet.
+#[cold]
+#[inline(never)]
+fn unbound_stdlib_type(name: &str, scope: &Scope) -> Option<Value> {
+    if scope.poison_of(name).is_some() {
+        return None;
+    }
+    let ty = stdlib::stdlib_type(name)?;
+    scope
+        .get(&format!("{PENDING_MEMBER_PREFIX}{name}"))
+        .is_none()
+        .then_some(ty)
+}
+
+/// The class or type alias `field` of the standard library module `module`,
+/// whose object has the source `source` and does not hold it: any of `pkl:base`
+/// (`base.Int`), or a type alias of `pkl:reflect`.
+#[inline(never)]
+fn stdlib_member_type(
+    module: &ObjectMap,
+    source: Option<&ObjectSource>,
+    field: &str,
+) -> Option<Value> {
+    let identity = source?.type_identity.as_deref()?;
+    // The module object marks a class it can construct (`base.Regex("a")`) with
+    // the name of the class.
+    let is_marker = matches!(module.get(field), Some(Value::String(name)) if **name == *field);
+    if !field.starts_with(|c: char| c.is_ascii_uppercase())
+        || (module.contains_key(field) && !is_marker)
+    {
+        return None;
+    }
+    if identity == reflect::MODULE {
+        return reflect::mirror_alias_value(field);
+    }
+    (stdlib::module_class_namespace(identity) == Some("pkl:base"))
+        .then(|| stdlib::stdlib_class(field).or_else(|| stdlib::stdlib_type(field)))?
 }
 
 /// Whether `Pair` in `scope` is still the built-in marker rather than a user
