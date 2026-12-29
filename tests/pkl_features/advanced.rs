@@ -966,7 +966,8 @@ steps = new Mapping<String, Step | Group> {
 "#,
     );
     assert_eq!(json["steps"]["group"]["_type"], "group");
-    assert_eq!(json["steps"]["group"]["shared"], true);
+    // `new Group` does not amend the mapping's default.
+    assert_eq!(json["steps"]["group"]["shared"], false);
     assert_eq!(json["steps"]["group"]["steps"]["lint"]["_type"], "step");
     assert_eq!(json["steps"]["echo"]["_type"], "step");
     assert_eq!(json["steps"]["echo"]["shared"], true);
@@ -1145,7 +1146,8 @@ steps = new Mapping<String, GroupAlias | Step> {
 "#,
     );
     assert_eq!(json["steps"]["group"]["_type"], "group");
-    assert_eq!(json["steps"]["group"]["shared"], true);
+    // `new Group` does not amend the mapping's default.
+    assert_eq!(json["steps"]["group"]["shared"], false);
     assert_eq!(json["steps"]["group"]["steps"]["lint"]["_type"], "step");
 }
 
