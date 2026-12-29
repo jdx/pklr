@@ -688,3 +688,31 @@ fn an_output_that_does_not_reach_the_module_ignores_its_failed_members() {
     let class = run("module.getClass().simpleName", false, true);
     assert_eq!(class, Ok(serde_json::json!("ModuleClass")));
 }
+
+#[test]
+fn a_local_property_does_not_make_an_inherited_method_callable_by_its_name() {
+    let base = (
+        "base.pkl",
+        "open module base\nd: Dynamic\nfunction f(x) = x + 1\n",
+    );
+    let child = |body: &str| format!("extends \"base.pkl\"\nlocal f = 0\nd {{ p = {body} }}\n");
+    assert!(eval(&[base, ("child.pkl", &child("f(1)"))]).is_err());
+    let json = eval(&[base, ("child.pkl", &child("module.f(1) + f"))]).unwrap();
+    assert_eq!(json["d"]["p"], 2);
+}
+
+#[test]
+fn an_inherited_output_does_not_read_the_locals_of_the_child() {
+    let base = |output: &str| {
+        format!(
+            "open module base\nport: UInt16 = 99999\nn: Int = 1\nlocal m = module\noutput {{ value = {output} }}\n"
+        )
+    };
+    let child = ("child.pkl", "extends \"base.pkl\"\nlocal n = module\n");
+    let json = eval(&[("base.pkl", &base("n")), child]);
+    assert_eq!(json, Ok(serde_json::json!(1)));
+    fails_with(
+        &[("base.pkl", &base("m")), child],
+        "Type constraint `isBetween(0, 65535)` violated.",
+    );
+}

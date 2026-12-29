@@ -853,23 +853,26 @@ impl Evaluator {
     #[cold]
     pub(super) fn output_use(&mut self, module: &Module, path: &Path) -> Result<OutputUse> {
         let bases = self.base_modules(module, path)?;
-        let entries: Vec<&Entry> = std::iter::once(module)
+        // Each with the module it is in, counted from the nearest.
+        let entries: Vec<(usize, &Entry)> = std::iter::once(module)
             .chain(bases.iter().map(|(base, _)| &**base))
-            .flat_map(|module| module.body.iter())
+            .enumerate()
+            .flat_map(|(level, module)| module.body.iter().map(move |entry| (level, entry)))
             .collect();
-        // Nearest first. A member that is given a value replaces the farther
-        // ones, but not a `local`, which only its own module reads.
-        let members = |name: &str| -> Vec<&Arc<Property>> {
+        // What `name` can mean in the module `from`, nearest first. A member
+        // that is given a value replaces the farther ones, but not a `local`,
+        // which only its own module reads.
+        let members = |name: &str, from: usize| -> Vec<(usize, &Arc<Property>)> {
             let mut replaced = false;
             entries
                 .iter()
                 .filter_map(|entry| match entry {
-                    Entry::Property(prop) if &*prop.name == name => Some(prop),
+                    (level, Entry::Property(prop)) if &*prop.name == name => Some((*level, prop)),
                     _ => None,
                 })
-                .filter(|prop| {
+                .filter(|(level, prop)| {
                     let is_local = super::has_modifier(&prop.modifiers, Modifier::Local);
-                    let kept = is_local || !replaced;
+                    let kept = if is_local { *level == from } else { !replaced };
                     replaced |= !is_local && prop.value.is_some();
                     kept
                 })
@@ -884,16 +887,16 @@ impl Evaluator {
             prop.value.is_some()
                 || names.is_some_and(|names| names.contains("value") || names.contains("text"))
         };
-        let output = members("output");
-        if !output.iter().any(|prop| sets_value(prop)) {
+        let output = members("output", 0);
+        if !output.iter().any(|(_, prop)| sets_value(prop)) {
             return Ok(OutputUse::RendersModule);
         }
-        let mut reached: Vec<super::Name> = Vec::new();
-        let mut reads: Vec<super::Name> = Vec::new();
+        let mut reached: Vec<(usize, super::Name)> = Vec::new();
+        let mut reads: Vec<(usize, super::Name)> = Vec::new();
         let mut uses_module = false;
         // So does a member of `output` replace the one of a farther `output`.
         let mut replaced: Vec<super::Name> = Vec::new();
-        for prop in output {
+        for (level, prop) in output {
             // Its `local` members, which count only when it reads them, and
             // hide the members of the module that have their names.
             let mut locals: Vec<Arc<Property>> = Vec::new();
@@ -937,7 +940,7 @@ impl Evaluator {
                     continue;
                 }
                 let Some(local) = locals.iter().find(|local| local.name == read) else {
-                    reads.push(read);
+                    reads.push((level, read));
                     continue;
                 };
                 if !followed.contains(&read) {
@@ -946,19 +949,21 @@ impl Evaluator {
                 }
             }
         }
-        while let Some(read) = reads.pop() {
+        while let Some((level, read)) = reads.pop() {
             if matches!(&*read, "module" | "this" | "outer" | "super" | "output")
                 || *read == *super::DYNAMIC_SIBLING_REF
                 // What a class reads is not looked up here.
                 || entries.iter().any(
-                    |entry| matches!(entry, Entry::ClassDef(class, ..) if class.as_str() == &*read),
+                    |(_, entry)| matches!(entry, Entry::ClassDef(class, ..) if class.as_str() == &*read),
                 )
             {
                 return Ok(OutputUse::HoldsModule);
             }
+            let read = (level, read);
             if !reached.contains(&read) {
-                for prop in members(&read) {
-                    reads.extend(super::property_and_type_reference_names(prop));
+                for (level, prop) in members(&read.1, level) {
+                    let names = super::property_and_type_reference_names(prop);
+                    reads.extend(names.into_iter().map(|name| (level, name)));
                 }
                 reached.push(read);
             }
