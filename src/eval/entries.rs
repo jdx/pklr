@@ -2941,6 +2941,9 @@ pub(super) fn bind_outer(
     if outer_map.contains_key(CAPTURED_IDENTITIES) {
         outer_map.shift_remove(CAPTURED_IDENTITIES);
     }
+    if outer_map.contains_key(super::failed::INNER_BINDINGS) {
+        outer_map.shift_remove(super::failed::INNER_BINDINGS);
+    }
     for name in unused_this_aliases {
         outer_map.shift_remove(&**name);
     }
