@@ -291,3 +291,39 @@ fn the_constraint_of_an_alias_reads_the_names_around_the_alias() {
     assert_eq!(json["r"]["x"], 3);
     assert_eq!(json["bad"]["x"], 2);
 }
+
+#[test]
+fn rendering_a_module_ignores_a_failure_inside_a_hidden_member() {
+    let lib = (
+        "lib.pkl",
+        "hidden h = new Listing { throw(\"boom\") }\nv = 2\n",
+    );
+    let run = |source: &str| {
+        eval(&[
+            lib,
+            ("main.pkl", &format!("import \"lib.pkl\"\n{source}\n")),
+        ])
+    };
+    for (source, expected) in [
+        ("r = lib", serde_json::json!({"r": {"v": 2}})),
+        ("r = List(lib)", serde_json::json!({"r": [{"v": 2}]})),
+        ("output { value = lib }", serde_json::json!({"v": 2})),
+        (
+            "r = lib\noutput { renderer { converters { [Int] = (i) -> i + 1 } } }",
+            serde_json::json!({"r": {"v": 3}}),
+        ),
+    ] {
+        assert_eq!(run(source), Ok(expected), "{source}");
+    }
+    assert!(run("r = lib.h").unwrap_err().contains("boom"));
+}
+
+#[test]
+fn modules_that_hide_different_members_are_not_equal() {
+    let a = ("a.pkl", "hidden h = 1\nv = 2\n");
+    let b = ("b.pkl", "h = 1\nhidden v = 2\n");
+    let source =
+        "import \"a.pkl\"\nimport \"b.pkl\"\nr = a == b\ns = Set(a, b).length\nt = a == a\n";
+    let json = eval(&[a, b, ("main.pkl", source)]).unwrap();
+    assert_eq!(json, serde_json::json!({"r": false, "s": 2, "t": true}));
+}

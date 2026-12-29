@@ -1221,7 +1221,10 @@ impl Evaluator {
         if !self.failed_seen || !renderer_converters(renderer)?.is_empty() {
             return Ok(());
         }
-        self.raise_deep_failed(value)
+        match super::failed::rendered_failure(value) {
+            Some(message) => Err(Error::eval(message.clone())),
+            None => Ok(()),
+        }
     }
 
     /// The value the module renders: `output.value`, or the module itself.
@@ -1396,7 +1399,9 @@ fn unconverted_member_failure_in<'a>(
                 .iter()
                 .filter(|source| source.kind == crate::value::ObjectKind::Dynamic)
                 .flat_map(|source| source.elements.iter());
-            map.values()
+            map.iter()
+                .filter(|(name, _)| !source.as_ref().is_some_and(|source| source.hides(name)))
+                .map(|(_, value)| value)
                 .chain(elements)
                 .find_map(|value| unconverted_member_failure_in(value, None, converters, seen))
         }

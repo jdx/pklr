@@ -1902,7 +1902,8 @@ pub(super) fn values_eq(a: &Value, b: &Value) -> bool {
                 Some(false) => false,
                 None => {
                     // Methods are not members, so they take no part.
-                    object_elements(a_src).len() == object_elements(b_src).len()
+                    hidden_names(a_src) == hidden_names(b_src)
+                        && object_elements(a_src).len() == object_elements(b_src).len()
                         && object_elements(a_src)
                             .iter()
                             .zip(object_elements(b_src))
@@ -1944,6 +1945,12 @@ pub(super) fn values_eq(a: &Value, b: &Value) -> bool {
 /// The elements of an object that has both elements and members.
 fn object_elements(source: &Option<Arc<ObjectSource>>) -> &[Value] {
     source.as_deref().map_or(&[], |source| &source.elements)
+}
+
+/// The names of the `hidden` members of a module object. A module that hides
+/// other members is another module.
+fn hidden_names(source: &Option<Arc<ObjectSource>>) -> Option<&crate::value::NameSet> {
+    source.as_deref().and_then(ObjectSource::hidden_names)
 }
 
 /// The members of an object: its map without its methods.

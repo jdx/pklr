@@ -317,6 +317,16 @@ fn is_untyped_dynamic(source: Option<&ObjectSource>) -> bool {
 /// through another path is not walked twice. The walk keeps its own stack, so
 /// it reaches a failure however deeply it is nested.
 fn deep_failed(value: &Value) -> Option<&EvalError> {
+    failed_within(value, false)
+}
+
+/// The first failed member rendering `value` reads, which leaves out the
+/// `hidden` members of a module.
+pub(super) fn rendered_failure(value: &Value) -> Option<&EvalError> {
+    failed_within(value, true)
+}
+
+fn failed_within(value: &Value, rendering: bool) -> Option<&EvalError> {
     let mut seen = HashSet::default();
     let mut pending = vec![value];
     while let Some(value) = pending.pop() {
@@ -349,7 +359,10 @@ fn deep_failed(value: &Value) -> Option<&EvalError> {
                 {
                     return Some(&member.message);
                 }
-                pending.extend(map.values());
+                match source {
+                    Some(source) if rendering => pending.extend(source.shown_members(map)),
+                    _ => pending.extend(map.values()),
+                }
                 pending.extend(source.iter().flat_map(|source| source.elements.iter()));
             }
             _ => {}

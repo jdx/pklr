@@ -481,6 +481,24 @@ impl ObjectSource {
             .is_some_and(|hidden| hidden.names.contains(name))
     }
 
+    /// The values of `map`, this object's members, without the `hidden` ones.
+    pub(crate) fn shown_members<'a>(
+        &'a self,
+        map: &'a ObjectMap,
+    ) -> impl Iterator<Item = &'a Value> {
+        map.iter()
+            .filter(|(name, _)| !self.hides(name))
+            .map(|(_, value)| value)
+    }
+
+    /// The names of this module object's `hidden` members, if it has any.
+    pub(crate) fn hidden_names(&self) -> Option<&HashSet<Arc<str>>> {
+        self.hidden_members
+            .as_deref()
+            .map(|hidden| &hidden.names)
+            .filter(|names| !names.is_empty())
+    }
+
     /// Whether this is the source of what `module` names inside the module.
     pub(crate) fn is_module_binding(&self) -> bool {
         self.hidden_members
@@ -1133,7 +1151,9 @@ fn same_source_data(
         (None, None) => return true,
         (Some(a), Some(b)) => (a, b),
         (Some(only), None) | (None, Some(only)) => {
-            return only.elements.is_empty() && only.poisoned_members.is_none();
+            return only.elements.is_empty()
+                && only.poisoned_members.is_none()
+                && only.hidden_names().is_none();
         }
     };
     if Arc::ptr_eq(a, b) {
@@ -1145,7 +1165,10 @@ fn same_source_data(
         (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
         _ => false,
     };
-    if !poisoned || a.evaluated_properties != b.evaluated_properties {
+    if !poisoned
+        || a.evaluated_properties != b.evaluated_properties
+        || a.hidden_names() != b.hidden_names()
+    {
         return false;
     }
     if a.elements.is_empty() || b.elements.is_empty() {
