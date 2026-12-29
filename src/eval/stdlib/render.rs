@@ -248,11 +248,21 @@ fn object_class_name(source: Option<&ObjectSource>) -> String {
 /// The name of the module file in `namespace`, without its directory and
 /// extension.
 fn module_file_name(namespace: &str) -> &str {
+    if namespace == crate::eval::reflect::MODULE {
+        return "pkl.reflect";
+    }
     namespace
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or(namespace)
         .trim_end_matches(".pkl")
+}
+
+/// The name of a natively implemented class of a module other than `pkl:base`,
+/// such as `pkl.reflect#Class` for the identity `pkl:reflect#Class`.
+pub(crate) fn library_class_name(identity: &str) -> Option<String> {
+    let (module, name) = identity.strip_prefix("pkl:")?.split_once('#')?;
+    (module != "base").then(|| format!("pkl.{module}#{name}"))
 }
 
 /// A class's `toString()`: `Int` for a standard library class and
@@ -267,12 +277,16 @@ pub(crate) fn class_display_name(source: &ObjectSource) -> String {
     {
         return name.to_string();
     }
+    if let Some(name) = source.type_identity.as_deref().and_then(library_class_name) {
+        return name;
+    }
     let name = source.type_name().unwrap_or("Class");
     let namespace = source
         .type_identity
         .as_deref()
         .and_then(|identity| identity.strip_suffix(name))
-        .and_then(|namespace| namespace.strip_suffix('.'));
+        .and_then(|namespace| namespace.strip_suffix('.'))
+        .filter(|namespace| *namespace != "pkl:base");
     match namespace {
         Some(namespace) => {
             format!("{}#{name}", module_file_name(namespace))
@@ -351,6 +365,7 @@ fn render(value: &Value, explicit: bool, out: &mut String) {
                         && let Some(module) = identity
                             .strip_suffix(&**name)
                             .and_then(|namespace| namespace.strip_suffix('.'))
+                            .filter(|namespace| *namespace != "pkl:base")
                             .map(module_file_name)
                     {
                         out.push_str(module);

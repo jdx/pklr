@@ -29,6 +29,7 @@ mod entries;
 mod expr;
 mod failed;
 mod glob;
+mod instances;
 mod lambda_guard;
 mod listing;
 mod loading;

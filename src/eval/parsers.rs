@@ -322,6 +322,7 @@ pub(super) fn parsed_object(map: ObjectMap, use_mapping: bool) -> Value {
         parent_type_identities: Vec::new(),
         entry_scopes: Vec::new(),
         evaluated_properties: Vec::new(),
+        entry_names: None,
         elements: Vec::new(),
         mapping_value_types: Vec::new(),
         deprecated: Default::default(),

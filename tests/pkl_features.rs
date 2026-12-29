@@ -59,6 +59,8 @@ impl Drop for TestTempDir {
 
 #[path = "pkl_features/advanced.rs"]
 mod advanced;
+#[path = "pkl_features/class_values.rs"]
+mod class_values;
 #[path = "pkl_features/collections.rs"]
 mod collections;
 #[path = "pkl_features/constraints.rs"]
@@ -85,6 +87,8 @@ mod quoted_types;
 mod reference;
 #[path = "pkl_features/reflect.rs"]
 mod reflect;
+#[path = "pkl_features/reflect_types.rs"]
+mod reflect_types;
 #[path = "pkl_features/render.rs"]
 mod render;
 #[path = "pkl_features/strictness.rs"]
