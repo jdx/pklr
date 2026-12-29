@@ -716,3 +716,18 @@ fn an_inherited_output_does_not_read_the_locals_of_the_child() {
         "Type constraint `isBetween(0, 65535)` violated.",
     );
 }
+
+#[test]
+fn an_output_can_read_healthy_members_through_functions_and_other_members() {
+    let base = "open module base\nport: UInt16 = 99999\nn: Int = 1\nq = module.n\n\
+                function get() = n\nfunction viaModule() = module.n\nfunction self() = module\n";
+    let run = |value: &str| {
+        let child = format!("amends \"base.pkl\"\nn = 5\noutput {{ value = {value} }}\n");
+        eval(&[("base.pkl", base), ("child.pkl", &child)])
+    };
+    for value in ["module.get()", "module.viaModule()", "q"] {
+        assert_eq!(run(value), Ok(serde_json::json!(5)), "{value}");
+    }
+    let error = run("module.self()").unwrap_err();
+    assert!(error.contains("`isBetween(0, 65535)` violated"), "{error}");
+}
