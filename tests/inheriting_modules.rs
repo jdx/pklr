@@ -653,3 +653,38 @@ fn a_class_whose_parent_is_named_by_an_alias_does_not_read_inherited_names() {
     let json = eval(&[base, ("child.pkl", &child("port = 5"))]).unwrap();
     assert_eq!(json["result"], 5);
 }
+
+#[test]
+fn an_output_that_does_not_reach_the_module_ignores_its_failed_members() {
+    let base = "open module base\nport: UInt16 = 99999\nn: Int = 1\nflag = true\n";
+    let run = |output: &str, inherited: bool, flag: bool| {
+        let output = format!("output {{ value = {output} }}\n");
+        let (of_base, of_child) = if inherited {
+            (&*output, "")
+        } else {
+            ("", &*output)
+        };
+        let base = format!("{base}{of_base}");
+        let child = format!("amends \"base.pkl\"\nflag = {flag}\n{of_child}");
+        eval(&[("base.pkl", &base), ("child.pkl", &child)])
+    };
+    for output in [
+        "if (flag) module.n else module",
+        "if (flag) module.n else List(module)",
+        "if (flag) module.n else module.toMap()",
+        "if (flag) module.n else new Dynamic { m = module }",
+    ] {
+        for inherited in [false, true] {
+            assert_eq!(
+                run(output, inherited, true),
+                Ok(serde_json::json!(1)),
+                "{output}"
+            );
+            let error = run(output, inherited, false).unwrap_err();
+            let expected = "Type constraint `isBetween(0, 65535)` violated.";
+            assert!(error.contains(expected), "{output}: {error}");
+        }
+    }
+    let class = run("module.getClass().simpleName", false, true);
+    assert_eq!(class, Ok(serde_json::json!("ModuleClass")));
+}

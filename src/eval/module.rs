@@ -1481,7 +1481,27 @@ impl Evaluator {
                         scope.poison(name.clone(), message.clone());
                     }
                 }
-                let binding = module_snapshot(&scope, &all_props);
+                // Rendering the binding, or reading all of it, reports them.
+                let failed = inherited_type_failures.iter().map(|(name, message)| {
+                    let hidden = effective_properties.iter().any(|prop| {
+                        prop.name == *name && has_modifier(&prop.modifiers, Modifier::Hidden)
+                    });
+                    let member = PoisonedMember {
+                        message: message.clone(),
+                        rendered: !hidden,
+                    };
+                    (name.clone(), member)
+                });
+                let mut source = match self.module_with_class(&all_props, &scope) {
+                    Value::Object(_, Some(source)) => ObjectSource::clone(&source),
+                    _ => ObjectSource::clone(&module_source(None)),
+                };
+                source.poisoned_members = Some(Arc::new(failed.collect()));
+                if let Some(Value::Object(_, Some(module))) = scope.get("module") {
+                    source.hidden_members = module.hidden_members.clone();
+                }
+                self.failed_seen = true;
+                let binding = Value::Object(Arc::clone(&all_props), Some(Arc::new(source)));
                 scope.set("this", binding.clone());
                 scope.set("module", binding);
             }
