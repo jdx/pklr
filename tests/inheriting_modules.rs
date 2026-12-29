@@ -883,3 +883,37 @@ fn a_member_that_holds_the_module_does_not_report_a_hidden_failure() {
     let error = run("module.holder.held.port").unwrap_err();
     assert!(error.contains("`isBetween(0, 65535)` violated"), "{error}");
 }
+
+#[test]
+fn a_function_that_reads_a_local_does_not_report_a_failed_member_of_its_name() {
+    let base =
+        "open module base\nport: UInt16 = 99999\nlocal inner = 7\nhidden own = () -> inner\n";
+    let run = |members: &str, value: &str| {
+        let child = format!("extends \"base.pkl\"\n{members}\noutput {{ value = {value} }}\n");
+        eval(&[("base.pkl", base), ("child.pkl", &child)])
+    };
+    for local in [3, 99999] {
+        let members = format!(
+            "local port = {local}\nhidden f = () -> port\nfunction g() = port\n\
+             hidden nested = () -> () -> port\nhidden viaModule = () -> module.port"
+        );
+        for value in [
+            "module.f.apply()",
+            "module.g()",
+            "module.nested.apply().apply()",
+        ] {
+            assert_eq!(
+                run(&members, value),
+                Ok(serde_json::json!(local)),
+                "{value}"
+            );
+        }
+        let error = run(&members, "module.viaModule.apply()").unwrap_err();
+        assert!(error.contains("`isBetween(0, 65535)` violated"), "{error}");
+    }
+    // The `local` of the base is what its own function reads.
+    assert_eq!(
+        run("inner = throw(\"boom\")", "module.own.apply()"),
+        Ok(serde_json::json!(7))
+    );
+}
