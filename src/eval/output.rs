@@ -876,22 +876,26 @@ impl Evaluator {
             .collect();
         // What `name` can mean in the module `from`, nearest first. A member
         // that is given a value replaces the farther ones, but not a `local`,
-        // which only its own module reads.
+        // which only its own module reads, where it hides the other members.
         let members = |name: &str, from: usize| -> Vec<(usize, &Arc<Property>)> {
-            let mut replaced = false;
-            entries
+            let is_local = |prop: &Property| super::has_modifier(&prop.modifiers, Modifier::Local);
+            let mut found: Vec<(usize, &Arc<Property>)> = entries
                 .iter()
                 .filter_map(|entry| match entry {
                     (level, Entry::Property(prop)) if &*prop.name == name => Some((*level, prop)),
                     _ => None,
                 })
-                .filter(|(level, prop)| {
-                    let is_local = super::has_modifier(&prop.modifiers, Modifier::Local);
-                    let kept = if is_local { *level == from } else { !replaced };
-                    replaced |= !is_local && prop.value.is_some();
-                    kept
-                })
-                .collect()
+                .filter(|(level, prop)| !is_local(prop) || *level == from)
+                .collect();
+            if found.iter().any(|(_, prop)| is_local(prop)) {
+                found.retain(|(_, prop)| is_local(prop));
+                return found;
+            }
+            let mut replaced = false;
+            found.retain(|(_, prop)| {
+                !std::mem::replace(&mut replaced, replaced || prop.value.is_some())
+            });
+            found
         };
         let sets_value = |prop: &Property| {
             // Generators can set it too.
