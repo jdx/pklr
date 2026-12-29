@@ -728,6 +728,61 @@ impl Evaluator {
         Ok(Value::String(text.into()))
     }
 
+    /// Whether the `output` of `module` sets a value, and that value and all it
+    /// reads take members of the module by name. A member that failed then only
+    /// matters if it is one of them. An `output` that renders the module, or
+    /// hands it to something, needs every member.
+    #[cold]
+    pub(super) fn output_reads_members_only(
+        &mut self,
+        module: &Module,
+        path: &Path,
+        inherited: &[Arc<Property>],
+    ) -> Result<bool> {
+        let own = module.body.iter().filter_map(|entry| match entry {
+            Entry::Property(prop) => Some(prop),
+            _ => None,
+        });
+        let output: Vec<_> = own.clone().filter(|prop| &*prop.name == "output").collect();
+        let sets_value = |prop: &&Arc<Property>| {
+            prop.body.iter().flat_map(|body| body.iter()).any(|entry| {
+                matches!(entry, Entry::Property(member)
+                    if matches!(&*member.name, "value" | "text") && member.value.is_some())
+            })
+        };
+        // An inherited `output` reads names of its own module, not looked up
+        // here.
+        if !output.iter().any(sets_value) || !self.inherited_output_props(module, path)?.is_empty()
+        {
+            return Ok(false);
+        }
+        let members: Vec<_> = own.chain(inherited).collect();
+        let mut reached: Vec<super::Name> = vec!["output".into()];
+        let mut next = 0;
+        while let Some(name) = reached.get(next).cloned() {
+            next += 1;
+            // What a class reads is not looked up here either.
+            if module.body.iter().any(
+                |entry| matches!(entry, Entry::ClassDef(class, ..) if class.as_str() == &*name),
+            ) {
+                return Ok(false);
+            }
+            for prop in members.iter().filter(|prop| prop.name == name) {
+                for read in super::property_and_type_reference_names(prop) {
+                    if matches!(&*read, "module" | "this" | "outer" | "super")
+                        || *read == *super::DYNAMIC_SIBLING_REF
+                    {
+                        return Ok(false);
+                    }
+                    if !reached.contains(&read) {
+                        reached.push(read);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// The `output` properties of the modules `module` amends or extends,
     /// furthest base first, each with the path of the module declaring it.
     fn inherited_output_props(

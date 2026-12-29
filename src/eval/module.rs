@@ -672,6 +672,7 @@ impl Evaluator {
         module: &Module,
         path: &Path,
         inherited: &[Arc<Property>],
+        base_members: &ObjectMap,
     ) -> Option<Module> {
         let mut amended = Vec::new();
         for (index, entry) in module.body.iter().enumerate() {
@@ -684,7 +685,9 @@ impl Evaluator {
                 || !inherited
                     .iter()
                     .rfind(|base| base.name == prop.name)
-                    .is_some_and(|base| base.body.is_none() && is_explicit_null(&base.value))
+                    .is_some_and(|base| base.value.is_some())
+                || !matches!(base_members.get(&*prop.name), Some(Value::Null))
+                || reads_overridden_member(&prop.name, inherited, &module.body)
             {
                 continue;
             }
@@ -975,7 +978,12 @@ impl Evaluator {
             .then(|| super::lexical::resolve_inherited_names(module, &late_inherited_properties))
             .flatten();
         let module = resolved.as_ref().unwrap_or(module);
-        let from_nulls = self.amend_explicit_nulls(module, path, &late_inherited_properties);
+        let from_nulls = self.amend_explicit_nulls(
+            module,
+            path,
+            &late_inherited_properties,
+            super_members.as_ref().unwrap_or(&base_obj),
+        );
         let module = from_nulls.as_ref().unwrap_or(module);
 
         if (module.amends.is_some() || module.extends.is_some()) && super_members.is_none() {
@@ -1180,7 +1188,10 @@ impl Evaluator {
                     .as_ref()
                     .is_none_or(|fields| fields.contains(&prop.name));
             if let Some(message) = failed.get(prop.name.as_ref()) {
-                if rendered && depth == 0 {
+                if rendered
+                    && depth == 0
+                    && !self.output_reads_members_only(module, path, &late_inherited_properties)?
+                {
                     return Err(Error::Eval(message.clone()));
                 }
                 self.rendered_member_failed |= rendered;
@@ -1407,7 +1418,8 @@ impl Evaluator {
                 self.inherited_value_type_failures(
                     body,
                     &late_inherited_properties,
-                    &scope,
+                    path,
+                    &all_props,
                     type_scope,
                     depth,
                     &mut inherited_type_failures,
@@ -1956,7 +1968,8 @@ impl Evaluator {
         &mut self,
         body: &Body,
         inherited: &[Arc<Property>],
-        scope: &Scope,
+        path: &Path,
+        members: &ObjectMap,
         type_scope: &Scope,
         depth: usize,
         failures: &mut IndexMap<Name, String>,
@@ -1964,12 +1977,14 @@ impl Evaluator {
         let overridden: HashSet<&str> = body
             .iter()
             .filter_map(|entry| match entry {
-                Entry::Property(prop) => Some(&*prop.name),
+                Entry::Property(prop) if !has_modifier(&prop.modifiers, Modifier::Local) => {
+                    Some(&*prop.name)
+                }
                 _ => None,
             })
             .collect();
-        // A type is resolved in this module's scope, where a class or alias
-        // of its own could stand for the one the declaration names.
+        // A type names what the module declaring the property does, not a
+        // class or alias of this module that has the same name.
         let own_types: Vec<&str> = body
             .iter()
             .filter_map(|entry| match entry {
@@ -1977,6 +1992,24 @@ impl Evaluator {
                 _ => None,
             })
             .collect();
+        let declaring_types;
+        let type_scope = match self.inherited_bases.get(path).cloned() {
+            Some(base) if !own_types.is_empty() => {
+                let declaring = self.layered_module_scope(&base);
+                let mut types = type_scope.child();
+                for name in own_types {
+                    if let Some(ty) = declaring.get_type_alias(name) {
+                        types.set_type_alias(name, ty.clone());
+                    }
+                    if let Some(class) = declaring.get(name) {
+                        types.set(name, class.clone());
+                    }
+                }
+                declaring_types = types;
+                &declaring_types
+            }
+            _ => type_scope,
+        };
         for prop in inherited {
             if prop.is_method
                 || has_modifier(&prop.modifiers, Modifier::Local)
@@ -1985,15 +2018,10 @@ impl Evaluator {
             {
                 continue;
             }
-            let (Some(ty), Some(value)) = (&prop.type_ann, scope.get(&prop.name)) else {
+            // A `local` of this module can have the name of the member.
+            let (Some(_), Some(value)) = (&prop.type_ann, members.get(&*prop.name)) else {
                 continue;
             };
-            if !own_types.is_empty() {
-                let names = type_reference_names(ty);
-                if own_types.iter().any(|name| names.contains(*name)) {
-                    continue;
-                }
-            }
             match self.check_declared_property_type(prop, value, type_scope, depth) {
                 Ok(()) => {}
                 Err(Error::Eval(message)) if !is_deferred_constraint_evaluator_error(&message) => {
@@ -4314,17 +4342,31 @@ mod late_binding_pass_tests {
     }
 }
 
-/// Whether `value` is a literal `null`, read through the `local`s of the module
-/// that wrote it.
-fn is_explicit_null(value: &Option<Expr>) -> bool {
-    fn is_null(expr: &Expr) -> bool {
-        match expr {
-            Expr::Null => true,
-            Expr::TemplateLocals(_, inner) | Expr::LateLocals(_, inner) => is_null(inner),
-            _ => false,
+/// Whether the inherited property `name` reads, directly or through other
+/// inherited ones, a member `body` assigns, so its value here can differ from
+/// the one it had in its own module.
+fn reads_overridden_member(name: &str, inherited: &[Arc<Property>], body: &Body) -> bool {
+    let mut reached: Vec<Name> = vec![name.into()];
+    let mut next = 0;
+    while let Some(member) = reached.get(next).cloned() {
+        next += 1;
+        for prop in inherited.iter().filter(|prop| prop.name == member) {
+            for read in property_reference_names(prop) {
+                if &*read == DYNAMIC_SIBLING_REF
+                    || body.iter().any(|entry| {
+                        matches!(entry, Entry::Property(own) if own.name == read
+                            && !has_modifier(&own.modifiers, Modifier::Local))
+                    })
+                {
+                    return true;
+                }
+                if !reached.contains(&read) {
+                    reached.push(read);
+                }
+            }
         }
     }
-    value.as_ref().is_some_and(is_null)
+    false
 }
 
 /// `prop`, which replaces the inherited `base`, with what it keeps of that

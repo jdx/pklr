@@ -597,6 +597,7 @@ impl Evaluator {
         // An outer Mapping union selects one alternative for the whole
         // mapping, not independently for each entry. A nested union remains
         // part of its key or value type and is handled by eval_type_check.
+        let mut failed_entry = None;
         for (key_ty, value_ty) in &pairs {
             let key_checkable = type_is_runtime_checkable(key_ty, scope);
             let value_checkable = type_is_runtime_checkable(value_ty, scope);
@@ -613,7 +614,7 @@ impl Evaluator {
                 {
                     // An entry that failed has an error of its own to report.
                     if let Value::Failed(message) = entry {
-                        return Err(Error::Eval(message.to_string()));
+                        failed_entry.get_or_insert_with(|| message.to_string());
                     }
                     alternative_matches = false;
                     break;
@@ -622,6 +623,9 @@ impl Evaluator {
             if alternative_matches {
                 return Ok(());
             }
+        }
+        if let Some(message) = failed_entry {
+            return Err(Error::Eval(message));
         }
         let (stored_key, entry) = entries.iter().next().expect("non-empty Mapping mismatch");
         let key = self

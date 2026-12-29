@@ -300,3 +300,81 @@ fn an_inherited_value_that_breaks_its_type_fails_only_where_it_is_read() {
     );
     assert_eq!(eval(&[base, values, output]), Ok(serde_json::json!(1)));
 }
+
+// Findings of the review of the three fixes above.
+#[test]
+fn a_local_does_not_replace_the_inherited_value_that_is_checked() {
+    let values = ("values.pkl", "amends \"base.pkl\"\nport = 99999\n");
+    let top = ("top.pkl", "amends \"values.pkl\"\nlocal port = 1\n");
+    fails_with(
+        &[("base.pkl", TYPED), values, top],
+        "Type constraint `isBetween(0, 65535)` violated.",
+    );
+}
+
+#[test]
+fn an_inherited_value_is_checked_against_the_type_its_module_names() {
+    for declared in [
+        "typealias T = Int(this > 0)",
+        "local typealias T = Int(this > 0)",
+    ] {
+        for own in [
+            "typealias T = String",
+            "local typealias T = Int",
+            "class T {}",
+        ] {
+            let child = format!("extends \"base.pkl\"\n{own}\n");
+            let base = |x: i32| format!("open module base\n{declared}\nx: T = {x}\n");
+            let (bad, good) = (base(-1), base(1));
+            if !(own.starts_with("class") || own.starts_with("typealias"))
+                || declared.starts_with("local")
+            {
+                fails_with(
+                    &[("base.pkl", &bad), ("child.pkl", &child)],
+                    "Type constraint `this > 0` violated.",
+                );
+                let json = eval(&[("base.pkl", &good), ("child.pkl", &child)]).unwrap();
+                assert_eq!(json["x"], 1, "{declared}, {own}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_computed_null_is_an_explicit_null() {
+    let base = "class T { x: String }\nhidden off = true\n\
+                t: T? = if (off) null else new T { x = \"x\" }\n";
+    let base = ("base.pkl", base);
+    fails_with(
+        &[
+            base,
+            ("child.pkl", "amends \"base.pkl\"\nt { x = \"y\" }\n"),
+        ],
+        "Expected value of type `base#T`, but got type `Dynamic`.",
+    );
+    let on = "amends \"base.pkl\"\noff = false\nt { x = \"y\" }\n";
+    let json = eval(&[base, ("child.pkl", on)]).unwrap();
+    assert_eq!(json["t"]["x"], "y");
+}
+
+#[test]
+fn a_failed_member_the_output_does_not_read_does_not_fail_it() {
+    for body in ["explicit {}", "port = throw(\"x\")"] {
+        let child = format!("amends \"base.pkl\"\n{body}\noutput {{ value = 1 }}\n");
+        let json = eval(&[("base.pkl", NULLS), ("child.pkl", &child)]);
+        assert_eq!(json, Ok(serde_json::json!(1)), "{body}");
+        let child = format!("amends \"base.pkl\"\n{body}\noutput {{ value = module }}\n");
+        assert!(
+            eval(&[("base.pkl", NULLS), ("child.pkl", &child)]).is_err(),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn a_failed_entry_does_not_rule_out_a_later_alternative_of_a_mapping_union() {
+    let base = "m: *Mapping<Int, Int>|Mapping<String, Any> = new Mapping<String, Any> {}\n";
+    let child = "amends \"base.pkl\"\nm { [\"bad\"] = name; [\"ok\"] = 1 }\n\
+                 output { value = module.m[\"ok\"] }\n";
+    assert!(eval(&[("base.pkl", base), ("child.pkl", child)]).is_ok());
+}

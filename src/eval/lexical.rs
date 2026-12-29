@@ -71,6 +71,7 @@ pub(super) fn resolve_inherited_names(
     let resolver = Resolver {
         properties: names(false),
         methods: names(true),
+        lambdas: Default::default(),
     };
     if resolver.properties.is_empty() && resolver.methods.is_empty() {
         return None;
@@ -80,8 +81,17 @@ pub(super) fn resolve_inherited_names(
         bound: Vec::new(),
     };
     let body = resolver.entries(&module.body, &at_module, &at_module)?;
+    // The violations are known by the address of the lambda's body.
+    let lambdas = resolver.lambdas.into_inner();
+    let violations = module.deferred_const_violations.iter().cloned();
     Some(Module {
         body,
+        deferred_const_violations: violations
+            .map(|(body, message)| {
+                let resolved = lambdas.iter().find(|(old, _)| Arc::ptr_eq(old, &body));
+                (resolved.map_or(body, |(_, new)| Arc::clone(new)), message)
+            })
+            .collect(),
         ..module.clone()
     })
 }
@@ -145,6 +155,8 @@ fn bind_members(entries: &[Entry], names: &mut Vec<Name>) {
 struct Resolver<'a> {
     properties: HashSet<&'a str>,
     methods: HashSet<&'a str>,
+    /// The lambda bodies that changed, before and after.
+    lambdas: std::cell::RefCell<Vec<(Arc<Expr>, Arc<Expr>)>>,
 }
 
 impl Resolver<'_> {
@@ -256,6 +268,11 @@ impl Resolver<'_> {
     }
 
     fn expr(&self, expr: &Expr, at: &Position) -> Option<Expr> {
+        if crate::stack::exhausted() {
+            // Evaluating the expression reports the limit.
+            crate::stack::limit_hit();
+            return None;
+        }
         let on_this = |name: &str| Expr::Field(Box::new(Expr::Ident("this".into())), name.into());
         match expr {
             Expr::Ident(name) => {
@@ -325,7 +342,12 @@ impl Resolver<'_> {
                 .map(|(value, body)| Expr::Let(name.clone(), Box::new(value), Box::new(body))),
             Expr::Lambda(params, body) => self
                 .expr(body, &at.binding(params.iter().map(String::as_str)))
-                .map(|body| Expr::Lambda(params.clone(), Arc::new(body))),
+                .map(|resolved| {
+                    let resolved = Arc::new(resolved);
+                    let changed = (Arc::clone(body), Arc::clone(&resolved));
+                    self.lambdas.borrow_mut().push(changed);
+                    Expr::Lambda(params.clone(), resolved)
+                }),
             Expr::Is(value, ty) => self.boxed(value, at).map(|v| Expr::Is(v, ty.clone())),
             Expr::As(value, ty) => self.boxed(value, at).map(|v| Expr::As(v, ty.clone())),
             Expr::Checked(value, ty) => self.boxed(value, at).map(|v| Expr::Checked(v, ty.clone())),
