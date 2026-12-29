@@ -29,13 +29,21 @@ pub(super) fn is_member_failure(error: &Error) -> bool {
 /// is read. A name or property that was not found may be declared by
 /// the time the body around it is evaluated again, so it propagates.
 pub(super) fn is_deferrable_member_failure(message: &str) -> bool {
-    is_member_failure(&Error::Eval(message.to_string())) && !message.starts_with("Cannot find ")
+    is_member_failure(&Error::eval(message)) && !message.starts_with("Cannot find ")
+}
+
+/// An expression that raises `failure`, where it was first raised.
+pub(super) fn throw_failure(failure: &EvalError) -> Expr {
+    Expr::Throw(ExprBox::at(
+        Expr::String(failure.message().into()),
+        failure.location().into(),
+    ))
 }
 
 /// The members of `value` that a read of the whole collection raises, as the
 /// first failed one.
-fn failed_member(value: &Value) -> Option<&Arc<str>> {
-    fn failed(member: &Value) -> Option<&Arc<str>> {
+fn failed_member(value: &Value) -> Option<&EvalError> {
+    fn failed(member: &Value) -> Option<&EvalError> {
         match member {
             Value::Failed(message) => Some(message),
             _ => None,
@@ -62,10 +70,10 @@ impl Evaluator {
             Err(Error::Eval(message)) if is_member_failure(&Error::Eval(message.clone())) => {
                 if is_unresolved_name(&message) {
                     self.unresolved_deferred += 1;
-                    self.last_unresolved = message.clone();
+                    self.last_unresolved = message.to_string();
                 }
                 self.failed_seen = true;
-                Ok(Value::Failed(message.into()))
+                Ok(Value::Failed(message))
             }
             other => other,
         }
@@ -77,7 +85,7 @@ impl Evaluator {
         if self.failed_seen
             && let Some(message) = failed_member(value).or_else(|| failed_in_dynamic(value))
         {
-            return Err(Error::Eval(message.to_string()));
+            return Err(Error::eval(message.clone()));
         }
         Ok(())
     }
@@ -89,7 +97,7 @@ impl Evaluator {
             && matches!(method, "toList" | "toMap")
             && let Some(message) = failed_in_dynamic(value)
         {
-            return Err(Error::Eval(message.to_string()));
+            return Err(Error::eval(message.clone()));
         }
         Ok(())
     }
@@ -134,7 +142,7 @@ impl Evaluator {
             return Ok(());
         }
         match failed_member(value) {
-            Some(message) => Err(Error::Eval(message.to_string())),
+            Some(message) => Err(Error::eval(message.clone())),
             None => Ok(()),
         }
     }
@@ -143,7 +151,7 @@ impl Evaluator {
 /// The first failed member or element of a `Dynamic`, or of an object whose
 /// body is not yet known to make one. A class instance keeps its failed
 /// properties beside the map.
-fn failed_in_dynamic(value: &Value) -> Option<&Arc<str>> {
+fn failed_in_dynamic(value: &Value) -> Option<&EvalError> {
     let Value::Object(map, Some(source)) = value else {
         return None;
     };
@@ -308,7 +316,7 @@ fn is_untyped_dynamic(source: Option<&ObjectSource>) -> bool {
 /// The first failed member anywhere inside `value`. A collection met again
 /// through another path is not walked twice. The walk keeps its own stack, so
 /// it reaches a failure however deeply it is nested.
-fn deep_failed(value: &Value) -> Option<&str> {
+fn deep_failed(value: &Value) -> Option<&EvalError> {
     let mut seen = HashSet::default();
     let mut pending = vec![value];
     while let Some(value) = pending.pop() {
@@ -368,7 +376,7 @@ impl Evaluator {
             _ => None,
         };
         match member {
-            Some(Value::Failed(message)) => Err(Error::Eval(message.to_string())),
+            Some(Value::Failed(message)) => Err(Error::eval(message.clone())),
             _ => Ok(()),
         }
     }
@@ -464,9 +472,29 @@ impl Evaluator {
             return Ok(());
         }
         match deep_failed(value) {
-            Some(message) => Err(Error::Eval(message.to_string())),
+            Some(message) => Err(Error::eval(message.clone())),
             None => Ok(()),
         }
+    }
+
+    /// [`coerce_lazy`](Self::coerce_lazy) for a value written or declared at
+    /// `location`, which the members that fail the check are said to be at.
+    /// Without one they are at the call or property being evaluated.
+    pub(super) fn coerce_lazy_at(
+        &mut self,
+        val: Value,
+        ty: &crate::parser::TypeExpr,
+        scope: &Scope,
+        depth: usize,
+        location: Option<&crate::error::SourceLocation>,
+    ) -> Result<Value> {
+        if location.is_none() {
+            return self.coerce_lazy(val, ty, scope, depth);
+        }
+        let outer = std::mem::replace(&mut self.checked_at, location.into());
+        let result = self.coerce_lazy(val, ty, scope, depth);
+        self.checked_at = outer;
+        result
     }
 
     /// Check `val` against `ty` the way pkl does: the members of a `Listing`
@@ -582,7 +610,8 @@ impl Evaluator {
                         let failure = match result {
                             Ok(()) => continue,
                             Err(error) if lazy_members => {
-                                match self.defer_member_error(Err(error))? {
+                                let error = Err(error).located(self.checked_at.location());
+                                match self.defer_member_error(error)? {
                                     failed @ Value::Failed(_) => failed,
                                     _ => continue,
                                 }
@@ -607,7 +636,9 @@ impl Evaluator {
                         coerced.push(item.clone());
                         continue;
                     }
-                    let result = self.coerce_lazy(item.clone(), &element_ty, scope, depth);
+                    let result = self
+                        .coerce_lazy(item.clone(), &element_ty, scope, depth)
+                        .located(self.checked_at.location());
                     coerced.push(if lazy_members {
                         self.defer_member_error(result)?
                     } else {
@@ -667,9 +698,8 @@ impl Evaluator {
                         match self.check_declared_value(slot, value_ty, scope, depth) {
                             Ok(()) => {}
                             Err(error) if lazy_members => {
-                                if let failed @ Value::Failed(_) =
-                                    self.defer_member_error(Err(error))?
-                                {
+                                let error = Err(error).located(self.checked_at.location());
+                                if let failed @ Value::Failed(_) = self.defer_member_error(error)? {
                                     failures.push((stored_key.clone(), failed));
                                 }
                             }
@@ -677,7 +707,9 @@ impl Evaluator {
                         }
                         continue;
                     }
-                    let result = self.coerce_lazy(slot.clone(), value_ty, scope, depth);
+                    let result = self
+                        .coerce_lazy(slot.clone(), value_ty, scope, depth)
+                        .located(self.checked_at.location());
                     let value = if lazy_members {
                         self.defer_member_error(result)?
                     } else {

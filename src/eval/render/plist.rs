@@ -33,7 +33,7 @@ impl<'a> PList<'a> {
             if !(kind.is_object()
                 || matches!(kind, Kind::Listing | Kind::RenderDirective | Kind::Function))
             {
-                return Err(Error::Eval(format!(
+                return Err(Error::eval(format!(
                     "The top-level value of an XML property list must have type `Typed`, `Dynamic`, `Listing`, `Mapping`, `List`, `Set`, or `Map`, but got type `{}`.\nValue: {}",
                     kind.pkl_class(&converted),
                     display_value(&converted)
@@ -146,7 +146,7 @@ impl<'a> StringRenderer<'a> for PList<'a> {
 
     fn visit_other(&mut self, value: &Value, kind: Kind) -> Result<()> {
         match kind {
-            Kind::Duration | Kind::DataSize | Kind::Regex => Err(Error::Eval(format!(
+            Kind::Duration | Kind::DataSize | Kind::Regex => Err(Error::eval(format!(
                 "Cannot render value of type `{}` as {NAME}.\nValue: {}",
                 kind.pkl_class(value),
                 display_value(value)

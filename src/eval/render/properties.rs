@@ -30,7 +30,7 @@ impl<'a> Properties<'a> {
         let is_object = kind.is_object() || kind == Kind::RenderDirective;
         if document {
             if !is_object {
-                return Err(Error::Eval(format!(
+                return Err(Error::eval(format!(
                     "The top-level value of a Java properties file must have type `Typed`, `Dynamic`, `Mapping`, or `Map`, but got type `{}`.\nValue: {}",
                     kind.pkl_class(&converted),
                     super::display_value(&converted)

@@ -200,7 +200,7 @@ fn reference_source(value: &Value) -> Option<&Arc<ObjectSource>> {
 }
 
 fn error(message: impl Into<String>) -> Error {
-    Error::Eval(message.into())
+    Error::eval(message.into())
 }
 
 fn access(property: Option<&str>, key: Option<Value>) -> Value {

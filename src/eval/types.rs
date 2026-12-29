@@ -66,7 +66,7 @@ pub(super) fn capture_method_result_types(expr: &mut Expr, scope: &Scope) {
         Expr::InferredNew(ty, entries) => {
             *expr = match inferred_new_type(ty, scope, 0) {
                 Ok((name, params)) => Expr::New(Some(name), std::mem::take(entries), params),
-                Err(error) => Expr::Throw(Box::new(Expr::String(error.to_string().into()))),
+                Err(error) => Expr::Throw(ExprBox::new(Expr::String(error.to_string().into()))),
             };
         }
         Expr::If(_, then_expr, else_expr) => {
@@ -138,7 +138,8 @@ impl AliasResolver<'_> {
             | Expr::ReadGlob(value, _) => self.expr(value, shadowed),
             Expr::Lambda(_, value) => {
                 if let Some((_, message)) = self.deferred.get(&(Arc::as_ptr(value) as usize)) {
-                    *value = Arc::new(Expr::Throw(Box::new(Expr::String(Arc::clone(message)))));
+                    let raise = Expr::String(Arc::clone(message));
+                    *value = Arc::new(Expr::Throw(ExprBox::at(raise, value.location().into())));
                 } else {
                     self.expr(Arc::make_mut(value), shadowed)
                 }
@@ -392,14 +393,12 @@ impl AliasResolver<'_> {
                             || inner_form == BaseForm::NullableQuoted
                             || (inner_form == BaseForm::Text && target.ends_with('?')) =>
                     {
-                        let outer = std::mem::replace(constraint.as_mut(), Expr::Null);
-                        (target, Expr::Binop(BinOp::And, inner, Box::new(outer)))
+                        let outer = std::mem::replace(&mut **constraint, Expr::Null);
+                        (target, Expr::Binop(BinOp::And, inner, ExprBox::new(outer)))
                     }
                     TypeExpr::Constrained(..) => return,
                     resolved => match runtime_base_name(&resolved) {
-                        Some(target) => {
-                            (target, std::mem::replace(constraint.as_mut(), Expr::Null))
-                        }
+                        Some(target) => (target, std::mem::replace(&mut **constraint, Expr::Null)),
                         None => return,
                     },
                 };
@@ -779,11 +778,16 @@ fn is_nullable_default_seen(
 /// nullable and built-in collection defaults remain non-fallible, while a
 /// poisoned user class (including through an alias) reports its original
 /// error when the property is actually evaluated.
-pub(super) fn type_default_error(ty: &crate::parser::TypeExpr, scope: &Scope) -> Option<String> {
+pub(super) fn type_default_error(ty: &crate::parser::TypeExpr, scope: &Scope) -> Option<EvalError> {
     // `raw` is a name as the parser read it, which can hold a `?` or `<` of its
     // own when it was quoted. Other text is a type, whose `?` and type
     // arguments are not part of the name.
-    fn named_error(name: &str, raw: bool, scope: &Scope, seen: &mut Vec<String>) -> Option<String> {
+    fn named_error(
+        name: &str,
+        raw: bool,
+        scope: &Scope,
+        seen: &mut Vec<String>,
+    ) -> Option<EvalError> {
         let mark = seen.len();
         let mut name = name;
         let mut raw = raw;
@@ -809,7 +813,7 @@ pub(super) fn type_default_error(ty: &crate::parser::TypeExpr, scope: &Scope) ->
                 // another alias, not a cycle.
                 break scope
                     .get_type_alias(base)
-                    .map(|_| "Type alias definitions must not be cyclic.".to_string());
+                    .map(|_| "Type alias definitions must not be cyclic.".into());
             }
             seen.push(base.to_string());
             match alias {
@@ -828,7 +832,7 @@ pub(super) fn type_default_error(ty: &crate::parser::TypeExpr, scope: &Scope) ->
         ty: &crate::parser::TypeExpr,
         scope: &Scope,
         seen: &mut Vec<String>,
-    ) -> Option<String> {
+    ) -> Option<EvalError> {
         use crate::parser::TypeExpr;
 
         match ty {
@@ -1124,7 +1128,7 @@ pub(super) fn has_modifier(mods: &[Modifier], target: Modifier) -> bool {
 
 /// The error for assigning or amending an inherited `const` or `fixed`
 /// property without redeclaring that modifier.
-pub(super) fn immutable_member_error(prop: &Property, inherited: &Property) -> Option<String> {
+pub(super) fn immutable_member_error(prop: &Property, inherited: &Property) -> Option<EvalError> {
     if prop.value.is_none() && prop.body.is_none() {
         return None;
     }
@@ -1139,7 +1143,12 @@ pub(super) fn immutable_member_error(prop: &Property, inherited: &Property) -> O
             has_modifier(&inherited.modifiers, modifier.clone())
                 && !has_modifier(&prop.modifiers, modifier.clone())
         })
-        .map(|(_, kind)| format!("Cannot {verb} {kind} property `{}`.", prop.name))
+        .map(|(_, kind)| {
+            let mut error =
+                EvalError::new(format!("Cannot {verb} {kind} property `{}`.", prop.name));
+            error.locate(prop.at.location());
+            error
+        })
 }
 
 pub(super) fn should_render_property_value(prop: &Property, value: &Value) -> bool {
@@ -1335,7 +1344,7 @@ pub(super) fn record_generated_members(
             } else {
                 format!("{:?}", crate::value::display_storage_key(name))
             };
-            return Err(Error::Eval(format!(
+            return Err(Error::eval(format!(
                 "Duplicate definition of member `{name}`."
             )));
         }
@@ -1346,11 +1355,11 @@ pub(super) fn record_generated_members(
 pub(super) fn require_str_arg<'a>(args: &'a [Value], idx: usize, method: &str) -> Result<&'a str> {
     match args.get(idx) {
         Some(Value::String(s)) => Ok(&**s),
-        Some(other) => Err(Error::Eval(format!(
+        Some(other) => Err(Error::eval(format!(
             "{method}() requires a String argument, got {}",
             value_type_name(other)
         ))),
-        None => Err(Error::Eval(format!(
+        None => Err(Error::eval(format!(
             "{method}() requires {} argument(s)",
             idx + 1
         ))),
@@ -1863,7 +1872,7 @@ pub(super) fn expect_bool(v: &Value) -> Result<bool> {
         Value::Null => Err(Error::Eval(
             "Expected value of type `Boolean`, but got `null`.".into(),
         )),
-        _ => Err(Error::Eval(format!(
+        _ => Err(Error::eval(format!(
             "Expected value of type `Boolean`, but got type `{}`.\nValue: {}",
             pkl_class_name(v),
             super::render::display_value(v)
@@ -2047,7 +2056,7 @@ pub(super) fn add_values(l: Value, r: Value) -> Result<Value> {
                 ListKind::Set => "Set",
                 _ => "List",
             };
-            Err(Error::Eval(format!(
+            Err(Error::eval(format!(
                 "Operator `+` is not defined for operand types `{}` and `{}`.",
                 name(a.kind()),
                 name(b.kind())
@@ -2068,7 +2077,7 @@ pub(super) fn add_values(l: Value, r: Value) -> Result<Value> {
             Arc::make_mut(&mut a).extend(b.iter().map(|(k, v)| (k.clone(), v.clone())));
             Ok(Value::Object(a, None))
         }
-        (l, r) => Err(Error::Eval(format!("cannot add {l:?} and {r:?}"))),
+        (l, r) => Err(Error::eval(format!("cannot add {l:?} and {r:?}"))),
     }
 }
 
@@ -2083,7 +2092,7 @@ pub(super) fn arithmetic(
         (Value::Float(a), Value::Float(b)) => Ok(Value::Float(ff(a, b)?)),
         (Value::Int(a), Value::Float(b)) => Ok(Value::Float(ff(a as f64, b)?)),
         (Value::Float(a), Value::Int(b)) => Ok(Value::Float(ff(a, b as f64)?)),
-        (l, r) => Err(Error::Eval(format!(
+        (l, r) => Err(Error::eval(format!(
             "arithmetic type mismatch: {l:?} vs {r:?}"
         ))),
     }
@@ -2111,7 +2120,7 @@ pub(super) fn value_cmp(a: &Value, b: &Value) -> Result<std::cmp::Ordering> {
             .partial_cmp(&(*y as f64))
             .unwrap_or(std::cmp::Ordering::Equal)),
         (Value::String(x), Value::String(y)) => Ok(x.cmp(y)),
-        _ => Err(Error::Eval(format!("cannot compare {a:?} and {b:?}"))),
+        _ => Err(Error::eval(format!("cannot compare {a:?} and {b:?}"))),
     }
 }
 
@@ -2960,7 +2969,7 @@ fn typed_member(
     let params = params.iter().map(|param| bind(param)).collect();
     Expr::TemplateLocals(
         crate::parser::LocalBindings(Arc::new(bindings)),
-        Box::new(Expr::New(Some(name), body, params)),
+        ExprBox::new(Expr::New(Some(name), body, params)),
     )
 }
 
@@ -2972,6 +2981,13 @@ pub(super) fn infer_declared_members(
     declaring: &Scope,
 ) -> Option<crate::parser::Body> {
     infer_collection_body(ty, entries, declaring, false, true)
+}
+
+/// The error of reading `prop`, which has no value.
+pub(super) fn undefined_property(prop: &Property) -> EvalError {
+    let mut error = EvalError::new(undefined_property_message(&prop.name));
+    error.locate(prop.at.location());
+    error
 }
 
 /// The error of reading a declared property that never received a value.

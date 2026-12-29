@@ -127,7 +127,7 @@ impl Evaluator {
                     return Err(arity_error(2, args));
                 };
                 if !matches!(operator, Value::Lambda(..)) {
-                    return Err(Error::Eval(format!(
+                    return Err(Error::eval(format!(
                         "Expected value of type `Function3`, but got type `{}`.\nValue: {}",
                         operator.type_name(),
                         display_value(operator)
@@ -136,7 +136,7 @@ impl Evaluator {
                 let mut acc = initial.clone();
                 for (key, value) in map {
                     if let Value::Failed(message) = value {
-                        return Err(Error::Eval(message.to_string()));
+                        return Err(Error::eval(message.clone()));
                     }
                     let key = entry_key(self, key);
                     acc = self.invoke_lambda(operator, &[acc, key, value.clone()], depth)?;
@@ -392,7 +392,7 @@ impl Evaluator {
                     Some(i) => slice[i].clone(),
                     None if name.ends_with("OrNull") => Value::Null,
                     None => {
-                        return Err(Error::Eval(format!(
+                        return Err(Error::eval(format!(
                             "Cannot find matching element in collection.\nCollection: {}",
                             display_value(&this())
                         )));
@@ -413,7 +413,7 @@ impl Evaluator {
                     Some(i) => Value::Int(i as i64),
                     None if name.ends_with("OrNull") => Value::Null,
                     None => {
-                        return Err(Error::Eval(format!(
+                        return Err(Error::eval(format!(
                             "Cannot find element in collection.\nElement   : {}\nCollection: {}",
                             display_value(element),
                             display_value(&this())
@@ -437,7 +437,7 @@ impl Evaluator {
                 };
                 let n = int_arg(n)?;
                 if n < 0 {
-                    return Err(Error::Eval(format!(
+                    return Err(Error::eval(format!(
                         "Expected a positive number, but got `{n}`."
                     )));
                 }
@@ -647,12 +647,12 @@ impl Evaluator {
                     match item {
                         Value::Int(0..=255) => bytes.push(item.clone()),
                         Value::Int(n) => {
-                            return Err(Error::Eval(format!(
+                            return Err(Error::eval(format!(
                                 "Type constraint `isBetween(0, 255)` violated.\nValue: {n}"
                             )));
                         }
                         other => {
-                            return Err(Error::Eval(format!(
+                            return Err(Error::eval(format!(
                                 "Expected value of type `Int`, but got `{}`.",
                                 display_value(other)
                             )));
@@ -762,7 +762,7 @@ fn pair_second(pair: &Value) -> Value {
 fn arity_error(expected: usize, args: &[Value]) -> Error {
     check_arity(args, expected)
         .err()
-        .unwrap_or_else(|| Error::Eval(format!("Expected {expected} function arguments.")))
+        .unwrap_or_else(|| Error::eval(format!("Expected {expected} function arguments.")))
 }
 
 fn int_arg(value: &Value) -> Result<i64> {
@@ -780,7 +780,7 @@ fn lambda_arg(args: &[Value], params: usize) -> Result<&Value> {
     };
     match arg {
         Value::Lambda(..) => Ok(arg),
-        other => Err(Error::Eval(format!(
+        other => Err(Error::eval(format!(
             "Expected value of type `Function{params}`, but got type `{}`.\nValue: {}",
             other.type_name(),
             display_value(other)
@@ -822,14 +822,14 @@ fn or_null(name: &str, error: Result<Value>) -> Result<Option<Value>> {
 }
 
 fn empty_error(collection: &Value) -> Error {
-    Error::Eval(format!(
+    Error::eval(format!(
         "Expected a non-empty collection.\nCollection: {}",
         display_value(collection)
     ))
 }
 
 fn index_error(index: i64, low: i64, high: i64, collection: &Value) -> Error {
-    Error::Eval(format!(
+    Error::eval(format!(
         "Element index `{index}` is out of range `{low}`..`{high}`.\nCollection: {}",
         display_value(collection)
     ))
@@ -968,7 +968,7 @@ fn bytes_property(items: &ListValue, name: &str) -> Option<Result<Value>> {
 fn decode_to_string(items: &ListValue, charset: &Value) -> Result<Value> {
     let charset = super::string::charset_arg(charset)?;
     let bytes = byte_vec(items);
-    let invalid = || Error::Eval(format!("Invalid bytes for charset \"{charset}\"."));
+    let invalid = || Error::eval(format!("Invalid bytes for charset \"{charset}\"."));
     let text = match charset {
         "UTF-8" => String::from_utf8(bytes).map_err(|_| invalid())?,
         "UTF-16" => {

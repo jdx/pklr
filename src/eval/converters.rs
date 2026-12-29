@@ -63,7 +63,7 @@ impl Evaluator {
             if let Entry::DynProperty(key_expr, val_expr) = centry {
                 // Extract the class name from the key expression
                 let class_name = match key_expr {
-                    Expr::Ident(name) => name.clone(),
+                    Expr::Ident(name) => name.to_string(),
                     Expr::Field(_, name) => name.clone(),
                     Expr::String(s) => s.to_string(),
                     _ => continue,
@@ -177,7 +177,7 @@ impl Evaluator {
                                 && let Value::Lambda(params, body, captured) = lambda
                             {
                                 if let Some(message) = self.lambda_guard_error(captured) {
-                                    return Err(Error::Eval(message.to_string()));
+                                    return Err(Error::eval(message.to_string()));
                                 }
                                 let mut call_scope = Scope::for_call(captured);
                                 // Bind the object as the first parameter

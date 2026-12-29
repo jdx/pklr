@@ -78,7 +78,10 @@ impl<'a> Parser<'a> {
         } else {
             Default::default()
         };
-        Ok(Annotation { name, body })
+        Ok(Annotation {
+            name: SourceStr::at(name, self.at(offset)),
+            body,
+        })
     }
 
     pub(super) fn parse_module(&mut self) -> Result<Module> {
@@ -98,11 +101,13 @@ impl<'a> Parser<'a> {
             match self.peek() {
                 TokenKind::KwAmends if amends.is_none() => {
                     self.advance();
-                    amends = Some(self.expect_string_constant()?);
+                    let at = self.here();
+                    amends = Some(SourceStr::at(self.expect_string_constant()?, at));
                 }
                 TokenKind::KwExtends if extends.is_none() => {
                     self.advance();
-                    extends = Some(self.expect_string_constant()?);
+                    let at = self.here();
+                    extends = Some(SourceStr::at(self.expect_string_constant()?, at));
                 }
                 _ => break,
             }
@@ -118,7 +123,7 @@ impl<'a> Parser<'a> {
             module_header = Some(header.clone());
             for modifier in header.modifiers() {
                 annotations.push(Annotation {
-                    name: format!("pklr:module:{modifier:?}"),
+                    name: format!("pklr:module:{modifier:?}").into(),
                     body: Default::default(),
                 });
             }
@@ -134,6 +139,7 @@ impl<'a> Parser<'a> {
                     "Imports cannot have doc comments, annotations or modifiers.",
                 ));
             }
+            let at = self.here();
             let is_glob = matches!(self.peek(), TokenKind::KwImportStar);
             self.advance();
             let uri = self.expect_string_constant()?;
@@ -147,6 +153,7 @@ impl<'a> Parser<'a> {
                 uri,
                 alias,
                 is_glob,
+                at,
             });
         }
 
@@ -220,7 +227,7 @@ impl<'a> Parser<'a> {
             at: module_header.at,
             doc: module_header.doc.clone(),
             annotations: module_header.annotations.clone(),
-            parent: extends.clone().or_else(|| amends.clone()),
+            parent: extends.clone().or_else(|| amends.clone()).map(String::from),
             members: module_members,
             type_parameters: Vec::new(),
             bodyless_methods: std::mem::take(&mut self.bodyless_methods),
@@ -259,7 +266,7 @@ impl<'a> Parser<'a> {
                 let is_local = header.has(Modifier::Local);
                 let entry = self.parse_type_alias(header)?;
                 if let (true, Entry::TypeAlias(name, ..)) = (is_local, &entry) {
-                    self.module_local_type_aliases.insert(name.clone());
+                    self.module_local_type_aliases.insert(name.to_string());
                 }
                 entries.push(entry);
             }
@@ -308,6 +315,7 @@ impl<'a> Parser<'a> {
         }
         let nested = self.declaration_nesting > 0;
         self.advance(); // typealias
+        let name_at = self.here();
         let name = self.expect_ident()?;
         let parameters = if matches!(self.peek(), TokenKind::Lt) {
             self.parse_type_parameters()?
@@ -343,7 +351,7 @@ impl<'a> Parser<'a> {
             signatures: Vec::new(),
             nested,
         });
-        Ok(Entry::TypeAlias(name, ty, generic))
+        Ok(Entry::TypeAlias(SourceStr::at(name, name_at), ty, generic))
     }
 
     /// Parse `<A, out B, in C>`, rejecting duplicate names.
@@ -396,6 +404,7 @@ impl<'a> Parser<'a> {
         }
         let nested = self.declaration_nesting > 0;
         self.advance(); // class
+        let name_at = self.here();
         let name = self.expect_ident()?;
         if matches!(self.peek(), TokenKind::Lt) {
             let offset = self.peek_tok().offset;
@@ -461,7 +470,7 @@ impl<'a> Parser<'a> {
             nested,
         });
         Ok(Entry::ClassDef(
-            name,
+            SourceStr::at(name, name_at),
             header.modifiers(),
             parent,
             body.into(),
@@ -517,7 +526,7 @@ impl<'a> Parser<'a> {
                 if local && as_object_member {
                     return Err(self.local_amend_error());
                 }
-                self.parse_property_bodies(&name)?
+                self.parse_property_bodies(&name, self.at(name_offset))?
             }
             _ => {
                 if type_ann.is_none() {
@@ -558,6 +567,7 @@ impl<'a> Parser<'a> {
             value,
             body: body.map(Into::into),
             is_method: false,
+            at: self.at(name_offset),
         })))
     }
 
@@ -575,9 +585,13 @@ impl<'a> Parser<'a> {
     pub(super) fn parse_property_bodies(
         &mut self,
         name: &str,
+        at: At,
     ) -> Result<(Option<Expr>, Option<Vec<Entry>>)> {
-        let super_value = Expr::Field(Box::new(Expr::Ident("super".into())), name.to_string());
-        match self.parse_body_list()? {
+        let super_value = Expr::Field(
+            ExprBox::at(Expr::Ident("super".into()), at.clone()),
+            name.to_string(),
+        );
+        match self.parse_body_list(at)? {
             BodyList::Plain(entries) => Ok((None, Some(entries))),
             BodyList::Amended(f) => Ok((Some(f(super_value)), None)),
         }
@@ -585,8 +599,8 @@ impl<'a> Parser<'a> {
 
     /// Parse one or more object bodies following a member. Several plain
     /// bodies amend in turn, which for a member is the same as one body
-    /// holding all their members.
-    pub(super) fn parse_body_list(&mut self) -> Result<BodyList> {
+    /// holding all their members. `at` is where the member is written.
+    pub(super) fn parse_body_list(&mut self, at: At) -> Result<BodyList> {
         if !matches!(self.peek(), TokenKind::LBrace) {
             return Err(self.unexpected_token2("{", "="));
         }
@@ -620,7 +634,9 @@ impl<'a> Parser<'a> {
             // inherited value falls back to an empty object when nothing is
             // inherited.
             return Ok(BodyList::Amended(Box::new(move |parent| {
-                bodies.into_iter().fold(parent, amend_expr)
+                bodies
+                    .into_iter()
+                    .fold(parent, |parent, body| amend_expr(parent, body, at.clone()))
             })));
         }
         if !redefines && plain {
@@ -629,7 +645,9 @@ impl<'a> Parser<'a> {
             ));
         }
         Ok(BodyList::Amended(Box::new(move |parent| {
-            bodies.into_iter().fold(parent, amend_expr)
+            bodies
+                .into_iter()
+                .fold(parent, |parent, body| amend_expr(parent, body, at.clone()))
         })))
     }
 
@@ -642,6 +660,7 @@ impl<'a> Parser<'a> {
     ) -> Result<Option<Entry>> {
         self.check_modifiers(&header, kind)?;
         self.advance(); // function
+        let name_at = self.here();
         let name = self.expect_ident()?;
         if matches!(self.peek(), TokenKind::Lt) {
             let offset = self.peek_tok().offset;
@@ -678,11 +697,12 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
         self.advance(); // =
+        let body_at = self.here();
         let mut body = self.parse_expr()?;
         if let Some(return_type) = &return_type {
             infer_method_return_new(&mut body, return_type);
         }
-        let body = check_signature(&params, return_type.as_ref(), body);
+        let body = check_signature(&params, return_type.as_ref(), body, body_at);
         let params: Vec<String> = params.into_iter().map(|(name, _)| name).collect();
         Ok(Some(Entry::Property(std::sync::Arc::new(Property {
             name: crate::parser::declare_method(&name).into(),
@@ -693,6 +713,7 @@ impl<'a> Parser<'a> {
             annotations: header.annotations.clone(),
             doc: header.doc.clone(),
             is_method: true,
+            at: name_at,
         }))))
     }
 

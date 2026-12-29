@@ -219,7 +219,7 @@ pub(super) fn apply_mapping_entry_template(
                 .collect::<Vec<_>>()
                 .join(" | "),
         };
-        return Err(Error::Eval(format!(
+        return Err(Error::eval(format!(
             "Expected value of type `{shown}`, but got type `{}`.",
             object_class_name(Some(value_src), None)
         )));
@@ -309,7 +309,7 @@ pub(super) fn apply_mapping_entry_template(
                 },
             })
             .collect::<Vec<_>>();
-        return Err(Error::Eval(format!(
+        return Err(Error::eval(format!(
             "Expected value of type `{}`, but got type `{}`.",
             shown.join(" | "),
             object_class_name(Some(value_src), None)
@@ -845,15 +845,17 @@ pub(super) fn validate_new_object_body(
                 if !has_modifier(&prop.modifiers, Modifier::Local)
                     && !base_names.contains(&prop.name) =>
             {
-                return Err(Error::Eval(format!(
+                return Err(Error::eval(format!(
                     "cannot add property '{}' to non-open class {type_name}",
                     prop.name
-                )));
+                )))
+                .located(entry.location());
             }
             Entry::DynProperty(Expr::String(key), _) if !base_names.contains(&**key) => {
-                return Err(Error::Eval(format!(
+                return Err(Error::eval(format!(
                     "cannot add property '{key}' to non-open class {type_name}"
-                )));
+                )))
+                .located(entry.location());
             }
             _ => {}
         }
@@ -1203,7 +1205,7 @@ impl Evaluator {
                             Some(Value::String(s)) => format!("{s:?}"),
                             Some(key) => value_to_display(key),
                         };
-                        return Err(Error::Eval(format!(
+                        return Err(Error::eval(format!(
                             "Duplicate definition of member `{key}`."
                         )));
                     }
@@ -1282,8 +1284,8 @@ impl Evaluator {
                         crate::parser::rewrite_untyped_result_new(&mut amended, &mut |entries| {
                             Expr::Binop(
                                 BinOp::Add,
-                                Box::new(Expr::Ident("#parent:value".into())),
-                                Box::new(Expr::ObjectBody(entries)),
+                                ExprBox::new(Expr::Ident("#parent:value".into())),
+                                ExprBox::new(Expr::ObjectBody(entries)),
                             )
                         });
                         let mut amend_scope = entry_scope.child();
@@ -1381,7 +1383,7 @@ impl Evaluator {
                             .first()
                             .map(String::as_str)
                             .unwrap_or("Mapping value");
-                        return Err(Error::Eval(format!(
+                        return Err(Error::eval(format!(
                             "Object of type `{value_type}` cannot have an element."
                         )));
                     }
@@ -1635,7 +1637,7 @@ impl Evaluator {
                     if let Value::Object(m, _) = val {
                         for (key, value) in m.iter() {
                             if !insert_mapping_key(defined_keys, key) {
-                                return Err(Error::Eval(format!(
+                                return Err(Error::eval(format!(
                                     "Cannot spread object because the enclosing object already has a declaration of entry key `{:?}`.",
                                     crate::value::display_storage_key(key)
                                 )));
@@ -1654,7 +1656,7 @@ impl Evaluator {
                         &entry_scope.header_for(&fgen.collection),
                         depth + 1,
                     )?;
-                    for (k, v) in collection_to_items(collection)? {
+                    for (k, v) in collection_to_items(collection).located(fgen.at.location())? {
                         let mut iter_scope = entry_scope.child();
                         iter_scope.set(&fgen.val_var, v.clone());
                         if let Some(kv) = &fgen.key_var {
@@ -1741,7 +1743,7 @@ impl Evaluator {
                        defined_keys: &mut HashSet<Arc<str>>|
          -> Result<Option<Replaced>> {
             let before = (map.clone(), defined_keys.clone());
-            let missed = match eval_entry(ev, entry, map, defined_keys) {
+            let missed = match eval_entry(ev, entry, map, defined_keys).located(entry.location()) {
                 Err(Error::Eval(message)) if super::entries::missing_key(&message).is_some() => {
                     Some(message)
                 }
@@ -1753,9 +1755,9 @@ impl Evaluator {
                         Value::Failed(message)
                             if super::entries::missing_key(message).is_some()
                                 && !matches!(before.0.get(key), Some(Value::Failed(old))
-                                    if Arc::ptr_eq(old, message)) =>
+                                    if old.is(message)) =>
                         {
-                            Some(message.to_string())
+                            Some(message.clone())
                         }
                         _ => None,
                     })
@@ -1766,7 +1768,6 @@ impl Evaluator {
             };
             let written: Vec<_> = defined_keys.difference(&before.1).cloned().collect();
             (*map, *defined_keys) = before;
-            let message: Arc<str> = message.into();
             let replaced: Replaced = written
                 .into_iter()
                 .map(|key| {
@@ -1802,7 +1803,7 @@ impl Evaluator {
                 && (index + 1 < entries.len() || !waiting.is_empty())
                 && entry_reads_late(entry, &late);
             if !may_wait {
-                eval_entry(self, entry, map, defined_keys)?;
+                eval_entry(self, entry, map, defined_keys).located(entry.location())?;
             } else if let Some(replaced) = attempt(self, entry, map, defined_keys)? {
                 waiting.push((entry, map.len(), replaced));
             }
@@ -1829,7 +1830,7 @@ impl Evaluator {
                 let start = position - held;
                 let before = map.len();
                 if !retrying {
-                    eval_entry(self, entry, map, defined_keys)?;
+                    eval_entry(self, entry, map, defined_keys).located(entry.location())?;
                 } else if let Some(replaced) = attempt(self, entry, map, defined_keys)? {
                     let again = map.len() - before;
                     for offset in 0..again {
@@ -1959,7 +1960,7 @@ fn entry_reads_late(entry: &Entry, late: &LateLocals<'_>) -> bool {
 }
 
 /// A late local's value, or the error reading it raises.
-type LateValue = (Name, std::result::Result<Value, String>);
+type LateValue = (Name, std::result::Result<Value, EvalError>);
 
 fn bind_late(scope: &mut Scope, (name, value): &LateValue) {
     match value {

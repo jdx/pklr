@@ -170,7 +170,7 @@ pub trait EvalCapabilities: Send + Sync {
     fn glob(&mut self, base: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
         match self.glob_access() {
             Some(access) => expand_glob_with(base, pattern, access),
-            None => Err(crate::Error::Eval(format!(
+            None => Err(crate::Error::eval(format!(
                 "Cannot expand glob pattern `{pattern}` because these capabilities provide no glob access."
             ))),
         }
@@ -322,7 +322,7 @@ fn lock_budget(remaining: &Mutex<u64>) -> std::sync::MutexGuard<'_, u64> {
 /// The error for a URL a batch fetch skipped or dropped because its budget
 /// was spent.
 fn budget_spent(url: &str) -> crate::Error {
-    crate::Error::Eval(format!("fetch budget spent before {url}"))
+    crate::Error::eval(format!("fetch budget spent before {url}"))
 }
 
 /// The native host IO: the standard library for files and environment
@@ -402,7 +402,7 @@ impl LazyClient {
             .client
             .get_or_init(|| (self.inner.factory)())
             .as_ref()
-            .map_err(|error| crate::Error::Eval(format!("failed to build HTTP client: {error}")))
+            .map_err(|error| crate::Error::eval(format!("failed to build HTTP client: {error}")))
     }
 }
 
@@ -594,7 +594,7 @@ impl EvalCapabilities for NativeCapabilities {
             Some(HttpBackend::Ureq(agent)) => fetch_parallel(urls, budget, |url| {
                 let body = ureq_fetch_within(agent, url, budget)?;
                 String::from_utf8(body).map_err(|error| {
-                    crate::Error::Eval(format!("HTTP read failed for {url}: {error}"))
+                    crate::Error::eval(format!("HTTP read failed for {url}: {error}"))
                 })
             }),
             // A batch that sends no request must not build the client.
@@ -660,7 +660,7 @@ impl EvalCapabilities for NativeCapabilities {
 fn repeat_error<T>(urls: &[String], error: &crate::Error) -> Vec<Result<T>> {
     let message = match error {
         crate::Error::Eval(message) => message.clone(),
-        other => other.to_string(),
+        other => other.to_string().into(),
     };
     urls.iter()
         .map(|_| Err(crate::Error::Eval(message.clone())))
@@ -742,7 +742,7 @@ fn ureq_fetch_text(agent: &ureq::Agent, url: &str) -> Result<String> {
         .limit(HTTP_BODY_LIMIT)
         .lossy_utf8(false)
         .read_to_string()
-        .map_err(|error| crate::Error::Eval(format!("HTTP read failed for {url}: {error}")))
+        .map_err(|error| crate::Error::eval(format!("HTTP read failed for {url}: {error}")))
 }
 
 #[cfg(feature = "http")]
@@ -756,7 +756,7 @@ fn ureq_fetch_bytes(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>> {
         .with_config()
         .limit(HTTP_BODY_LIMIT)
         .read_to_vec()
-        .map_err(|error| crate::Error::Eval(format!("HTTP read failed for {url}: {error}")))
+        .map_err(|error| crate::Error::eval(format!("HTTP read failed for {url}: {error}")))
 }
 
 /// Read `url`'s body, taking each chunk from `budget` as it arrives and
@@ -781,7 +781,7 @@ fn ureq_fetch_within(agent: &ureq::Agent, url: &str, budget: &FetchBudget) -> Re
     loop {
         let read = reader
             .read(&mut chunk)
-            .map_err(|error| crate::Error::Eval(format!("HTTP read failed for {url}: {error}")))?;
+            .map_err(|error| crate::Error::eval(format!("HTTP read failed for {url}: {error}")))?;
         if read == 0 {
             return Ok(body);
         }
@@ -804,7 +804,7 @@ fn http_error(url: &str, error: ureq::Error) -> crate::Error {
     if matches!(error, ureq::Error::StatusCode(404)) {
         crate::Error::ImportNotFound(url.to_string())
     } else {
-        crate::Error::Eval(format!("HTTP fetch failed for {url}: {error}"))
+        crate::Error::eval(format!("HTTP fetch failed for {url}: {error}"))
     }
 }
 
@@ -824,7 +824,7 @@ mod reqwest_backend {
     ) -> Vec<Result<String>> {
         fetch_many(client, urls, budget, |body, url| {
             String::from_utf8(body)
-                .map_err(|error| crate::Error::Eval(format!("HTTP read failed for {url}: {error}")))
+                .map_err(|error| crate::Error::eval(format!("HTTP read failed for {url}: {error}")))
         })
     }
 
@@ -903,13 +903,13 @@ mod reqwest_backend {
             .get(url)
             .send()
             .await
-            .map_err(|error| crate::Error::Eval(format!("HTTP fetch failed for {url}: {error}")))?
+            .map_err(|error| crate::Error::eval(format!("HTTP fetch failed for {url}: {error}")))?
             .error_for_status()
             .map_err(|error| {
                 if error.status() == Some(reqwest::StatusCode::NOT_FOUND) {
                     crate::Error::ImportNotFound(url.to_string())
                 } else {
-                    crate::Error::Eval(format!("HTTP error for {url}: {error}"))
+                    crate::Error::eval(format!("HTTP error for {url}: {error}"))
                 }
             })?;
         // Take each chunk from the budget as it arrives, and give up as
@@ -918,10 +918,10 @@ mod reqwest_backend {
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|error| crate::Error::Eval(format!("HTTP read failed for {url}: {error}")))?
+            .map_err(|error| crate::Error::eval(format!("HTTP read failed for {url}: {error}")))?
         {
             if (body.len() + chunk.len()) as u64 > HTTP_BODY_LIMIT {
-                return Err(crate::Error::Eval(format!(
+                return Err(crate::Error::eval(format!(
                     "HTTP read failed for {url}: body is too large"
                 )));
             }
@@ -989,14 +989,14 @@ fn unique_temp_dir(prefix: &str) -> Result<PathBuf> {
             Ok(()) => return Ok(dir),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
-                return Err(crate::Error::Eval(format!(
+                return Err(crate::Error::eval(format!(
                     "mkdir failed for {}: {error}",
                     dir.display()
                 )));
             }
         }
     }
-    Err(crate::Error::Eval(format!(
+    Err(crate::Error::eval(format!(
         "mkdir failed for {}: unable to create a unique directory",
         base.join(prefix).display()
     )))
@@ -1005,10 +1005,10 @@ fn unique_temp_dir(prefix: &str) -> Result<PathBuf> {
 #[cfg(feature = "package-zip")]
 fn extract_zip_sync(bytes: Vec<u8>, destination: &Path) -> Result<()> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
-        .map_err(|error| crate::Error::Eval(format!("zip error: {error}")))?;
+        .map_err(|error| crate::Error::eval(format!("zip error: {error}")))?;
     archive
         .extract(destination)
-        .map_err(|error| crate::Error::Eval(format!("zip extract error: {error}")))?;
+        .map_err(|error| crate::Error::eval(format!("zip extract error: {error}")))?;
     Ok(())
 }
 

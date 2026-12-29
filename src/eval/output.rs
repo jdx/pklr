@@ -12,7 +12,7 @@ use super::{
     Evaluator, MODULE_OUTPUT_TEXT_CONTEXT, Scope, SourceScope, entries_mention,
     property_reference_names, seed_builtins, type_reference_names,
 };
-use crate::error::{Error, Result};
+use crate::error::{Error, LocateError, Result};
 use crate::lexer;
 use crate::parser::{Entry, Expr, Modifier, Module, Property, TypeExpr};
 use crate::value::{ListKind, ListValue, ObjectMap, ObjectSource, Value};
@@ -153,7 +153,7 @@ fn lexical_names(module: &Module) -> Vec<String> {
         Entry::Property(prop) if prop.modifiers.contains(&Modifier::Local) => {
             Some(prop.name.to_string())
         }
-        Entry::ClassDef(name, ..) | Entry::TypeAlias(name, ..) => Some(name.clone()),
+        Entry::ClassDef(name, ..) | Entry::TypeAlias(name, ..) => Some(name.to_string()),
         _ => None,
     });
     imports.chain(members).collect()
@@ -356,10 +356,14 @@ impl Evaluator {
         };
         let tokens = lexer::lex_named(source, "pkl:base")?;
         let module = self.parse_registered(&tokens, source, "pkl:base")?;
-        let Some((class_mods, body)) = module.body.iter().find_map(|entry| match entry {
-            Entry::ClassDef(class_name, mods, _, body) if class_name == name => Some((mods, body)),
-            _ => None,
-        }) else {
+        let Some((class_name, class_mods, body)) =
+            module.body.iter().find_map(|entry| match entry {
+                Entry::ClassDef(class_name, mods, _, body) if class_name == name => {
+                    Some((class_name, mods, body))
+                }
+                _ => None,
+            })
+        else {
             return Ok(None);
         };
         let mut scope = Scope {
@@ -367,7 +371,7 @@ impl Evaluator {
             ..Scope::default()
         };
         seed_builtins(&mut scope);
-        let template = self.eval_class_def(name, class_mods, None, body, &scope, 0)?;
+        let template = self.eval_class_def(class_name, class_mods, None, body, &scope, 0)?;
         self.builtin_classes.insert(name, template.clone());
         Ok(Some(template))
     }
@@ -479,7 +483,7 @@ impl Evaluator {
             return Ok(None);
         };
         let [value] = args else {
-            return Err(Error::Eval(format!(
+            return Err(Error::eval(format!(
                 "{method}() expects 1 argument, got {}",
                 args.len()
             )));
@@ -500,7 +504,7 @@ impl Evaluator {
                     "Expected a `String` or `Resource` to parse.".into(),
                 )),
             },
-            _ => Err(Error::Eval(format!(
+            _ => Err(Error::eval(format!(
                 "parse() expects 1 argument of type `String` or `Resource`, got {}",
                 args.len()
             ))),
@@ -625,7 +629,9 @@ impl Evaluator {
                     Value::Null => {
                         return Err(Error::Eval(
                             "Expected value of type `ModuleOutput`, but got `null`.".into(),
-                        ));
+                        ))
+                        .located(expr.location())
+                        .located(prop.at.location());
                     }
                     Value::Object(_, Some(source)) => source.type_name.as_deref(),
                     Value::Object(_, None) => None,
@@ -635,10 +641,12 @@ impl Evaluator {
                 let is_output = |name: Option<&str>| name.is_none_or(|n| n == "ModuleOutput");
                 if !is_output(declared) || !is_output(actual) {
                     let got = actual.or(declared).unwrap_or("Dynamic");
-                    return Err(Error::Eval(format!(
+                    return Err(Error::eval(format!(
                         "Expected `output` of module `file://{}` to be of type `ModuleOutput`, but got type `{got}`.",
                         path.display()
-                    )));
+                    )))
+                    .located(expr.location())
+                    .located(prop.at.location());
                 }
                 output = value;
                 output_value_is_explicit = output_has_explicit_value(&output);
@@ -892,7 +900,10 @@ impl Evaluator {
     /// so only the failures it leaves are reported. A path converter cannot be
     /// matched here and leaves the check to the render.
     #[cfg(feature = "native-io")]
-    pub(super) fn unconverted_module_failure(&self, members: &ObjectMap) -> Option<String> {
+    pub(super) fn unconverted_module_failure(
+        &self,
+        members: &ObjectMap,
+    ) -> Option<crate::error::EvalError> {
         let (_, renderer) = self.output_renderer(RendererKind::Json);
         let converters = renderer_converters(&renderer).ok()?;
         if converters.has_paths() {
@@ -901,15 +912,18 @@ impl Evaluator {
         members
             .values()
             .find_map(|value| unconverted_member_failure(value, None, &converters))
-            .map(str::to_string)
+            .cloned()
     }
 
     #[cfg(not(feature = "native-io"))]
-    pub(super) fn unconverted_module_failure(&self, members: &ObjectMap) -> Option<String> {
+    pub(super) fn unconverted_module_failure(
+        &self,
+        members: &ObjectMap,
+    ) -> Option<crate::error::EvalError> {
         members
             .values()
             .find_map(super::members::rendered_member_failure)
-            .map(str::to_string)
+            .cloned()
     }
 
     /// Apply the module output renderer's converters to a value tree.
@@ -937,7 +951,7 @@ impl Evaluator {
     /// The failed member of `module` when the module itself is rendered. The
     /// output built for it does not carry the module's failed members.
     #[cfg(feature = "native-io")]
-    fn implicit_module_failure(&self, module: &Value) -> Option<String> {
+    fn implicit_module_failure(&self, module: &Value) -> Option<crate::error::EvalError> {
         if self.output_sets_value {
             return None;
         }
@@ -987,7 +1001,7 @@ impl Evaluator {
             // the caller's stack to free; failing here frees it on this one.
             if crate::stack::on_large_stack() && json_depth(&json) > crate::stack::MAX_RESULT_DEPTH
             {
-                return Err(Error::Eval(format!(
+                return Err(Error::eval(format!(
                     "the result is nested more than {} levels deep",
                     crate::stack::MAX_RESULT_DEPTH
                 )));
@@ -1005,7 +1019,7 @@ impl Evaluator {
         let (value, top_kind) = self.output_value(module);
         let (kind, renderer) = self.output_renderer(RendererKind::Json);
         let converters = renderer_converters(&renderer)?;
-        check_failed_members(&value, top_kind, &converters, module_failure.as_deref())?;
+        check_failed_members(&value, top_kind, &converters, module_failure.as_ref())?;
         // As `pkl eval -f json`: null properties and mapping entries are
         // omitted unless the evaluated renderer sets `omitNullProperties`
         // to false.
@@ -1042,7 +1056,7 @@ impl Evaluator {
         match self.output_member("text") {
             Some(Value::String(text)) => return Ok(text.to_string()),
             Some(other) => {
-                return Err(Error::Eval(format!(
+                return Err(Error::eval(format!(
                     "Expected value of type `String` for `output.text`, but got type `{}`.",
                     super::value_type_name(other)
                 )));
@@ -1057,7 +1071,7 @@ impl Evaluator {
             &value,
             top_kind,
             &renderer_converters(&renderer)?,
-            module_failure.as_deref(),
+            module_failure.as_ref(),
         )?;
         let settings = Settings::read(kind, &renderer)?;
         settings.render(&value, true, top_kind, &mut Invoker(self, 0))
@@ -1075,7 +1089,7 @@ fn check_failed_members(
     value: &Value,
     top_kind: Option<Kind>,
     converters: &render::Converters,
-    module_failure: Option<&str>,
+    module_failure: Option<&crate::error::EvalError>,
 ) -> Result<()> {
     if converters.has_paths() {
         return Ok(());
@@ -1087,7 +1101,7 @@ fn check_failed_members(
     let failure =
         module_failure.or_else(|| unconverted_member_failure(value, Some(kind), converters));
     match failure {
-        Some(message) => Err(Error::Eval(message.to_string())),
+        Some(message) => Err(Error::Eval(message.clone())),
         None => Ok(()),
     }
 }
@@ -1101,7 +1115,7 @@ fn unconverted_member_failure<'a>(
     value: &'a Value,
     kind: Option<Kind>,
     converters: &render::Converters,
-) -> Option<&'a str> {
+) -> Option<&'a crate::error::EvalError> {
     unconverted_member_failure_in(value, kind, converters, &mut Default::default())
 }
 
@@ -1111,7 +1125,7 @@ fn unconverted_member_failure_in<'a>(
     kind: Option<Kind>,
     converters: &render::Converters,
     seen: &mut std::collections::HashSet<usize>,
-) -> Option<&'a str> {
+) -> Option<&'a crate::error::EvalError> {
     let kind = kind.unwrap_or_else(|| render::kind_of(value));
     if converters.find(value, kind, &[]).is_some() {
         return None;
@@ -1126,7 +1140,7 @@ fn unconverted_member_failure_in<'a>(
                 .and_then(|source| source.poisoned_members.as_ref())
                 .and_then(|members| members.values().find(|member| member.rendered))
             {
-                return Some(member.message.as_str());
+                return Some(&member.message);
             }
             // A `Dynamic` renders its elements beside its members.
             let elements = source
@@ -1145,7 +1159,7 @@ fn unconverted_member_failure_in<'a>(
                 .iter()
                 .find_map(|value| unconverted_member_failure_in(value, None, converters, seen))
         }
-        Value::Failed(message) => Some(&**message),
+        Value::Failed(message) => Some(message),
         _ => None,
     }
 }
@@ -1203,7 +1217,7 @@ fn renderer_converters(renderer: &Value) -> Result<Converters> {
 /// `a.b.C` for an identifier or a chain of field accesses.
 fn dotted_name(expr: &Expr) -> Option<String> {
     match expr {
-        Expr::Ident(name) => Some(name.clone()),
+        Expr::Ident(name) => Some(name.to_string()),
         Expr::Field(base, name) => Some(format!("{}.{name}", dotted_name(base)?)),
         _ => None,
     }

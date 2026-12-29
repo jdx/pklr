@@ -602,7 +602,7 @@ impl ExternalReaderProcess {
             let ProcessState::Failed(error) = &*state else {
                 unreachable!("the process was started above")
             };
-            return Err(Error::Eval(error.clone()));
+            return Err(Error::eval(error.clone()));
         };
         let request_id = *next_request_id;
         *next_request_id += 1;
@@ -630,7 +630,7 @@ impl ExternalReaderProcess {
                 let _ = child.kill();
                 let _ = child.wait();
             }
-            Error::Eval(message)
+            Error::eval(message)
         })
     }
 
@@ -731,7 +731,7 @@ impl ExternalModuleReader {
                 }
             })
             .clone()
-            .map_err(Error::Eval)
+            .map_err(Error::eval)
     }
 }
 
@@ -748,9 +748,9 @@ impl ModuleReader for ExternalModuleReader {
         match response {
             Message::ReadModuleResponse {
                 error: Some(error), ..
-            } => Err(Error::Eval(format!("Cannot read module `{uri}`: {error}"))),
+            } => Err(Error::eval(format!("Cannot read module `{uri}`: {error}"))),
             Message::ReadModuleResponse { contents, .. } => Ok(Some(contents.unwrap_or_default())),
-            other => Err(Error::Eval(format!(
+            other => Err(Error::eval(format!(
                 "External reader `{}` answered a module read with {other:?}.",
                 self.process.describe()
             ))),
@@ -803,7 +803,7 @@ impl ExternalResourceReader {
                 }
             })
             .clone()
-            .map_err(Error::Eval)
+            .map_err(Error::eval)
     }
 }
 
@@ -820,13 +820,13 @@ impl ResourceReader for ExternalResourceReader {
         match response {
             Message::ReadResourceResponse {
                 error: Some(error), ..
-            } => Err(Error::Eval(format!(
+            } => Err(Error::eval(format!(
                 "Cannot read resource `{uri}`: {error}"
             ))),
             Message::ReadResourceResponse { contents, .. } => {
                 Ok(Some(contents.unwrap_or_default()))
             }
-            other => Err(Error::Eval(format!(
+            other => Err(Error::eval(format!(
                 "External reader `{}` answered a resource read with {other:?}.",
                 self.process.describe()
             ))),
