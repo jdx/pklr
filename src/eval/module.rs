@@ -1473,7 +1473,7 @@ impl Evaluator {
                         scope.poison(name.clone(), message.clone());
                     }
                 }
-                let binding = Value::Object(Arc::clone(&all_props), None);
+                let binding = module_snapshot(&scope, &all_props);
                 scope.set("this", binding.clone());
                 scope.set("module", binding);
             }
@@ -1855,7 +1855,16 @@ impl Evaluator {
                     _ => None,
                 })
                 .collect();
-            self.eval_module_output(module, &module_map, &scope, path, depth)?;
+            // The classes an importer reads by name are not members to render.
+            let is_class = |name: &Arc<str>, value: &Value| value.is_class_member(name, None);
+            let rendered = if module_map.iter().any(|(name, value)| is_class(name, value)) {
+                let mut members = (*module_map).clone();
+                members.retain(|name, value| !is_class(name, value));
+                Arc::new(members)
+            } else {
+                Arc::clone(&module_map)
+            };
+            self.eval_module_output(module, &rendered, &scope, path, depth)?;
         }
         if depth == 0 {
             self.eval_module_output(module, &module_map, &scope, path, depth)?;

@@ -230,3 +230,21 @@ fn a_module_value_takes_the_properties_of_a_spread_object_only() {
         assert!(error.contains("Cannot spread a module"), "{value}: {error}");
     }
 }
+
+#[test]
+fn the_output_value_of_a_module_renders_neither_hidden_members_nor_classes() {
+    let lib = (
+        "lib.pkl",
+        "hidden h: Int = 1\nv: Int = 2\nclass K { a: Int = 1 }\nk: K\n",
+    );
+    let source = "import \"lib.pkl\"\nr = lib.output.value\n\
+                  s = (lib) { v = 3; h = 4 }.output.value\nt = s.h\n";
+    assert_eq!(
+        eval(&[lib, ("main.pkl", source)]),
+        Ok(serde_json::json!({
+            "r": {"v": 2, "k": {"a": 1}},
+            "s": {"v": 3, "k": {"a": 1}},
+            "t": 4
+        }))
+    );
+}

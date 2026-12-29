@@ -671,7 +671,7 @@ impl Evaluator {
             .module_scopes
             .get(path)
             .and_then(|snapshot| snapshot.annotations.clone());
-        let default_value = module_object(module_map, path, annotations);
+        let default_value = module_object(module_map, path, annotations, scope);
         let default_renderer = renderer.clone();
         let mut output_value_is_explicit = false;
         if let Value::Object(map, _) = &mut output {
@@ -1391,7 +1391,22 @@ fn module_object(
     map: &Arc<ObjectMap>,
     path: &Path,
     annotations: Option<Arc<crate::value::ModuleAnnotations>>,
+    scope: &Scope,
 ) -> Value {
+    // An imported module keeps its `hidden` members, which `module` names.
+    let hidden_members = match scope.get("module") {
+        Some(Value::Object(_, Some(binding))) => binding
+            .hidden_members
+            .as_ref()
+            .filter(|hidden| hidden.names.iter().any(|name| map.contains_key(name)))
+            .map(|hidden| {
+                Arc::new(crate::value::HiddenMembers {
+                    names: hidden.names.clone(),
+                    is_binding: false,
+                })
+            }),
+        _ => None,
+    };
     let name = path
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
@@ -1417,7 +1432,7 @@ fn module_object(
         kind: crate::value::ObjectKind::Object,
         is_parsed_json: false,
         is_module: false,
-        hidden_members: None,
+        hidden_members,
         prototype: None,
     };
     Value::Object(Arc::clone(map), Some(Arc::new(source)))
