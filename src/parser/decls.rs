@@ -697,11 +697,12 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
         self.advance(); // =
+        let body_at = self.here();
         let mut body = self.parse_expr()?;
         if let Some(return_type) = &return_type {
             infer_method_return_new(&mut body, return_type);
         }
-        let body = check_signature(&params, return_type.as_ref(), body);
+        let body = check_signature(&params, return_type.as_ref(), body, body_at);
         let params: Vec<String> = params.into_iter().map(|(name, _)| name).collect();
         Ok(Some(Entry::Property(std::sync::Arc::new(Property {
             name: crate::parser::declare_method(&name).into(),

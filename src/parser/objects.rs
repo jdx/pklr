@@ -367,6 +367,11 @@ pub(super) fn amend_expr(parent: Expr, body: ObjectBody, at: At) -> Expr {
     let lambda_body = Expr::Binop(BinOp::Add, ExprBox::at(call, at), ExprBox::new(entries));
     Expr::Lambda(
         body.params.into(),
-        std::sync::Arc::new(check_signature(&body.typed_params, None, lambda_body)),
+        std::sync::Arc::new(check_signature(
+            &body.typed_params,
+            None,
+            lambda_body,
+            At::default(),
+        )),
     )
 }

@@ -1365,7 +1365,7 @@ impl Value {
     fn json_render_error(&self) -> crate::Error {
         // A member that failed raises its own error when it is rendered.
         if let Value::Failed(message) = self {
-            return crate::Error::eval(message.to_string());
+            return crate::Error::eval(message.clone());
         }
         if self.has_elements_and_members() {
             return crate::Error::eval(format!(

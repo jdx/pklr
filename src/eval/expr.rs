@@ -998,8 +998,7 @@ impl Evaluator {
                             Some(Value::Object(members, _)) if members.contains_key(&**name) => {
                                 template_scope.set(name, members[&**name].clone());
                             }
-                            _ => template_scope
-                                .declare_poisoned(name.clone(), message.to_string().into()),
+                            _ => template_scope.declare_poisoned(name.clone(), message.clone()),
                         },
                         value => template_scope.set(name, value.clone()),
                     }
@@ -1402,12 +1401,14 @@ impl Evaluator {
                 let i = lambda_indices[pos];
                 let prop = &locals[i];
                 if let Some(expr) = &prop.value {
-                    match this.eval_expr(expr, &eval_scope, depth).and_then(|val| {
-                        match &prop.type_ann {
+                    let evaluated = this
+                        .eval_expr(expr, &eval_scope, depth)
+                        .and_then(|val| match &prop.type_ann {
                             Some(ty) => this.check_local_value(val, ty, &eval_scope, depth),
                             None => Ok(val),
-                        }
-                    }) {
+                        })
+                        .located(prop.at.location());
+                    match evaluated {
                         Ok(mut val) => {
                             if on_cycle[pos]
                                 && let Value::Lambda(params, body, captured) = val
@@ -1454,6 +1455,7 @@ impl Evaluator {
                             Some(ty) => this.check_local_value(value, ty, local_scope, depth),
                             None => Ok(value),
                         })
+                        .located(prop.at.location())
                         .map(Some)
                 } else {
                     this.eval_property_with(prop, local_scope, depth, true)

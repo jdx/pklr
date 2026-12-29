@@ -320,11 +320,14 @@ pub(super) fn infers_new(ty: &TypeExpr) -> bool {
 }
 
 /// Wrap a function body so that its typed parameters and its result type are
-/// checked. Untyped parameters and `Any` need no check.
+/// checked. Untyped parameters and `Any` need no check. A result of the wrong
+/// type is reported at `at`, where the body starts; an argument of the wrong type
+/// has no place here, so that the call reports it.
 pub(crate) fn check_signature(
     params: &[(String, Option<TypeExpr>)],
     return_type: Option<&TypeExpr>,
     body: Expr,
+    at: At,
 ) -> Expr {
     fn unchecked(ty: &TypeExpr) -> bool {
         match ty {
@@ -334,7 +337,7 @@ pub(crate) fn check_signature(
         }
     }
     let mut body = match return_type {
-        Some(ty) if !unchecked(ty) => Expr::Checked(ExprBox::new(body), ty.clone()),
+        Some(ty) if !unchecked(ty) => Expr::Checked(ExprBox::at(body, at), ty.clone()),
         _ => body,
     };
     for (name, ty) in params.iter().rev() {
@@ -604,7 +607,7 @@ impl Expr {
     /// Where the expression starts, if that is known.
     pub(crate) fn location(&self) -> Option<&SourceLocation> {
         let at = match self {
-            Expr::Ident(name) => &name.at,
+            Expr::Ident(name) | Expr::Import(name, _) | Expr::ImportGlob(name, _) => &name.at,
             Expr::Field(first, _)
             | Expr::NullSafeField(first, _)
             | Expr::Index(first, _)
@@ -690,11 +693,11 @@ pub enum Expr {
     /// `import("uri")` — evaluates the imported module as a value.
     /// Fields: the URI, and the path of the module the expression was written in,
     /// which relative URIs resolve against.
-    Import(String, String),
+    Import(SourceStr, String),
     /// `import*("glob")` — Mapping of matched module paths to their values.
     /// Fields: the glob pattern, and the path of the module the expression was
     /// written in, which relative patterns resolve against.
-    ImportGlob(String, String),
+    ImportGlob(SourceStr, String),
     /// An expression written in a module that amended objects inherit from:
     /// the module's `local` bindings shadow whatever an amending module
     /// declared under the same names while the expression is evaluated.

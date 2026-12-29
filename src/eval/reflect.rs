@@ -1126,7 +1126,9 @@ impl Evaluator {
                 Arc::clone(&annotation.body),
                 Vec::new(),
             );
-            let value = self.eval_expr(&expr, scope, depth + 1)?;
+            let value = self
+                .eval_expr(&expr, scope, depth + 1)
+                .located(annotation.name.location())?;
             // An instance of a standard-library annotation class carries no
             // class of its own, so it names the annotation when printed.
             values.push(match value {

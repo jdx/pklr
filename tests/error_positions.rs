@@ -295,3 +295,99 @@ fn a_generator_that_cannot_iterate_is_located() {
         13,
     );
 }
+
+/// The error of `main.pkl` reading `lib.f()` is in `lib.pkl`.
+#[track_caller]
+fn fails_in_function(lib: &str, message: &str, line: usize, column: usize) {
+    let main = "import \"lib.pkl\"\n\nresult = lib.f()\n";
+    let (text, place) = failure(&[("main.pkl", main), ("lib.pkl", lib)]);
+    assert!(text.contains(message), "{text}");
+    assert_eq!(place, Some(("lib.pkl".to_string(), line, column)), "{text}");
+}
+
+#[test]
+fn a_result_of_the_wrong_type_is_located_in_the_function() {
+    fails_in_function(
+        "module lib\n\nfunction f(): Int = 1.toString()\n",
+        "Expected value of type `Int`",
+        3,
+        21,
+    );
+}
+
+#[test]
+fn an_import_expression_that_fails_is_located_where_it_is_written() {
+    fails_in_function(
+        "module lib\n\nfunction f() = import*(\"{a{b}}.pkl\")\n",
+        "Invalid glob pattern",
+        3,
+        16,
+    );
+}
+
+#[test]
+fn an_argument_of_the_wrong_type_is_located_at_the_call() {
+    fails_at(
+        "function f(x: Int) = x\n\na = f(\"b\")\n",
+        "Expected value of type `Int`",
+        3,
+        5,
+    );
+}
+
+#[test]
+fn amending_a_failed_member_in_a_generator_keeps_its_place() {
+    // `p` is not rendered, so only `r` reports the failure.
+    fails_at(
+        "hidden p {\n  a = throw(\"boom\")\n}\n\nr = (p) {\n  when (true) {\n    a { y = 1 }\n  }\n}\n",
+        "boom",
+        2,
+        7,
+    );
+}
+
+#[test]
+fn a_value_that_a_when_generator_assigns_is_located_at_its_assignment() {
+    fails_at(
+        "class C {\n  x: Int = 1\n}\n\ny = new C {\n  when (true) {\n    x = \"bad\"\n  }\n}\n",
+        "Expected value of type `Int`",
+        7,
+        5,
+    );
+}
+
+#[test]
+fn a_local_of_the_wrong_type_is_located_where_it_is_declared() {
+    fails_at(
+        "local x: String = 1\n\ny = x\n",
+        "Expected value of type `String`",
+        1,
+        7,
+    );
+    fails_at(
+        "y {\n  local x: String = 1\n  z = x\n}\n",
+        "Expected value of type `String`",
+        2,
+        9,
+    );
+}
+
+#[test]
+fn a_constraint_that_is_no_boolean_is_located() {
+    fails_at(
+        "typealias T = Int(this + 1)\n\nx: T = 1\n",
+        "Expected value of type `Boolean` or `Function`",
+        1,
+        19,
+    );
+}
+
+#[test]
+fn an_annotation_that_reflection_cannot_instantiate_is_located() {
+    fails_at(
+        "import \"pkl:reflect\"\n\nabstract class A extends Annotation {}\n\n@A\nclass C {}\n\nx = reflect.Class(C).annotations\n",
+        "abstract",
+        5,
+        2,
+    );
+}

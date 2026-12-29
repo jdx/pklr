@@ -1199,7 +1199,8 @@ impl Evaluator {
                                 })
                             }
                         }
-                    };
+                    }
+                    .located(prop.at.location());
                     // Release the entry scope before binding, as for properties.
                     drop(active_scope);
                     match result {
@@ -1791,8 +1792,8 @@ impl Evaluator {
                     .receiver_members
                     .and_then(|members| members.failure(&prop.name))
             {
-                let message = message.to_string();
-                self.defer_class_member(cx, st, prop, message.into());
+                let message = message.clone();
+                self.defer_class_member(cx, st, prop, message);
                 return Ok(());
             }
         }

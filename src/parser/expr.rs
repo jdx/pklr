@@ -390,15 +390,17 @@ impl<'a> Parser<'a> {
                 Expr::ReadGlob(self.parse_keyword_call()?, self.name.to_string())
             }
             TokenKind::KwImport => {
+                let at = self.here();
                 self.advance();
                 let uri = self.parse_import_expr_uri()?;
                 self.import_exprs.push(uri.clone());
-                Expr::Import(uri, self.name.to_string())
+                Expr::Import(SourceStr::at(uri, at), self.name.to_string())
             }
             TokenKind::KwImportStar => {
+                let at = self.here();
                 self.advance();
                 let uri = self.parse_import_expr_uri()?;
-                Expr::ImportGlob(uri, self.name.to_string())
+                Expr::ImportGlob(SourceStr::at(uri, at), self.name.to_string())
             }
             TokenKind::Ident(name) => {
                 if let Some(keyword) = self.keyword_at(tok)
@@ -589,7 +591,7 @@ impl<'a> Parser<'a> {
         if matches!(body, Expr::New(None, ..)) {
             return Err(self.error_at(body_start, "Cannot tell which parent to amend."));
         }
-        let body = check_signature(&typed_params, None, body);
+        let body = check_signature(&typed_params, None, body, At::default());
         Ok((
             Expr::Lambda(params.into(), std::sync::Arc::new(body)),
             false,

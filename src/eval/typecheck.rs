@@ -1169,7 +1169,8 @@ impl Evaluator {
                             "Expected value of type {expected}, but got type `{}`. Value: {}",
                             pkl_class_name(&result),
                             display_value(&result)
-                        )));
+                        )))
+                        .located(source.and_then(|source| source.location));
                     }
                     if !is_truthy(&result) {
                         self.type_violation = source.map(|source| source.violated_by(val.clone()));

@@ -2406,7 +2406,8 @@ impl Evaluator {
                                     Some(ty) => self.check_local_value(value, ty, scope, depth),
                                     None => Ok(value),
                                 }
-                            });
+                            })
+                            .located(prop.at.location());
                         match evaluated {
                             Ok(val) => {
                                 if let Some(name) = awaited.get(prop.name.as_ref()) {

@@ -3316,7 +3316,7 @@ fn lift_when_overrides(base: &[Entry], overlay: &[Entry]) -> Option<Vec<Entry>> 
         lifted_any = true;
         for (name, value) in names.into_iter().zip(values) {
             out.push(Entry::Property(Arc::new(Property {
-                at: Default::default(),
+                at: assigned_at(generator, &name),
                 annotations: Vec::new(),
                 doc: None,
                 modifiers: Vec::new(),
@@ -3482,6 +3482,34 @@ fn when_value(
         ExprBox::new(branch(Some(&generator.body))?),
         ExprBox::new(branch(generator.else_body.as_ref())?),
     ))
+}
+
+/// Where `generator` assigns the member `name`. Where several branches do, which
+/// one runs is not known here, so it is where the generator's condition is.
+fn assigned_at(generator: &crate::parser::WhenGenerator, name: &str) -> At {
+    fn collect<'a>(
+        generator: &'a crate::parser::WhenGenerator,
+        name: &str,
+        out: &mut Vec<&'a Property>,
+    ) {
+        for body in [Some(&generator.body), generator.else_body.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            for entry in body.iter() {
+                match entry {
+                    Entry::WhenGenerator(nested) => collect(nested, name, out),
+                    entry => out.extend(assignment(entry, name)),
+                }
+            }
+        }
+    }
+    let mut assignments = Vec::new();
+    collect(generator, name, &mut assignments);
+    match assignments.as_slice() {
+        [assigned] => assigned.at.clone(),
+        _ => generator.condition.location().into(),
+    }
 }
 
 pub(super) fn when_mentions(generator: &crate::parser::WhenGenerator, name: &str) -> bool {
