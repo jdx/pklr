@@ -459,3 +459,74 @@ fn an_abstract_property_without_a_value_is_located() {
     assert!(text.contains("abstract"), "{text}");
     assert_eq!(place.map(|(_, line, _)| line), Some(3), "{text}");
 }
+
+#[test]
+fn a_value_from_a_generator_that_stays_one_is_located_at_the_generator() {
+    // A typed local keeps the generator, whose value is checked when the
+    // object is amended.
+    fails_at(
+        "class C { x: Int = 1; z: Int = 1 }\nc = new C {\n  when (true) {\n    local k: Int = 1\n    x = \"bad\"\n  }\n}\ny = (c) { z = 3 }\n",
+        "Expected value of type `Int`",
+        5,
+        5,
+    );
+    // One that assigns nothing is not where the value is from.
+    fails_at(
+        "class C { x: Int = 1; z: Int = 1 }\nc = new C {}\ny = (c) {\n  x = \"bad\"\n  when (false) {\n    local k: Int = 1\n    x = 2\n  }\n}\n",
+        "Expected value of type `Int`",
+        4,
+        3,
+    );
+}
+
+#[test]
+fn a_condition_that_is_no_boolean_is_located_at_the_condition() {
+    fails_at(
+        "class C { x: Int = 1 }\ny = new C {\n  when (1) {\n    x = 2\n  }\n}\n",
+        "Boolean",
+        3,
+        9,
+    );
+}
+
+#[test]
+fn a_default_that_reads_a_member_without_a_value_is_located_at_that_member() {
+    fails_at(
+        "class C {\n  m: Int\n  n = m\n}\n\ny = new C {}.n\n",
+        "Tried to read property `m`",
+        2,
+        3,
+    );
+}
+
+#[test]
+fn an_inherited_abstract_property_without_a_value_is_located() {
+    let (text, place) = failure(&[
+        ("main.pkl", "extends \"base.pkl\"\n\nb = 1\n"),
+        ("base.pkl", "abstract module base\n\nabstract a: Int\n"),
+    ]);
+    assert!(text.contains("must be assigned a value"), "{text}");
+    assert_eq!(place, Some(("base.pkl".to_string(), 3, 10)));
+}
+
+#[test]
+fn a_mistyped_member_of_a_local_is_located_at_the_local() {
+    let message = "Expected value of type `Int`";
+    fails_at(
+        "local xs: Listing<Int> = new Listing { \"bad\" }\n\ny = xs[0]\n",
+        message,
+        1,
+        7,
+    );
+    fails_at(
+        "y {\n  local xs: Listing<Int> = new Listing { \"bad\" }\n  z = xs[0]\n}\n",
+        message,
+        2,
+        9,
+    );
+}
+
+#[test]
+fn a_constraint_that_cannot_be_called_is_located() {
+    fails_at("typealias T = Int(() -> true)\n\nx: T = 1\n", "", 1, 19);
+}

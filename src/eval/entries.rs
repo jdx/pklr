@@ -1166,9 +1166,13 @@ impl Evaluator {
                         self.eval_expr(expr, &active_scope, cx.depth)
                             .map(|value| self.const_local_lambda_guard(value, const_message))
                             .and_then(|value| match &prop.type_ann {
-                                Some(ty) => {
-                                    self.check_local_value(value, ty, &active_scope, cx.depth)
-                                }
+                                Some(ty) => self.check_local_value(
+                                    value,
+                                    ty,
+                                    &active_scope,
+                                    cx.depth,
+                                    prop.at.location(),
+                                ),
                                 None => Ok(value),
                             })
                     } else {
@@ -1193,6 +1197,7 @@ impl Evaluator {
                                             ty,
                                             &active_scope,
                                             cx.depth,
+                                            prop.at.location(),
                                         ),
                                         None => Ok(value),
                                     }
@@ -2347,7 +2352,8 @@ impl Evaluator {
                 // A read of a sibling declared without a value (`m: Int`)
                 // cannot resolve until an instance supplies it; the member
                 // stays in the source and is evaluated then.
-                // The sibling declared without a value that a failure reads.
+                // The error of reading the sibling declared without a value
+                // that a failure reads.
                 let valueless = |message: &str| {
                     message
                         .strip_prefix("Cannot find property `")
@@ -2360,7 +2366,7 @@ impl Evaluator {
                                         && p.body.is_none()
                                         && !has_modifier(&p.modifiers, Modifier::Local) =>
                                 {
-                                    Some(p.name.clone())
+                                    Some(undefined_property(p))
                                 }
                                 _ => None,
                             })
@@ -2371,14 +2377,13 @@ impl Evaluator {
                 if self.is_class_body(cx) {
                     let template = self.is_class_template(cx);
                     for (entry_index, message) in std::mem::take(&mut st.failed_properties) {
-                        let Some(sibling) = valueless(&message) else {
+                        let Some(undefined) = valueless(&message) else {
                             st.failed_properties.push((entry_index, message));
                             continue;
                         };
                         // An instance's member that read it keeps the error.
                         if !template && let Entry::Property(prop) = &cx.entries[entry_index] {
-                            let message = undefined_property_message(&sibling);
-                            self.defer_class_member(cx, st, prop, message.into());
+                            self.defer_class_member(cx, st, prop, undefined);
                         }
                     }
                 }

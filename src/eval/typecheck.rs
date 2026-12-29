@@ -1160,7 +1160,10 @@ impl Evaluator {
                             {
                                 continue;
                             }
-                            Err(error) => return Err(error),
+                            Err(error) => {
+                                return Err(error)
+                                    .located(source.and_then(|source| source.location));
+                            }
                         };
                         expected = "`Boolean`";
                     }
@@ -1917,16 +1920,18 @@ impl ConstraintSource<'_> {
 impl Evaluator {
     /// The check a typed `local` gets when it is evaluated. The members of a
     /// Listing or Mapping are checked as they are read, so a member that
-    /// fails the check is kept as its error (see `coerce_lazy`).
+    /// fails the check is kept as its error (see `coerce_lazy`), located at the
+    /// local, `location`.
     pub(super) fn check_local_value(
         &mut self,
         val: Value,
         ty: &crate::parser::TypeExpr,
         scope: &Scope,
         depth: usize,
+        location: Option<&crate::error::SourceLocation>,
     ) -> Result<Value> {
         if super::failed::type_holds_lazy(ty) {
-            return self.coerce_lazy(val, ty, scope, depth);
+            return self.coerce_lazy_at(val, ty, scope, depth, location);
         }
         self.check_declared_value(&val, ty, scope, depth)?;
         Ok(val)

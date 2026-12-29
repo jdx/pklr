@@ -779,10 +779,16 @@ impl Evaluator {
                             check_scope,
                         );
                         // The value is wrong, not the declaration.
-                        let assigned = last_assignment(written_overlay, &prop.name)
-                            .or_else(|| last_assignment(base_entries, &prop.name))
-                            .map_or(prop.as_ref(), |(_, assigned)| assigned);
-                        mismatch.locate(assigned.at.location());
+                        // A `when` beside an assignment in one body assigns
+                        // nothing, or the member would be defined twice.
+                        let assigned = written_overlay
+                            .iter()
+                            .find_map(|entry| assignment(entry, &prop.name))
+                            .map(|assigned| assigned.at.clone())
+                            .or_else(|| value_at(written_overlay, &prop.name))
+                            .or_else(|| value_at(base_entries, &prop.name))
+                            .unwrap_or_else(|| prop.at.clone());
+                        mismatch.locate(assigned.location());
                         Some(mismatch)
                     }
                     // A constraint that reads a failed member fails with it.
@@ -3478,7 +3484,7 @@ fn when_value(
         }
     };
     Some(Expr::If(
-        ExprBox::new(generator.condition.clone()),
+        ExprBox::at(generator.condition.clone(), generator.at.clone()),
         ExprBox::new(branch(Some(&generator.body))?),
         ExprBox::new(branch(generator.else_body.as_ref())?),
     ))
@@ -3588,6 +3594,16 @@ fn last_assignment<'a>(entries: &'a [Entry], name: &str) -> Option<(usize, &'a P
         }
     }
     None
+}
+
+/// Where the last of `entries` that may give the member `name` a value does.
+fn value_at(entries: &[Entry], name: &str) -> Option<At> {
+    entries.iter().rev().find_map(|entry| match entry {
+        Entry::WhenGenerator(generator) if when_mentions(generator, name) => {
+            Some(assigned_at(generator, name))
+        }
+        entry => assignment(entry, name).map(|prop| prop.at.clone()),
+    })
 }
 
 /// The property `entry` is, where it gives the member `name` a value.

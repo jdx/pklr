@@ -1414,7 +1414,13 @@ impl Evaluator {
                     let evaluated = this
                         .eval_expr(expr, &eval_scope, depth)
                         .and_then(|val| match &prop.type_ann {
-                            Some(ty) => this.check_local_value(val, ty, &eval_scope, depth),
+                            Some(ty) => this.check_local_value(
+                                val,
+                                ty,
+                                &eval_scope,
+                                depth,
+                                prop.at.location(),
+                            ),
                             None => Ok(val),
                         })
                         .located(prop.at.location());
@@ -1462,7 +1468,13 @@ impl Evaluator {
                         .and_then(|ty| crate::parser::mixin_typed_new(value_expr, ty));
                     this.eval_expr(mixin.as_ref().unwrap_or(value_expr), local_scope, depth)
                         .and_then(|value| match &prop.type_ann {
-                            Some(ty) => this.check_local_value(value, ty, local_scope, depth),
+                            Some(ty) => this.check_local_value(
+                                value,
+                                ty,
+                                local_scope,
+                                depth,
+                                prop.at.location(),
+                            ),
                             None => Ok(value),
                         })
                         .located(prop.at.location())

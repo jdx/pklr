@@ -1177,7 +1177,8 @@ impl Evaluator {
                 "abstract property '{}' must be assigned a value in {}",
                 prop.name,
                 path.display()
-            )));
+            )))
+            .located(prop.at.location());
         }
         let child_candidates = body
             .iter()
@@ -2403,7 +2404,13 @@ impl Evaluator {
                                 // A declared type is checked when the local is
                                 // read, so a mismatch poisons it.
                                 match &prop.type_ann {
-                                    Some(ty) => self.check_local_value(value, ty, scope, depth),
+                                    Some(ty) => self.check_local_value(
+                                        value,
+                                        ty,
+                                        scope,
+                                        depth,
+                                        prop.at.location(),
+                                    ),
                                     None => Ok(value),
                                 }
                             })
