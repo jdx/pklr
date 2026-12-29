@@ -618,9 +618,17 @@ impl Evaluator {
             };
             eval_scope.set_name(k, value);
         }
-        eval_scope.merge_inner_bindings(&amendment_captured.values, base_source.scope(), |name| {
-            preserved_inherited_bindings.contains(name)
-        });
+        // An object of an imported module has no record to keep.
+        if base_source
+            .scope()
+            .contains_key(super::failed::INNER_BINDINGS)
+        {
+            eval_scope.merge_inner_bindings(
+                &amendment_captured.values,
+                base_source.scope(),
+                |name| preserved_inherited_bindings.contains(name),
+            );
+        }
         self.poison_lost_members(&mut eval_scope, base_source.scope());
         for (name, identity) in &amendment_captured.module_identities {
             if !preserved_inherited_bindings.contains(name.as_str()) {
