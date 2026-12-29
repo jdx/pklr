@@ -2796,3 +2796,33 @@ fn listing_outer_is_not_shadowed_by_generators_or_locals() {
         serde_json::json!({"x": 1, "l": [1], "m": [1], "n": [1]})
     );
 }
+
+/// A `hidden` member of a module and a class it declares are not rendered, so no
+/// converter runs on them.
+#[test]
+fn apply_converters_leaves_hidden_module_members_alone() {
+    let temp = TestTempDir::new("pklr_test_converters_hidden_module_member");
+    let dir = temp.path();
+    std::fs::write(
+        dir.join("lib.pkl"),
+        "class Secret { n: Int = 1 }\nclass Shown { n: Int = 2 }\n\
+         hidden secret: Secret = new {}\nshown: Shown = new {}\n",
+    )
+    .unwrap();
+    let main = dir.join("main.pkl");
+    std::fs::write(
+        &main,
+        "import \"lib.pkl\"\nheld = lib\noutput { renderer { converters {\n\
+         [lib.Secret] = (it) -> throw(\"converted a hidden member\")\n\
+         [lib.Shown] = (it) -> it.n + 1\n} } }\n",
+    )
+    .unwrap();
+    let source = std::fs::read_to_string(&main).unwrap();
+    let mut ev = pklr::eval::Evaluator::new();
+    let value = ev.eval_source(&source, &main).unwrap();
+    let converted = ev.apply_converters(value).unwrap();
+    assert_eq!(
+        converted.to_json(),
+        serde_json::json!({"held": {"shown": 3}})
+    );
+}

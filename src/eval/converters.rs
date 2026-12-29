@@ -202,13 +202,19 @@ impl Evaluator {
                     // Keep blocked roots while walking converter output. The
                     // block applies only to that exact value, so a distinct
                     // nested value of the same class can still convert.
-                    let converted = self.apply_converters_recursive(
-                        v,
-                        converters,
-                        blocked_root_converters.clone(),
-                        false,
-                        memo,
-                    )?;
+                    // Nothing renders a hidden member or a class.
+                    let hidden = v.is_unrendered_member(k, src.as_deref());
+                    let converted = if hidden {
+                        None
+                    } else {
+                        self.apply_converters_recursive(
+                            v,
+                            converters,
+                            blocked_root_converters.clone(),
+                            false,
+                            memo,
+                        )?
+                    };
                     match (&mut new_map, converted) {
                         (Some(new_map), converted) => {
                             new_map.insert(k.clone(), converted.unwrap_or_else(|| v.clone()));
