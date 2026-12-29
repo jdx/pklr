@@ -787,7 +787,7 @@ fn an_output_fails_only_when_a_function_reads_the_failed_member() {
 #[test]
 fn a_local_an_output_reads_hides_the_member_of_an_extending_module() {
     let base = "open module base\nport: UInt16 = 1\nlocal x = 1\noutput { value = x }\n";
-    for member in ["port = 99999", "bad: UInt16 = 99999"] {
+    for member in ["port = 99999", "bad = throw(\"boom\")"] {
         let child = format!("extends \"base.pkl\"\n{member}\nx = module\n");
         assert_eq!(
             eval(&[("base.pkl", base), ("child.pkl", &child)]),
