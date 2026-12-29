@@ -1521,7 +1521,7 @@ impl Evaluator {
                                 validate_new_object_body(type_name, body, src)?;
                             }
                             let mut result = if let Some(default_entries) =
-                                explicit_default_entries.as_ref()
+                                explicit_default_entries.as_ref().filter(|_| !is_typed_new)
                             {
                                 let mut overlay_entries = default_entries.to_vec();
                                 overlay_entries.extend(body.iter().cloned());

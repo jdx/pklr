@@ -1321,3 +1321,32 @@ fn amending_what_a_function_makes_does_not_bring_back_an_invalid_value() {
         assert_eq!(run("99999", &own), Ok(serde_json::json!(1)), "{function}");
     }
 }
+
+#[test]
+fn a_typed_new_in_a_mapping_has_the_defaults_of_its_class_only() {
+    let run = |entry: &str| {
+        let main = format!(
+            "class Step {{ n: Int = 1; d: Int = 2 }}\nhidden c = true\n\
+             r: Mapping<String, Step> = new {{ default {{ d = 9 }}; [\"a\"] {entry} }}\n"
+        );
+        eval(&[("main.pkl", &main)])
+    };
+    for entry in [
+        "= new Step { n = 5 }",
+        "= if (c) new Step { n = 5 } else new Step {}",
+        "= let (q = 5) new Step { n = q }",
+    ] {
+        assert_eq!(
+            run(entry),
+            Ok(serde_json::json!({"r": {"a": {"n": 5, "d": 2}}})),
+            "{entry}"
+        );
+    }
+    for entry in ["{ n = 5 }", "= new { n = 5 }"] {
+        assert_eq!(
+            run(entry),
+            Ok(serde_json::json!({"r": {"a": {"n": 5, "d": 9}}})),
+            "{entry}"
+        );
+    }
+}
