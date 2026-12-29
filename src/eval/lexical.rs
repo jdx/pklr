@@ -471,9 +471,9 @@ impl<'a> Resolver<'a> {
             TypeExpr::Generic(name, args) => {
                 all(args).map(|args| TypeExpr::Generic(name.clone(), args))
             }
-            // `this` is the value that is checked.
+            // `this`, which is the value that is checked, is never renamed.
             TypeExpr::Constrained(base, constraint, form) => self
-                .constraint(constraint, &at.inside(&[]))
+                .constraint(constraint, at)
                 .map(|constraint| TypeExpr::Constrained(base.clone(), constraint, *form)),
         }
     }

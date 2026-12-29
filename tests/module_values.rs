@@ -264,6 +264,10 @@ fn a_type_constraint_in_an_amendment_reads_the_names_around_it() {
     ] {
         assert_eq!(amended(value).unwrap()["r"]["x"], 1, "{value}");
     }
+    let source = "import \"lib.pkl\"\n\
+                  r = new Dynamic { limit = 5; q = (lib) { x = 1 as Int(this < outer.limit) } }\n";
+    let json = eval(&[lib, ("main.pkl", source)]).unwrap();
+    assert_eq!(json["r"]["q"]["x"], 1);
     let error = amended("let (v: Int(this < limit) = 9) v").unwrap_err();
     assert!(error.contains("`this < limit` violated"), "{error}");
 }
