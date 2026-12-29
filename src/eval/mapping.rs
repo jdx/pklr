@@ -576,14 +576,28 @@ pub(super) fn merge_partial_module_values(base: &Value, current: &Value) -> Opti
     Some(Value::Object(Arc::new(merged), source))
 }
 
-/// Whether the value of an entry is written as a body, or as a `new` without a
-/// type, which pkl infers from the mapping's default.
-fn amends_mapping_default(expr: &Expr) -> bool {
-    match expr {
-        Expr::New(None, ..) => true,
-        Expr::If(_, then, other) => amends_mapping_default(then) || amends_mapping_default(other),
-        Expr::Let(_, _, body) => amends_mapping_default(body),
-        _ => mapping_entry_body(expr).is_some(),
+impl Evaluator {
+    /// Whether the value of an entry is written as a body, or as a `new` without
+    /// a type, which pkl infers from the mapping's default. A condition or a
+    /// binding that fails does so again where the value is evaluated.
+    fn amends_mapping_default(&mut self, expr: &Expr, scope: &Scope, depth: usize) -> bool {
+        match expr {
+            Expr::New(None, ..) => true,
+            Expr::If(condition, then, other) => match self.eval_expr(condition, scope, depth) {
+                Ok(Value::Bool(true)) => self.amends_mapping_default(then, scope, depth),
+                Ok(Value::Bool(false)) => self.amends_mapping_default(other, scope, depth),
+                _ => false,
+            },
+            Expr::Let(name, value, body) => {
+                let Ok(value) = self.eval_expr(value, scope, depth) else {
+                    return false;
+                };
+                let mut inner = scope.child();
+                inner.set(name, value);
+                self.amends_mapping_default(body, &inner, depth)
+            }
+            _ => mapping_entry_body(expr).is_some(),
+        }
     }
 }
 
@@ -1587,13 +1601,15 @@ impl Evaluator {
                             }
                             result
                         } else {
+                            let amends_default = default_template.is_some()
+                                && ev.amends_mapping_default(val_expr, entry_scope, depth + 1);
                             let val = ev.eval_expr(val_expr, entry_scope, depth + 1);
                             let val = ev.defer_member_error(val)?;
                             apply_mapping_entry_template(
                                 // Only a body amends the default: a value that is
                                 // assigned is the entry as it is.
                                 default_template
-                                    .filter(|_| amends_mapping_default(val_expr))
+                                    .filter(|_| amends_default)
                                     .map(|(_, template)| template),
                                 val,
                                 value_type_names,

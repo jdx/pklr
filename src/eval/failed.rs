@@ -821,8 +821,8 @@ pub(super) struct LateFailures {
     module: Value,
 }
 
-/// The names a function or an object captured from scopes inside the module's,
-/// which has members of those names too. Only the scope of the module being
+/// The names a function or an object captured from scopes inside the module's.
+/// Only the scope of the module being
 /// output has it from the start, empty: no other module is asked for it.
 pub(super) const INNER_BINDINGS: &str = "\0pklr:inner.bindings";
 
@@ -1066,8 +1066,8 @@ impl Scope {
     }
 
     /// Records in `captured`, the bindings of this scope, which of its names are
-    /// bound inside the scope of the module while that binds them too, if it is
-    /// the one being output.
+    /// bound inside the scope of the module, if that is the one being output. The
+    /// module can get a member of such a name later.
     pub(super) fn record_inner_bindings(&self, captured: &mut ScopeMap) {
         // Flattened from this scope, so it has the mark too.
         if captured.contains_key(INNER_BINDINGS) {
@@ -1094,10 +1094,6 @@ impl Scope {
             .into_iter()
             .flat_map(|scope| scope.vars.keys().filter(|name| scope.binds_inside(name)))
             .filter(|name| !matches!(&***name, "this" | "super" | "outer"))
-            // A member that failed has no value there.
-            .filter(|name| {
-                module.vars.contains_key(&***name) || module.poisoned.contains_key(&***name)
-            })
             .filter(|name| {
                 !known.is_some_and(|known| known.contains_key(&***name))
                     && captured.contains_key(&***name)
