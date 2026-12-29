@@ -478,6 +478,12 @@ impl ExprBox {
         }
     }
 
+    /// Where the expression this is the first operand of starts, or else where
+    /// this one does.
+    pub(crate) fn location(&self) -> Option<&SourceLocation> {
+        self.at.location().or_else(|| self.expr.location())
+    }
+
     /// `expr` in the place of this operand, of the same expression.
     pub(crate) fn with(&self, expr: Expr) -> Self {
         Self::at(expr, self.at.clone())

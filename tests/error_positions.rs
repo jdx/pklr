@@ -316,6 +316,28 @@ fn a_result_of_the_wrong_type_is_located_in_the_function() {
 }
 
 #[test]
+fn a_mistyped_member_of_a_collection_a_function_makes_is_located_in_the_function() {
+    fails_in_function(
+        "module lib\n\nfunction f(): Listing<Int> = new Listing { \"bad\" }\n",
+        "Expected value of type `Int`",
+        3,
+        30,
+    );
+    fails_in_function(
+        "module lib\n\nfunction f() = new Listing { \"bad\" } as Listing<Int>\n",
+        "Expected value of type `Int`",
+        3,
+        16,
+    );
+    fails_in_function(
+        "module lib\n\nfunction f() = new Listing<Int> { \"bad\" }\n",
+        "Expected value of type `Int`",
+        3,
+        16,
+    );
+}
+
+#[test]
 fn an_import_expression_that_fails_is_located_where_it_is_written() {
     fails_in_function(
         "module lib\n\nfunction f() = import*(\"{a{b}}.pkl\")\n",
