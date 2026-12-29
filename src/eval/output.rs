@@ -896,7 +896,9 @@ impl Evaluator {
             }
             let mut replaced = false;
             found.retain(|(_, prop)| {
-                !std::mem::replace(&mut replaced, replaced || prop.value.is_some())
+                let kept = !replaced;
+                replaced |= prop.value.is_some();
+                kept
             });
             found
         };
