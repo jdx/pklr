@@ -503,7 +503,7 @@ impl PathSpec {
 /// Parse a converter path, innermost segment first, as pkl-core's
 /// `PathSpecParser` does.
 fn parse_path_spec(spec: &str) -> Result<Vec<PathSpec>> {
-    let invalid = || Error::Eval(format!("Converter path `{spec}` has invalid syntax."));
+    let invalid = || Error::eval(format!("Converter path `{spec}` has invalid syntax."));
     let chars: Vec<char> = spec.chars().collect();
     let mut result = Vec::new();
     // 0: start or after leading `^`, 1: in property, 2: in element,
@@ -843,13 +843,13 @@ impl Settings {
         };
         let yaml_mode = string("mode", "compat")?;
         if !matches!(yaml_mode.as_str(), "compat" | "1.1" | "1.2") {
-            return Err(Error::Eval(format!(
+            return Err(Error::eval(format!(
                 "Expected value of type `\"compat\"|\"1.1\"|\"1.2\"`, but got \"{yaml_mode}\"."
             )));
         }
         let xml_version = string("xmlVersion", "1.0")?;
         if !matches!(xml_version.as_str(), "1.0" | "1.1") {
-            return Err(Error::Eval(format!(
+            return Err(Error::eval(format!(
                 "Expected value of type `\"1.0\"|\"1.1\"`, but got \"{xml_version}\"."
             )));
         }
@@ -921,7 +921,7 @@ impl Settings {
 }
 
 fn type_mismatch(property: &str, expected: &str, got: &Value) -> Error {
-    Error::Eval(format!(
+    Error::eval(format!(
         "Expected value of type `{expected}` for `{property}`, but got type `{}`.",
         kind_of(got).pkl_class(got)
     ))
@@ -1138,7 +1138,7 @@ pub(crate) trait StringRenderer<'a> {
             .and_then(|source| source.poisoned_members.as_ref())
             .and_then(|members| members.values().find(|member| member.rendered))
         {
-            return Err(Error::Eval(member.message.clone()));
+            return Err(Error::eval(member.message.clone()));
         }
         self.start_object(kind)?;
         let previous = self.walk().enclosing.replace(kind);
@@ -1174,7 +1174,7 @@ pub(crate) trait StringRenderer<'a> {
                 .chain(elements.iter().map(display_value))
                 .collect::<Vec<_>>()
                 .join("; ");
-            return Err(Error::Eval(format!(
+            return Err(Error::eval(format!(
                 "Cannot render object with both elements and properties/entries as {}.\nObject: new Dynamic {{ {shown} }}",
                 self.name()
             )));
@@ -1264,7 +1264,7 @@ fn render_directive_text(value: &Value) -> Result<Arc<str>> {
 /// `Cannot render value of type ...`, for a value the renderer has no
 /// representation for.
 pub(crate) fn cannot_render_type(value: &Value, kind: Kind, name: &str) -> Error {
-    Error::Eval(format!(
+    Error::eval(format!(
         "Cannot render value of type `{}` as {name}.\nValue: {}\n\nConsider adding a converter to `output.converters`.",
         kind.pkl_class(value),
         reference_display(value)
@@ -1329,7 +1329,7 @@ fn unforced_object_display(value: &Value, kind: Kind) -> Option<String> {
 
 /// `Cannot render object with non-string key as ...`.
 pub(crate) fn cannot_render_non_string_key(key: &Value, name: &str) -> Error {
-    Error::Eval(format!(
+    Error::eval(format!(
         "Cannot render object with non-string key as {name}.\nKey   : {}",
         display_value(key)
     ))
@@ -1357,14 +1357,14 @@ pub(crate) fn validate_xml_characters(
                 || (0x10000..=0x10FFFF).contains(&code)
         };
         if !valid {
-            return Err(Error::Eval(format!(
+            return Err(Error::eval(format!(
                 "Invalid XML {version} character U+{code:04X} in {context}."
             )));
         }
         let restricted_xml11 =
             matches!(code, 0x1..=0x8 | 0xB | 0xC | 0xE..=0x1F | 0x7F..=0x84 | 0x86..=0x9F);
         if version == "1.1" && restricted_xml11 && !allow_xml11_restricted {
-            return Err(Error::Eval(format!(
+            return Err(Error::eval(format!(
                 "XML 1.1 restricted character U+{code:04X} cannot be written in {context}."
             )));
         }
@@ -1768,7 +1768,7 @@ fn apply_property_annotations(
         match rendered {
             Some((Value::String(key), value)) => converted = Some((key.clone(), value.clone())),
             _ => {
-                return Err(Error::Eval(format!(
+                return Err(Error::eval(format!(
                     "Expected value of type `Pair<String, Any>`, but got `{}`.",
                     display_value(&result)
                 )));
@@ -1991,7 +1991,7 @@ impl JsonValue<'_> {
                     .and_then(|source| source.poisoned_members.as_ref())
                     .and_then(|members| members.values().find(|member| member.rendered))
                 {
-                    return Err(Error::Eval(member.message.clone()));
+                    return Err(Error::eval(member.message.clone()));
                 }
                 let annotated_source = match (self.annotations, source.as_deref()) {
                     (Some(_), Some(source)) if has_annotated_properties(source) => Some(source),
@@ -2106,7 +2106,7 @@ impl JsonValue<'_> {
             (_, Value::Int(n)) => serde_json::Value::from(*n),
             (_, Value::Float(f)) => {
                 if !f.is_finite() {
-                    return Err(Error::Eval(format!(
+                    return Err(Error::eval(format!(
                         "Cannot render value `{}` as JSON.",
                         java_double_to_string(*f)
                     )));
@@ -2137,7 +2137,7 @@ impl JsonValue<'_> {
                         .values()
                         .any(|member| !matches!(member, Value::Lambda(..)))
                 {
-                    return Err(Error::Eval(format!(
+                    return Err(Error::eval(format!(
                         "Cannot render object with both elements and properties/entries as JSON.\nObject: {}",
                         display_value(value)
                     )));

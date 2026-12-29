@@ -195,7 +195,7 @@ pub(super) fn collect_expr_import_field_uses(
             if let (Expr::Ident(name), Expr::String(key)) = (base.as_ref(), index.as_ref())
                 && !shadows.contains(name.as_str())
             {
-                uses.insert(name.clone(), ImportUse::Whole);
+                uses.insert(name.to_string(), ImportUse::Whole);
                 record_field_import_use(uses, shadows, &index_reads_key(name), key);
             }
         }
@@ -1948,15 +1948,15 @@ fn stored_methods(body: &[Entry], is_method: fn(&Entry) -> bool) -> HashMap<&str
         .filter_map(|entry| match entry {
             Entry::Property(prop) if !has_modifier(&prop.modifiers, Modifier::Local) => {
                 let method = match prop.value.as_ref()? {
-                    Expr::Ident(name) => name,
+                    Expr::Ident(name) => name.as_str(),
                     Expr::Field(base, name) if matches!(&**base, Expr::Ident(this) if this == "this") => {
-                        name
+                        name.as_str()
                     }
                     _ => return None,
                 };
                 methods
-                    .contains(method.as_str())
-                    .then_some((prop.name.as_ref(), method.as_str()))
+                    .contains(method)
+                    .then_some((prop.name.as_ref(), method))
             }
             _ => None,
         })
@@ -2629,7 +2629,11 @@ pub(super) fn with_listing_locals(expr: &Expr, locals: &[(String, Expr)]) -> Exp
     for (name, value) in locals.iter().rev() {
         if refs.remove(name.as_str()) {
             collect_expr_refs(value, &mut refs, &HashSet::default());
-            expr = Expr::Let(name.clone(), Box::new(value.clone()), Box::new(expr));
+            expr = Expr::Let(
+                name.clone(),
+                ExprBox::new(value.clone()),
+                ExprBox::new(expr),
+            );
         }
     }
     expr

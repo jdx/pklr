@@ -48,7 +48,7 @@ impl Vfs {
     fn check(&self, path: &Path) -> pklr::Result<()> {
         self.asked.lock().unwrap().push(path.to_path_buf());
         if self.denied.iter().any(|denied| path.starts_with(denied)) {
-            return Err(Error::Eval(format!("view denies {}", path.display())));
+            return Err(Error::eval(format!("view denies {}", path.display())));
         }
         Ok(())
     }

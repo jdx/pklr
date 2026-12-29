@@ -11,6 +11,19 @@ impl Evaluator {
     /// value so the child class body can reference it.
     pub(super) fn eval_class_def(
         &mut self,
+        class_name: &SourceStr,
+        class_mods: &[Modifier],
+        parent_name: Option<&str>,
+        body: &Body,
+        scope: &Scope,
+        depth: usize,
+    ) -> Result<Value> {
+        self.eval_class_body(class_name, class_mods, parent_name, body, scope, depth)
+            .located(class_name.location())
+    }
+
+    fn eval_class_body(
+        &mut self,
         class_name: &str,
         class_mods: &[Modifier],
         parent_name: Option<&str>,
@@ -55,7 +68,7 @@ impl Evaluator {
             && let Some(message) =
                 parent_name.and_then(|name| poisoned_member(scope, name.trim_end_matches('?')))
         {
-            return Err(Error::Eval(message));
+            return Err(Error::eval(message));
         }
         let (parent_type_names, parent_type_identities) = match &parent_val {
             Some(Value::Object(_, Some(source))) => {
@@ -298,7 +311,7 @@ impl Evaluator {
                                 .iter()
                                 .filter(|annotation| {
                                     let declared = super::module::STDLIB_ANNOTATIONS
-                                        .contains(&&*annotation.name)
+                                        .contains(&annotation.name.as_str())
                                         .then(|| super::scope::restore_scope(&scope));
                                     !super::module::is_stdlib_annotation(
                                         &annotation.name,
@@ -614,7 +627,7 @@ impl Evaluator {
                 {
                     // An entry that failed has an error of its own to report.
                     if let Value::Failed(message) = entry {
-                        failed_entry.get_or_insert_with(|| message.to_string());
+                        failed_entry.get_or_insert_with(|| message.clone());
                     }
                     alternative_matches = false;
                     break;
@@ -633,7 +646,7 @@ impl Evaluator {
             .get(stored_key)
             .cloned()
             .unwrap_or_else(|| crate::value::mapping_storage_value(stored_key));
-        Err(Error::Eval(format!(
+        Err(Error::eval(format!(
             "Expected Mapping entry of type `{} -> {}`, but got `{}` -> `{}`.",
             pairs
                 .iter()
@@ -737,8 +750,8 @@ impl Evaluator {
                         infer_amendment_members(ty, &entries, child_scope).unwrap_or(entries);
                     Expr::Binop(
                         BinOp::Add,
-                        Box::new(Expr::Ident(binding.clone())),
-                        Box::new(Expr::ObjectBody(entries)),
+                        ExprBox::new(Expr::Ident(binding.as_str().into())),
+                        ExprBox::new(Expr::ObjectBody(entries)),
                     )
                 });
             }
@@ -879,8 +892,8 @@ impl Evaluator {
                         infer_amendment_members(ty, &entries, child_scope).unwrap_or(entries);
                     Expr::Binop(
                         BinOp::Add,
-                        Box::new(Expr::Ident(binding.clone())),
-                        Box::new(Expr::ObjectBody(entries)),
+                        ExprBox::new(Expr::Ident(binding.as_str().into())),
+                        ExprBox::new(Expr::ObjectBody(entries)),
                     )
                 });
             }
@@ -978,11 +991,11 @@ fn check_override_modifiers(body: &[Entry], parent: &ObjectSource) -> Result<()>
             return Err(Error::Eval(if parent_has {
                 format!(
                     "Missing modifier `{word}`.\n\nProperty `{name}` must be declared {word}, because it overrides a {word} property on parent class `{parent_class}`."
-                )
+                ).into()
             } else {
                 format!(
                     "Modifier `{word}` cannot be applied to property `{name}`.\n\nProperty `{name}` cannot be declared {word}, because it overrides a non-{word} property on parent class `{parent_class}`."
-                )
+                ).into()
             }));
         }
     }
@@ -1035,13 +1048,13 @@ pub(super) fn check_supertype(
     parent: Option<&Value>,
 ) -> Result<()> {
     if parent_name == class_name {
-        return Err(Error::Eval(format!(
+        return Err(Error::eval(format!(
             "Class `{}` cannot extend itself.",
             qualified_class_name(Some(&scope.runtime_type_identity(class_name)), class_name)
         )));
     }
     if scope.get_type_alias(parent_name).is_some() {
-        return Err(Error::Eval(format!(
+        return Err(Error::eval(format!(
             "`{parent_name}` is not a valid supertype."
         )));
     }
@@ -1049,7 +1062,7 @@ pub(super) fn check_supertype(
         Some(Value::Object(_, Some(source)))
             if source.type_name.is_some() && !source.is_open && !source.is_abstract =>
         {
-            Err(Error::Eval(format!(
+            Err(Error::eval(format!(
                 "Cannot extend non-open class `{}`.",
                 qualified_class_name(source.type_identity.as_deref(), parent_name)
             )))
@@ -1057,11 +1070,11 @@ pub(super) fn check_supertype(
         // Built-ins are bound to a marker string of their own name.
         None | Some(Value::String(_)) => {
             if EXTERNAL_CLASSES.contains(&parent_name) {
-                Err(Error::Eval(format!(
+                Err(Error::eval(format!(
                     "Cannot extend external class `{parent_name}`."
                 )))
             } else if CLOSED_STDLIB_CLASSES.contains(&parent_name) {
-                Err(Error::Eval(format!(
+                Err(Error::eval(format!(
                     "Cannot extend non-open class `{parent_name}`."
                 )))
             } else {
@@ -1094,7 +1107,7 @@ pub(super) fn check_instantiable(
         }
     }
     match class {
-        Some(Value::Object(_, Some(source))) if source.is_abstract => Err(Error::Eval(format!(
+        Some(Value::Object(_, Some(source))) if source.is_abstract => Err(Error::eval(format!(
             "Cannot instantiate abstract class `{}`.",
             qualified_class_name(
                 source.type_identity.as_deref(),
@@ -1118,19 +1131,19 @@ pub(super) fn check_instantiable(
                 && !(source.entries.is_empty()
                     && (source.poisoned_members.is_some() || !source.deprecated.is_empty())) =>
         {
-            Err(Error::Eval(format!(
+            Err(Error::eval(format!(
                 "Expected `{type_name}` to be a type, but it is not."
             )))
         }
         // Built-ins are bound to a marker string of their own name.
-        None if EXTERNAL_CLASSES.contains(&resolved) => Err(Error::Eval(format!(
+        None if EXTERNAL_CLASSES.contains(&resolved) => Err(Error::eval(format!(
             "Cannot instantiate, or amend an instance of, external class `{resolved}`."
         ))),
         Some(Value::String(name)) if EXTERNAL_CLASSES.contains(&name.as_ref()) => Err(Error::Eval(
-            format!("Cannot instantiate, or amend an instance of, external class `{name}`."),
+            format!("Cannot instantiate, or amend an instance of, external class `{name}`.").into(),
         )),
         None | Some(Value::String(_)) if ABSTRACT_STDLIB_CLASSES.contains(&resolved) => Err(
-            Error::Eval(format!("Cannot instantiate abstract class `{resolved}`.")),
+            Error::eval(format!("Cannot instantiate abstract class `{resolved}`.")),
         ),
         _ => Ok(()),
     }

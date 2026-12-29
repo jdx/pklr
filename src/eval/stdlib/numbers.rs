@@ -16,12 +16,12 @@ const FLOAT_INT_LIMIT: f64 = 9_223_372_036_854_775_808.0;
 
 fn float_to_int_error(x: f64) -> Error {
     if x.is_finite() {
-        Error::Eval(format!(
+        Error::eval(format!(
             "Cannot convert Float `{}` to Int because it is too large.",
             format_float(x)
         ))
     } else {
-        Error::Eval(format!(
+        Error::eval(format!(
             "Cannot convert non-finite Float `{}` to Int.",
             format_float(x)
         ))
@@ -273,7 +273,7 @@ pub(super) fn int_method(n: i64, name: &str, args: &[Value]) -> Option<Result<Va
             "toChar" => match u32::try_from(n).ok().and_then(char::from_u32) {
                 Some(c) => Value::String(c.to_string().into()),
                 None => {
-                    return Err(Error::Eval(format!(
+                    return Err(Error::eval(format!(
                         "Decimal `{}` is not a valid Unicode code point.",
                         group_digits(n)
                     )));

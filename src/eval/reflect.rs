@@ -639,7 +639,7 @@ impl Evaluator {
             return None;
         }
         let [arg] = args else {
-            return Some(Err(Error::Eval(format!(
+            return Some(Err(Error::eval(format!(
                 "Expected 1 function arguments but got {}.",
                 args.len()
             ))));
@@ -989,7 +989,8 @@ impl Evaluator {
                             format!(
                                 "Cannot find property `{}`.",
                                 crate::parser::method_name(name)
-                            ),
+                            )
+                            .into(),
                         ),
                     }
                 }
@@ -1121,11 +1122,13 @@ impl Evaluator {
         let mut values = Vec::with_capacity(annotations.len());
         for annotation in annotations {
             let expr = Expr::New(
-                Some(annotation.name.clone()),
+                Some(annotation.name.to_string()),
                 Arc::clone(&annotation.body),
                 Vec::new(),
             );
-            let value = self.eval_expr(&expr, scope, depth + 1)?;
+            let value = self
+                .eval_expr(&expr, scope, depth + 1)
+                .located(annotation.name.location())?;
             // An instance of a standard-library annotation class carries no
             // class of its own, so it names the annotation when printed.
             values.push(match value {

@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// `error`, raised where `expr` is written unless something inside it was
+/// recorded first.
+#[cold]
+fn located(mut error: Error, expr: &Expr) -> Error {
+    error.locate(expr.location());
+    error
+}
+
 impl Evaluator {
     /// Evaluate `expr`. Literals and plain name lookups, which are most of the
     /// expressions evaluated, are answered here without allocating the boxed
@@ -15,7 +23,9 @@ impl Evaluator {
         {
             return result;
         }
-        let result = self.eval_expr_boxed(expr, scope, depth);
+        let result = self
+            .eval_expr_boxed(expr, scope, depth)
+            .map_err(|error| located(error, expr));
         // A member read that selects one failed member raises its error.
         if self.failed_seen
             && let Ok(Value::Failed(message)) = &result
@@ -24,7 +34,7 @@ impl Evaluator {
                 Expr::Field(..) | Expr::NullSafeField(..) | Expr::Call(..) | Expr::Index(..)
             )
         {
-            return Err(Error::Eval(message.to_string()));
+            return Err(Error::eval(message.clone()));
         }
         result
     }
@@ -77,11 +87,11 @@ impl Evaluator {
                 })
                 .or_else(|| type_alias_value(name, scope))
                 .ok_or_else(|| {
-                    Error::Eval(
+                    Error::eval(
                         scope
                             .poison_of(name)
                             .cloned()
-                            .unwrap_or_else(|| format!("Cannot find property `{name}`.")),
+                            .unwrap_or_else(|| format!("Cannot find property `{name}`.").into()),
                     )
                 }),
             Expr::Lambda(params, body) => {
@@ -92,7 +102,8 @@ impl Evaluator {
                     && let Some((_, message)) =
                         self.deferred_const.get(&(Arc::as_ptr(&body) as usize))
                 {
-                    body = Arc::new(Expr::Throw(Box::new(Expr::String(Arc::clone(message)))));
+                    let raise = Expr::String(Arc::clone(message));
+                    body = Arc::new(Expr::Throw(ExprBox::at(raise, body.location().into())));
                 }
                 if needs_method_result_types(&body) {
                     capture_method_result_types(Arc::make_mut(&mut body), scope);
@@ -318,6 +329,7 @@ impl Evaluator {
                             // Inject a synthetic default property referencing the value type
                             let vt_name = mapping_value_type_base(&generic_params[1]).to_string();
                             src_entries.push(Entry::Property(Arc::new(Property {
+                                at: Default::default(),
                                 annotations: vec![],
                                 doc: None,
                                 modifiers: vec![],
@@ -376,8 +388,8 @@ impl Evaluator {
                             Arc::new([arg.to_string()]),
                             Arc::new(Expr::Binop(
                                 BinOp::Add,
-                                Box::new(Expr::Ident(arg.into())),
-                                Box::new(Expr::ObjectBody(entries.clone())),
+                                ExprBox::new(Expr::Ident(arg.into())),
+                                ExprBox::new(Expr::ObjectBody(entries.clone())),
                             )),
                             Arc::new(scope.flatten()),
                         ))
@@ -412,7 +424,7 @@ impl Evaluator {
                                 .as_deref()
                                 .and_then(|name| poisoned_member(scope, name.trim_end_matches('?')))
                         {
-                            return Err(Error::Eval(message));
+                            return Err(Error::eval(message));
                         }
                         // A name that is no class here, such as a `local`
                         // class of the module this one amends, is no type.
@@ -423,7 +435,7 @@ impl Evaluator {
                                 scope,
                             )
                         {
-                            return Err(Error::Eval(message));
+                            return Err(Error::eval(message));
                         }
                         check_instantiable(scope, type_name.as_deref(), base.as_ref())?;
                         if let Some(Value::Object(ref base_map, Some(ref base_src))) = base {
@@ -455,17 +467,19 @@ impl Evaluator {
                                             if !has_modifier(&p.modifiers, Modifier::Local)
                                                 && !base_names.contains(&p.name) =>
                                         {
-                                            return Err(Error::Eval(format!(
+                                            return Err(Error::eval(format!(
                                                 "cannot add property '{}' to non-open class",
                                                 p.name
-                                            )));
+                                            )))
+                                            .located(entry.location());
                                         }
                                         Entry::DynProperty(Expr::String(key), _)
                                             if !base_names.contains(&**key) =>
                                         {
-                                            return Err(Error::Eval(format!(
+                                            return Err(Error::eval(format!(
                                                 "cannot add property '{key}' to non-open class"
-                                            )));
+                                            )))
+                                            .located(entry.location());
                                         }
                                         _ => {}
                                     }
@@ -596,7 +610,7 @@ impl Evaluator {
                 self.raise_failed_members(&obj, field)?;
                 // Not behind `failed_seen`: a hidden member sets no flag.
                 if let Some(message) = failed_this_member(obj_expr, &obj, field, scope) {
-                    return Err(Error::Eval(message));
+                    return Err(Error::eval(message));
                 }
                 if let Value::Object(_, Some(source)) = &obj
                     && source.kind == ObjectKind::Reference
@@ -614,7 +628,7 @@ impl Evaluator {
                 if let Value::List(items) = &obj
                     && items.kind() == ListKind::Dynamic
                 {
-                    return Err(Error::Eval(format!(
+                    return Err(Error::eval(format!(
                         "Cannot find property `{field}` in object of type `Dynamic`."
                     )));
                 }
@@ -636,7 +650,7 @@ impl Evaluator {
                     && source.kind == ObjectKind::Mapping
                     && let Some(message) = mapping_property_error(field)
                 {
-                    return Err(Error::Eval(message));
+                    return Err(Error::eval(message));
                 }
                 // Built-in properties
                 match (&obj, field.as_str()) {
@@ -717,7 +731,7 @@ impl Evaluator {
                     // class it stands for.
                     Value::Object(map, source) => {
                         if let Some(message) = member_read_error(source.as_deref(), field) {
-                            return Err(Error::Eval(message));
+                            return Err(Error::eval(message));
                         }
                         let hidden = || {
                             let source = source.as_ref()?;
@@ -732,7 +746,7 @@ impl Evaluator {
                             .cloned()
                             .or_else(hidden)
                             .ok_or_else(|| {
-                                Error::Eval(
+                                Error::eval(
                                     missing_member_error(source, obj_expr, field, scope)
                                         .unwrap_or_else(|| {
                                             missing_property_message(
@@ -742,13 +756,14 @@ impl Evaluator {
                                                 scope,
                                                 &self.module_names,
                                             )
+                                            .into()
                                         }),
                                 )
                             })?;
                         self.warn_if_deprecated_access(source, field);
                         Ok(val)
                     }
-                    _ => Err(Error::Eval(format!(
+                    _ => Err(Error::eval(format!(
                         "cannot access field '{field}' on {}",
                         value_type_name(&obj)
                     ))),
@@ -790,7 +805,7 @@ impl Evaluator {
                 match obj {
                     Value::Object(map, source) => {
                         if let Some(message) = poisoned_member_error(source.as_deref(), &key_str) {
-                            return Err(Error::Eval(message));
+                            return Err(Error::eval(message));
                         }
                         map.get(&key_str)
                             .cloned()
@@ -810,13 +825,14 @@ impl Evaluator {
                                 _ => None,
                             })
                             .ok_or_else(|| {
-                                Error::Eval(
+                                Error::eval(
                                     missing_member_error(&source, obj_expr, &key_str, scope)
                                         .unwrap_or_else(|| {
                                             format!(
                                                 "Cannot find key `{}`.",
                                                 stdlib::render_value(&key)
                                             )
+                                            .into()
                                         }),
                                 )
                             })
@@ -838,7 +854,7 @@ impl Evaluator {
                                         &[("Collection", &Value::List(items.clone()))],
                                     )
                                 } else {
-                                    Error::Eval(message)
+                                    Error::eval(message)
                                 }
                             }),
                         _ => Err(stdlib::operator_not_defined(
@@ -851,16 +867,29 @@ impl Evaluator {
                 }
             }
             Expr::Call(func_expr, args) => {
-                if matches!(&**func_expr, Expr::Field(obj, _) if matches!(&**obj, Expr::Ident(name) if name == "super"))
+                // The members of an argument that are not of the parameter's
+                // type are said to be at the call. One that evaluation makes
+                // up is part of what is evaluated around it.
+                let outer = func_expr
+                    .location()
+                    .map(|at| std::mem::replace(&mut self.checked_at, Some(at).into()));
+                let result = if matches!(&**func_expr, Expr::Field(obj, _) if matches!(&**obj, Expr::Ident(name) if name == "super"))
                 {
                     self.eval_super_or_call(func_expr, args, scope, depth)
                 } else {
                     self.eval_call(func_expr, args, scope, depth)
+                };
+                if let Some(outer) = outer {
+                    self.checked_at = outer;
                 }
+                result
             }
             Expr::If(cond, then_expr, else_expr) => {
                 let c = self.eval_expr(cond, scope, depth + 1)?;
-                if expect_bool(&c)? {
+                let holds = expect_bool(&c)?;
+                // A `when` that became this `if` is recorded as itself.
+                self.record_condition(cond.location(), holds);
+                if holds {
                     self.eval_expr(then_expr, scope, depth + 1)
                 } else {
                     self.eval_expr(else_expr, scope, depth + 1)
@@ -924,7 +953,7 @@ impl Evaluator {
             }
             Expr::Is(expr, ty) => {
                 if let Some(message) = self.unresolved_type(ty, scope) {
-                    return Err(Error::Eval(message));
+                    return Err(Error::eval(message));
                 }
                 let val = self.eval_expr(expr, scope, depth + 1)?;
                 // A member that failed its own type check makes the value
@@ -937,17 +966,17 @@ impl Evaluator {
             }
             Expr::As(expr, ty) => {
                 if let Some(message) = self.unresolved_type(ty, scope) {
-                    return Err(Error::Eval(message));
+                    return Err(Error::eval(message));
                 }
                 let val = self.eval_expr(expr, scope, depth + 1)?;
                 if super::failed::type_holds_lazy(ty) {
-                    return self.coerce_lazy(val, ty, scope, depth);
+                    return self.coerce_lazy_at(val, ty, scope, depth, expr.location());
                 }
                 let matches = self.eval_type_check(&val, ty, scope, depth)?;
                 if matches {
                     Ok(val)
                 } else {
-                    Err(Error::Eval(
+                    Err(Error::eval(
                         self.type_mismatch_message(ty, &val, None, scope),
                     ))
                 }
@@ -957,17 +986,17 @@ impl Evaluator {
                 self.type_violation = None;
                 if !type_is_runtime_checkable(ty, scope) {
                     return match self.unresolved_type(ty, scope) {
-                        Some(message) => Err(Error::Eval(message)),
+                        Some(message) => Err(Error::eval(message)),
                         None => Ok(val),
                     };
                 }
                 if self.eager_param_checks == 0 && super::failed::type_holds_lazy(ty) {
-                    return self.coerce_lazy(val, ty, scope, depth);
+                    return self.coerce_lazy_at(val, ty, scope, depth, expr.location());
                 }
                 if self.eval_argument_check(&val, ty, scope, depth, &mut Vec::new())? {
                     Ok(val)
                 } else {
-                    Err(Error::Eval(
+                    Err(Error::eval(
                         self.mismatch_naming_element(ty, &val, scope, depth),
                     ))
                 }
@@ -982,7 +1011,7 @@ impl Evaluator {
                             Some(Value::Object(members, _)) if members.contains_key(&**name) => {
                                 template_scope.set(name, members[&**name].clone());
                             }
-                            _ => template_scope.declare_poisoned(name.clone(), message.to_string()),
+                            _ => template_scope.declare_poisoned(name.clone(), message.clone()),
                         },
                         value => template_scope.set(name, value.clone()),
                     }
@@ -995,7 +1024,7 @@ impl Evaluator {
             }
             Expr::Throw(msg_expr) => {
                 let msg = self.eval_expr(msg_expr, scope, depth + 1)?;
-                Err(Error::Eval(value_to_display(&msg)))
+                Err(Error::eval(value_to_display(&msg)))
             }
             Expr::Trace(expr, site) => {
                 let v = self.eval_expr(expr, scope, depth + 1)?;
@@ -1038,7 +1067,7 @@ impl Evaluator {
         depth: usize,
     ) -> Result<(i64, i64)> {
         let [start_expr, end_expr] = args else {
-            return Err(Error::Eval(format!(
+            return Err(Error::eval(format!(
                 "IntSeq() expects 2 arguments (start, end), got {}",
                 args.len()
             )));
@@ -1048,7 +1077,7 @@ impl Evaluator {
             match self.eval_expr(expr, scope, depth + 1)? {
                 Value::Int(n) => *slot = n,
                 other => {
-                    return Err(Error::Eval(format!(
+                    return Err(Error::eval(format!(
                         "IntSeq() expects Int arguments, got {}",
                         value_type_name(&other)
                     )));
@@ -1160,14 +1189,14 @@ impl Evaluator {
                 match r {
                     Value::Lambda(ref params, ..) => {
                         if params.len() != 1 {
-                            return Err(Error::Eval(format!(
+                            return Err(Error::eval(format!(
                                 "pipe operator requires a single-parameter function, got {}",
                                 params.len()
                             )));
                         }
                         self.apply_function(&r, &[l], scope, depth)
                     }
-                    r => Err(Error::Eval(format!(
+                    r => Err(Error::eval(format!(
                         "Operator `|>` is not defined for operand types `{}` and `{}`. \
                          Left operand : {} Right operand: {}",
                         pkl_class_name(&l),
@@ -1248,7 +1277,7 @@ impl Evaluator {
                                 Some(val) => local_scope.set(key, val.clone()),
                                 None => local_scope.poison(
                                     Name::from(*key),
-                                    format!("Cannot find property `{key}`."),
+                                    format!("Cannot find property `{key}`.").into(),
                                 ),
                             }
                         }
@@ -1269,7 +1298,7 @@ impl Evaluator {
         for prop in locals {
             local_scope.poison(
                 prop.name.clone(),
-                format!("Cannot find property `{}`.", prop.name),
+                format!("Cannot find property `{}`.", prop.name).into(),
             );
         }
         let mut done = vec![false; locals.len()];
@@ -1376,7 +1405,7 @@ impl Evaluator {
                         (Some(value), false) => Arc::new(Property {
                             value: Some(Expr::TemplateLocals(
                                 LocalBindings(Arc::new(env)),
-                                Box::new(value.clone()),
+                                ExprBox::new(value.clone()),
                             )),
                             ..(**prop).clone()
                         }),
@@ -1388,12 +1417,20 @@ impl Evaluator {
                 let i = lambda_indices[pos];
                 let prop = &locals[i];
                 if let Some(expr) = &prop.value {
-                    match this.eval_expr(expr, &eval_scope, depth).and_then(|val| {
-                        match &prop.type_ann {
-                            Some(ty) => this.check_local_value(val, ty, &eval_scope, depth),
+                    let evaluated = this
+                        .eval_expr(expr, &eval_scope, depth)
+                        .and_then(|val| match &prop.type_ann {
+                            Some(ty) => this.check_local_value(
+                                val,
+                                ty,
+                                &eval_scope,
+                                depth,
+                                prop.at.location(),
+                            ),
                             None => Ok(val),
-                        }
-                    }) {
+                        })
+                        .located(prop.at.location());
+                    match evaluated {
                         Ok(mut val) => {
                             if on_cycle[pos]
                                 && let Value::Lambda(params, body, captured) = val
@@ -1410,7 +1447,7 @@ impl Evaluator {
                                 } else {
                                     Arc::new(Expr::LateLocals(
                                         crate::parser::LateLocalBindings(Arc::new(visible)),
-                                        Box::new((*body).clone()),
+                                        ExprBox::new((*body).clone()),
                                     ))
                                 };
                                 val = Value::Lambda(params, body, captured);
@@ -1437,9 +1474,16 @@ impl Evaluator {
                         .and_then(|ty| crate::parser::mixin_typed_new(value_expr, ty));
                     this.eval_expr(mixin.as_ref().unwrap_or(value_expr), local_scope, depth)
                         .and_then(|value| match &prop.type_ann {
-                            Some(ty) => this.check_local_value(value, ty, local_scope, depth),
+                            Some(ty) => this.check_local_value(
+                                value,
+                                ty,
+                                local_scope,
+                                depth,
+                                prop.at.location(),
+                            ),
                             None => Ok(value),
                         })
+                        .located(prop.at.location())
                         .map(Some)
                 } else {
                     this.eval_property_with(prop, local_scope, depth, true)
@@ -1577,6 +1621,18 @@ pub(super) fn eval_simple_expr(
     depth: usize,
     max_depth: usize,
 ) -> Option<Result<Value>> {
+    match eval_simple(expr, scope, depth, max_depth) {
+        Some(Err(error)) => Some(Err(located(error, expr))),
+        result => result,
+    }
+}
+
+fn eval_simple(
+    expr: &Expr,
+    scope: &Scope,
+    depth: usize,
+    max_depth: usize,
+) -> Option<Result<Value>> {
     if depth > max_depth {
         return None;
     }
@@ -1601,11 +1657,11 @@ pub(super) fn eval_simple_expr(
             })
             .or_else(|| type_alias_value(name, scope))
             .ok_or_else(|| {
-                Error::Eval(
+                Error::eval(
                     scope
                         .poison_of(name)
                         .cloned()
-                        .unwrap_or_else(|| format!("Cannot find property `{name}`.")),
+                        .unwrap_or_else(|| format!("Cannot find property `{name}`.").into()),
                 )
             }),
         // An operator over simple operands, other than `|>` (a call) and an
@@ -1805,7 +1861,7 @@ pub(super) fn int_seq(start: i64, end: i64, step: i64) -> Result<Value> {
         0
     };
     if len > MAX_INT_SEQ_LEN {
-        return Err(Error::Eval(format!(
+        return Err(Error::eval(format!(
             "IntSeq({start}, {end}) with step {step} has {len} elements, more than the supported maximum of {MAX_INT_SEQ_LEN}"
         )));
     }
@@ -1838,7 +1894,7 @@ pub(super) fn collection_to_items(v: Value) -> Result<Vec<(Value, Value)>> {
     };
     for (_, member) in &items {
         if let Value::Failed(message) = member {
-            return Err(Error::Eval(message.to_string()));
+            return Err(Error::eval(message.clone()));
         }
     }
     Ok(items)
@@ -1864,7 +1920,7 @@ pub(super) fn check_iterable(value: &Value) -> Result<()> {
     match value {
         Value::List(_) => Ok(()),
         Value::Object(_, source) if source.as_ref().is_none_or(|s| s.type_name.is_none()) => Ok(()),
-        value => Err(Error::Eval(format!(
+        value => Err(Error::eval(format!(
             "Cannot iterate over value of type `{}`.",
             value_type_display(value)
         ))),
@@ -2001,9 +2057,9 @@ fn list_element_member(list: &Value, items: &ListValue, name: &str) -> Result<Va
             "a non-empty"
         };
         if items.kind() == ListKind::Listing {
-            return Error::Eval(format!("Expected {expected} Listing."));
+            return Error::eval(format!("Expected {expected} Listing."));
         }
-        Error::Eval(format!(
+        Error::eval(format!(
             "Expected {expected} collection.\nCollection: {}",
             crate::eval::render::display_value(list)
         ))
@@ -2024,7 +2080,7 @@ fn class_property_error(source: Option<&ObjectSource>, field: &str) -> Option<St
 /// The branch local a `let` binds, where it was made from one.
 fn deferred_local_value(value: Expr) -> Expr {
     Expr::Call(
-        Box::new(Expr::Ident(super::amend::DEFERRED_LOCAL.into())),
+        ExprBox::new(Expr::Ident(super::amend::DEFERRED_LOCAL.into())),
         vec![value],
     )
 }
@@ -2041,12 +2097,12 @@ fn throw_failed_reads(body: Arc<Expr>, refs: &HashSet<Name>, scope: &Scope) -> A
     if failed.is_empty() {
         return body;
     }
-    let throw = |message: &str| Expr::Throw(Box::new(Expr::String(message.into())));
+    use super::failed::throw_failure;
     if let Some((_, message)) = failed.iter().find(|(_, message)| {
         !super::failed::is_deferrable_member_failure(message)
             || super::failed::is_unresolved_name(message)
     }) {
-        return Arc::new(throw(message));
+        return Arc::new(throw_failure(message));
     }
     failed.sort_by(|a, b| a.0.cmp(b.0));
     Arc::new(
@@ -2055,8 +2111,8 @@ fn throw_failed_reads(body: Arc<Expr>, refs: &HashSet<Name>, scope: &Scope) -> A
             .fold(Arc::unwrap_or_clone(body), |body, (name, message)| {
                 Expr::Let(
                     name.to_string(),
-                    Box::new(deferred_local_value(throw(message))),
-                    Box::new(body),
+                    ExprBox::new(deferred_local_value(throw_failure(message))),
+                    ExprBox::new(body),
                 )
             }),
     )
@@ -2083,7 +2139,12 @@ fn is_this_expr(expr: &Expr, scope: &Scope) -> bool {
 /// in the object, but its failure is kept in the scope. A failed `local` of
 /// that name is not a member.
 #[inline(never)]
-fn failed_this_member(base: &Expr, object: &Value, field: &str, scope: &Scope) -> Option<String> {
+fn failed_this_member(
+    base: &Expr,
+    object: &Value,
+    field: &str,
+    scope: &Scope,
+) -> Option<EvalError> {
     let Expr::Ident(name) = base else {
         return None;
     };
@@ -2093,7 +2154,7 @@ fn failed_this_member(base: &Expr, object: &Value, field: &str, scope: &Scope) -
     if members.contains_key(field) {
         return None;
     }
-    let of = |level: &Scope| level.this_failure(field).map(str::to_string);
+    let of = |level: &Scope| level.this_failure(field).cloned();
     let message = if &**name == "this" {
         of(scope)
     } else {
@@ -2105,7 +2166,7 @@ fn failed_this_member(base: &Expr, object: &Value, field: &str, scope: &Scope) -
         own.then(|| of(scope)).flatten().or_else(|| match alias {
             ThisAlias::Local(level) => of(level),
             ThisAlias::Captured(failures) => match failures.get(field) {
-                Some(Value::String(message)) => Some(message.to_string()),
+                Some(Value::Failed(message)) => Some(message.clone()),
                 _ => None,
             },
         })
@@ -2116,8 +2177,9 @@ fn failed_this_member(base: &Expr, object: &Value, field: &str, scope: &Scope) -
 /// The error a read of `field` on an object with this source raises before the
 /// member is looked up, if any.
 #[inline(never)]
-fn member_read_error(source: Option<&ObjectSource>, field: &str) -> Option<String> {
-    poisoned_member_error(source, field).or_else(|| class_property_error(source, field))
+fn member_read_error(source: Option<&ObjectSource>, field: &str) -> Option<EvalError> {
+    poisoned_member_error(source, field)
+        .or_else(|| class_property_error(source, field).map(Into::into))
 }
 
 /// Whether `captured` binds the listing it holds as `this` under another name.

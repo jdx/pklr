@@ -1,4 +1,4 @@
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, SourceLocation, SourceText};
 use crate::lexer::{StringPart, Token, TokenKind};
 
 mod ast;
@@ -13,9 +13,9 @@ mod validate;
 
 pub use ast::BaseForm;
 pub use ast::{
-    Annotation, BinOp, Body, Entry, Expr, ForGenerator, GenericAlias, Import, LateLocalBindings,
-    LocalBindings, Modifier, Module, Property, StringInterpPart, TraceSite, TypeExpr, UnOp,
-    WhenGenerator,
+    Annotation, At, BinOp, Body, Entry, Expr, ExprBox, ForGenerator, GenericAlias, Import,
+    LateLocalBindings, LocalBindings, Modifier, Module, Property, SourceStr, StringInterpPart,
+    TraceSite, TypeExpr, UnOp, WhenGenerator,
 };
 pub(crate) use ast::{BodylessMethod, Declaration, MethodSignature, SourcePos};
 use ast::{
@@ -82,7 +82,7 @@ pub(crate) fn parse_type_name(name: &str) -> Result<TypeExpr> {
         return parse_type_name_with_alias_classes(name);
     }
     let tokens = crate::lexer::lex(name)?;
-    Parser::new(&tokens, name, "<type>").parse_type()
+    Parser::for_text(&tokens, name, "<type>", None).parse_type()
 }
 
 /// What [`alias_class_key`] starts with. Source cannot spell it: the lexer
@@ -135,7 +135,7 @@ fn parse_type_name_with_alias_classes(name: &str) -> Result<TypeExpr> {
             *ident = format!("{ALIAS_CLASS_PREFIX}{rest}");
         }
     }
-    Parser::new(&tokens, &text, "<type>").parse_type()
+    Parser::for_text(&tokens, &text, "<type>", None).parse_type()
 }
 
 /// The nesting limit of the parser and lexer on a stack of unknown size, such
@@ -288,6 +288,9 @@ struct Parser<'a> {
     enclosing: Vec<(&'a [Token], std::rc::Rc<std::cell::OnceCell<MethodScopes>>)>,
     source: &'a str,
     name: &'a str,
+    /// `source` and `name`, for the positions of the nodes parsed. `None` when
+    /// the text is a type name that evaluation made.
+    text: Option<std::sync::Arc<SourceText>>,
     /// See [`parse_embedded`].
     embedded: bool,
     pos: usize,

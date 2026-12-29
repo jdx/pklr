@@ -35,7 +35,7 @@ impl Evaluator {
         if *message == super::listing::PENDING_ELEMENT
             || message.starts_with(&format!("Cannot find {kind} `{name}` in "))
         {
-            return Err(Error::Eval(format!(
+            return Err(Error::eval(format!(
                 "Cannot find {kind} `{name}`.\n`{name}` is inherited from the amended or \
                  extended module: use `module.{name}{suffix}` here."
             )));
@@ -215,12 +215,12 @@ impl Resolver<'_> {
                 })
             }
             Entry::DynProperty(key, value) => self
-                .pair((key, around), (value, inside))
+                .exprs((key, around), (value, inside))
                 .map(|(key, value)| Entry::DynProperty(key, value)),
             Entry::Predicate(test, value) => {
                 // `this` is the member the predicate is asked about.
                 let member = inside.inside(&[]);
-                self.pair((test, &member), (value, inside))
+                self.exprs((test, &member), (value, inside))
                     .map(|(test, value)| Entry::Predicate(test, value))
             }
             Entry::Spread(value) => self.expr(value, around).map(Entry::Spread),
@@ -302,6 +302,16 @@ impl Resolver<'_> {
 
     fn pair(
         &self,
+        (left, left_at): (&ExprBox, &Position),
+        (right, right_at): (&ExprBox, &Position),
+    ) -> Option<(ExprBox, ExprBox)> {
+        let (new_left, new_right) = self.exprs((&**left, left_at), (&**right, right_at))?;
+        Some((left.with(new_left), right.with(new_right)))
+    }
+
+    /// Two expressions, when either changes.
+    fn exprs(
+        &self,
         (left, left_at): (&Expr, &Position),
         (right, right_at): (&Expr, &Position),
     ) -> Option<(Expr, Expr)> {
@@ -315,8 +325,8 @@ impl Resolver<'_> {
         ))
     }
 
-    fn boxed(&self, expr: &Expr, at: &Position) -> Option<Box<Expr>> {
-        self.expr(expr, at).map(Box::new)
+    fn boxed(&self, expr: &ExprBox, at: &Position) -> Option<ExprBox> {
+        self.expr(expr, at).map(|resolved| expr.with(resolved))
     }
 
     fn expr(&self, expr: &Expr, at: &Position) -> Option<Expr> {
@@ -325,11 +335,15 @@ impl Resolver<'_> {
             crate::stack::limit_hit();
             return None;
         }
-        let on_this = |name: &str| Expr::Field(Box::new(Expr::Ident("this".into())), name.into());
+        // An error of the read is one at the name.
+        let on_this = |name: &SourceStr| {
+            let this = ExprBox::at(Expr::Ident("this".into()), name.location().into());
+            Expr::Field(this, name.to_string())
+        };
         match expr {
             Expr::Ident(name) => {
                 (!at.this_is_module && self.properties.contains(name.as_str()) && !at.binds(name))
-                    .then(|| Expr::Constraint(Box::new(on_this(name)), BARE_NAME.into()))
+                    .then(|| Expr::Constraint(ExprBox::new(on_this(name)), BARE_NAME.into()))
             }
             Expr::Call(callee, args) => {
                 let resolved_callee = match &**callee {
@@ -339,8 +353,8 @@ impl Resolver<'_> {
                         // variable that holds a function.
                         && !at.binds(&crate::parser::method_key(name))
                         && !is_base_name(name))
-                    .then(|| Box::new(on_this(name))),
-                    callee => self.boxed(callee, at),
+                    .then(|| callee.with(on_this(name))),
+                    _ => self.boxed(callee, at),
                 };
                 let resolved: Vec<Option<Expr>> =
                     args.iter().map(|arg| self.expr(arg, at)).collect();
@@ -355,7 +369,7 @@ impl Resolver<'_> {
                 let bare = resolved_callee.is_some() && matches!(**callee, Expr::Ident(_));
                 let call = Expr::Call(resolved_callee.unwrap_or_else(|| callee.clone()), args);
                 Some(match bare {
-                    true => Expr::Constraint(Box::new(call), BARE_NAME.into()),
+                    true => Expr::Constraint(ExprBox::new(call), BARE_NAME.into()),
                     false => call,
                 })
             }
@@ -374,26 +388,24 @@ impl Resolver<'_> {
                 .map(|base| Expr::NullSafeField(base, name.clone())),
             Expr::Index(base, key) => self
                 .pair((base, at), (key, at))
-                .map(|(base, key)| Expr::Index(Box::new(base), Box::new(key))),
+                .map(|(base, key)| Expr::Index(base, key)),
             Expr::Binop(op, left, right) => self
                 .pair((left, at), (right, at))
-                .map(|(left, right)| Expr::Binop(*op, Box::new(left), Box::new(right))),
+                .map(|(left, right)| Expr::Binop(*op, left, right)),
             Expr::If(cond, then, otherwise) => {
                 let resolved_cond = self.boxed(cond, at);
                 let branches = self.pair((then, at), (otherwise, at));
                 if resolved_cond.is_none() && branches.is_none() {
                     return None;
                 }
-                let (then, otherwise) = match branches {
-                    Some((then, otherwise)) => (Box::new(then), Box::new(otherwise)),
-                    None => (then.clone(), otherwise.clone()),
-                };
+                let (then, otherwise) =
+                    branches.unwrap_or_else(|| (then.clone(), otherwise.clone()));
                 let cond = resolved_cond.unwrap_or_else(|| cond.clone());
                 Some(Expr::If(cond, then, otherwise))
             }
             Expr::Let(name, value, body) => self
                 .pair((value, at), (body, &at.binding([name.as_str()])))
-                .map(|(value, body)| Expr::Let(name.clone(), Box::new(value), Box::new(body))),
+                .map(|(value, body)| Expr::Let(name.clone(), value, body)),
             Expr::Lambda(params, body) => self
                 .expr(body, &at.binding(params.iter().map(String::as_str)))
                 .map(|resolved| {

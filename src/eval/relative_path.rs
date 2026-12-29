@@ -67,7 +67,7 @@ impl Evaluator {
                     .map(|segment| Value::String(segment.into()))
                     .collect::<Vec<_>>(),
             ))),
-            None => Err(Error::Eval(format!(
+            None => Err(Error::eval(format!(
                 "No descendent path exists between modules `{from}` and `{to}`."
             ))),
         })
