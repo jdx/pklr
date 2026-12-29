@@ -5,7 +5,7 @@
 
 use super::output::lexical_names;
 use super::*;
-use crate::parser::method_name;
+use crate::parser::{TypeExpr, method_name};
 
 /// The text of an `Expr::Constraint` around a read of `this` that a bare name
 /// became, which fails as the name would.
@@ -299,11 +299,13 @@ impl<'a> Resolver<'a> {
             Entry::Property(prop) => {
                 let value = prop.value.as_ref().map(|value| self.expr(value, inside));
                 let body = prop.body.as_ref().map(|body| self.object(body, inside));
-                let (value, body) = (value.flatten(), body.flatten());
-                (value.is_some() || body.is_some()).then(|| {
+                let ty = prop.type_ann.as_ref().map(|ty| self.ty(ty, inside));
+                let (value, body, ty) = (value.flatten(), body.flatten(), ty.flatten());
+                (value.is_some() || body.is_some() || ty.is_some()).then(|| {
                     Entry::Property(Arc::new(Property {
                         value: value.or_else(|| prop.value.clone()),
                         body: body.or_else(|| prop.body.clone()),
+                        type_ann: ty.or_else(|| prop.type_ann.clone()),
                         ..(**prop).clone()
                     }))
                 })
@@ -419,6 +421,68 @@ impl<'a> Resolver<'a> {
         ))
     }
 
+    /// `value` and the type `ty` written with it, when either changes.
+    fn typed(&self, value: &ExprBox, ty: &TypeExpr, at: &Position) -> Option<(ExprBox, TypeExpr)> {
+        let (new_value, new_ty) = (self.boxed(value, at), self.ty(ty, at));
+        (new_value.is_some() || new_ty.is_some()).then(|| {
+            (
+                new_value.unwrap_or_else(|| value.clone()),
+                new_ty.unwrap_or_else(|| ty.clone()),
+            )
+        })
+    }
+
+    /// `ty` with the names its constraints read around an amendment renamed.
+    /// The names of types stay.
+    fn ty(&self, ty: &TypeExpr, at: &Position) -> Option<TypeExpr> {
+        if matches!(self.names, Names::Inherited { .. }) {
+            return None;
+        }
+        let all = |types: &[TypeExpr]| {
+            let changed: Vec<_> = types.iter().map(|ty| self.ty(ty, at)).collect();
+            changed.iter().any(Option::is_some).then(|| {
+                let types = types.iter().zip(changed);
+                types
+                    .map(|(ty, changed)| changed.unwrap_or_else(|| ty.clone()))
+                    .collect()
+            })
+        };
+        match ty {
+            TypeExpr::Named(_) => None,
+            TypeExpr::Nullable(inner) => self
+                .ty(inner, at)
+                .map(|inner| TypeExpr::Nullable(Box::new(inner))),
+            TypeExpr::Union(members) => all(members).map(TypeExpr::Union),
+            TypeExpr::Generic(name, args) => {
+                all(args).map(|args| TypeExpr::Generic(name.clone(), args))
+            }
+            // `this` is the value that is checked.
+            TypeExpr::Constrained(base, constraint, form) => self
+                .constraint(constraint, &at.inside(&[]))
+                .map(|constraint| TypeExpr::Constrained(base.clone(), constraint, *form)),
+        }
+    }
+
+    /// The constraints of a type, each with its source text.
+    fn constraint(&self, constraint: &ExprBox, at: &Position) -> Option<ExprBox> {
+        let changed = match &**constraint {
+            Expr::Constraint(inner, text) => Expr::Constraint(self.boxed(inner, at)?, text.clone()),
+            Expr::Binop(op, left, right) => {
+                let changed = (self.constraint(left, at), self.constraint(right, at));
+                if changed.0.is_none() && changed.1.is_none() {
+                    return None;
+                }
+                Expr::Binop(
+                    *op,
+                    changed.0.unwrap_or_else(|| left.clone()),
+                    changed.1.unwrap_or_else(|| right.clone()),
+                )
+            }
+            inner => self.expr(inner, at)?,
+        };
+        Some(constraint.with(changed))
+    }
+
     fn boxed(&self, expr: &ExprBox, at: &Position) -> Option<ExprBox> {
         self.expr(expr, at).map(|resolved| expr.with(resolved))
     }
@@ -496,9 +560,11 @@ impl<'a> Resolver<'a> {
                     self.lambdas.borrow_mut().push(changed);
                     Expr::Lambda(params.clone(), resolved)
                 }),
-            Expr::Is(value, ty) => self.boxed(value, at).map(|v| Expr::Is(v, ty.clone())),
-            Expr::As(value, ty) => self.boxed(value, at).map(|v| Expr::As(v, ty.clone())),
-            Expr::Checked(value, ty) => self.boxed(value, at).map(|v| Expr::Checked(v, ty.clone())),
+            Expr::Is(value, ty) => self.typed(value, ty, at).map(|(v, ty)| Expr::Is(v, ty)),
+            Expr::As(value, ty) => self.typed(value, ty, at).map(|(v, ty)| Expr::As(v, ty)),
+            Expr::Checked(value, ty) => self
+                .typed(value, ty, at)
+                .map(|(v, ty)| Expr::Checked(v, ty)),
             Expr::Unop(op, value) => self.boxed(value, at).map(|v| Expr::Unop(*op, v)),
             Expr::Throw(value) => self.boxed(value, at).map(Expr::Throw),
             Expr::Trace(value, site) => self.boxed(value, at).map(|v| Expr::Trace(v, site.clone())),

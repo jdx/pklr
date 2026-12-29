@@ -248,3 +248,22 @@ fn the_output_value_of_a_module_renders_neither_hidden_members_nor_classes() {
         }))
     );
 }
+
+#[test]
+fn a_type_constraint_in_an_amendment_reads_the_names_around_it() {
+    let lib = ("lib.pkl", "x: Int = 0\n");
+    let amended = |value: &str| {
+        let source = format!("import \"lib.pkl\"\nlocal limit = 5\nr = (lib) {{ x = {value} }}\n");
+        eval(&[lib, ("main.pkl", &source)])
+    };
+    for value in [
+        "1 as Int(this < limit)",
+        "if (1 is Int(this < limit)) 1 else 2",
+        "((n: Int(isBetween(0, limit))) -> n).apply(1)",
+        "new Dynamic { local q: List<Int(this < limit)> = List(1); z = q.first }.z",
+    ] {
+        assert_eq!(amended(value).unwrap()["r"]["x"], 1, "{value}");
+    }
+    let error = amended("let (v: Int(this < limit) = 9) v").unwrap_err();
+    assert!(error.contains("`this < limit` violated"), "{error}");
+}
