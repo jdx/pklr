@@ -802,9 +802,9 @@ pub(super) struct LateFailures {
     module: Value,
 }
 
-/// Starts a name a function captured from a scope inside the module's, which
-/// has a member of that name too.
-const INNER_BINDING: &str = "\0pklr:inner:";
+/// The names a function captured from scopes inside the module's, which has
+/// members of those names too.
+const INNER_BINDINGS: &str = "\0pklr:inner.bindings";
 
 impl LateFailures {
     fn is_copy(&self, value: &Value) -> bool {
@@ -907,10 +907,14 @@ impl LateFailures {
                 scope.set(name, value);
             }
         }
+        let inner = match captured.get(INNER_BINDINGS) {
+            Some(Value::Object(names, _)) => Some(names),
+            _ => None,
+        };
         for (name, message) in &self.members {
             scope.set_member_poison(name, Some(message.clone()));
             if captured.contains_key(&**name)
-                && !captured.contains_key(&*format!("{INNER_BINDING}{name}"))
+                && !inner.is_some_and(|names| names.contains_key(&**name))
             {
                 scope.poison(name.clone(), message.clone());
             }
@@ -924,29 +928,41 @@ fn map_address(map: &Arc<ObjectMap>) -> usize {
 }
 
 impl Scope {
-    /// Marks each name in `captured` that is bound inside the module's scope
-    /// while the module has a member of the same name.
+    /// Records in `captured` which of its names are bound inside the module's
+    /// scope while the module binds them too.
     pub(super) fn capture_inner_bindings(&self, captured: &mut ScopeMap) {
-        let is_inner = |name: &str| {
-            let mut level = Some(self);
-            let mut inner = false;
-            while let Some(scope) = level {
-                let binds = scope.vars.contains_key(name) || scope.poisoned.contains_key(name);
-                if scope.vars.contains_key("module") {
-                    let marker = format!("{INNER_BINDING}{name}");
-                    return binds && (inner || scope.vars.contains_key(&*marker));
-                }
-                inner |= binds;
-                level = scope.parent.as_deref();
+        let mut inside = Vec::new();
+        let mut module = self;
+        while !module.vars.contains_key("module") {
+            if !module.vars.is_empty() {
+                inside.push(module);
             }
-            false
+            let Some(parent) = module.parent.as_deref() else {
+                return;
+            };
+            module = parent;
+        }
+        // The function being called had captured some already.
+        let known = match module.vars.get(INNER_BINDINGS) {
+            Some(Value::Object(names, _)) => Some(names),
+            _ => None,
         };
-        let inner: Vec<_> = captured
+        if inside.is_empty() && known.is_none() {
+            return;
+        }
+        let names: ObjectMap = captured
             .keys()
-            .filter(|name| !name.starts_with('\0') && is_inner(name))
-            .map(|name| nm(format!("{INNER_BINDING}{name}")))
+            .filter(|name| !matches!(&***name, "this" | "module" | "super"))
+            .filter(|name| {
+                module.vars.contains_key(&***name)
+                    && (known.is_some_and(|known| known.contains_key(&***name))
+                        || inside.iter().any(|scope| scope.vars.contains_key(&***name)))
+            })
+            .map(|name| (name.clone(), Value::Null))
             .collect();
-        captured.extend(inner.into_iter().map(|name| (name, Value::Null)));
+        if !names.is_empty() {
+            captured.insert(nm(INNER_BINDINGS), Value::Object(Arc::new(names), None));
+        }
     }
 }
 

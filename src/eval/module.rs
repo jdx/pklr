@@ -1097,6 +1097,9 @@ impl Evaluator {
         scope.set("this", Value::Object(Arc::clone(&all_props), None));
         scope.set("module", Value::Object(Arc::clone(&all_props), None));
         self.keep_module_copy(depth, &all_props);
+        if depth == 0 {
+            self.output_namespace = scope.type_namespace.clone();
+        }
 
         let ModuleMembers {
             class_names,

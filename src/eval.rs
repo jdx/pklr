@@ -147,6 +147,8 @@ pub struct Evaluator {
     late_failures: Option<Arc<failed::LateFailures>>,
     /// What `module` named at each step of evaluating the module being output.
     module_copies: Vec<std::sync::Weak<ObjectMap>>,
+    /// The type namespace of that module's scope.
+    output_namespace: Option<String>,
     /// Set for the last retry of a body's failed properties: a bare name
     /// that still does not resolve then becomes a failed member.
     defer_unresolved_names: bool,
