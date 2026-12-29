@@ -358,6 +358,21 @@ fn a_computed_null_is_an_explicit_null() {
 }
 
 #[test]
+fn an_amended_null_is_checked_against_the_type_its_module_names() {
+    let base = "open module base\nlocal typealias T = Dynamic(this.toMap().length < 2)\n\
+                typealias U = Dynamic\nt: T? = null\nu: U? = null\n";
+    let base = ("base.pkl", base);
+    let child = "extends \"base.pkl\"\nlocal typealias U = Int\nt { a = 1 }\nu { a = 5 }\n";
+    let json = eval(&[base, ("child.pkl", child)]).unwrap();
+    assert_eq!(json, serde_json::json!({"t": {"a": 1}, "u": {"a": 5}}));
+    let child = "extends \"base.pkl\"\nlocal typealias T = Dynamic\nt { a = 1; b = 2 }\n";
+    fails_with(
+        &[base, ("child.pkl", child)],
+        "Type constraint `this.toMap().length < 2` violated.",
+    );
+}
+
+#[test]
 fn a_failed_member_the_output_does_not_read_does_not_fail_it() {
     for body in ["explicit {}", "port = throw(\"x\")"] {
         let child = format!("amends \"base.pkl\"\n{body}\noutput {{ value = 1 }}\n");

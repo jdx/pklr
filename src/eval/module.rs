@@ -984,6 +984,7 @@ impl Evaluator {
             &late_inherited_properties,
             super_members.as_ref().unwrap_or(&base_obj),
         );
+        let written_body = &module.body;
         let module = from_nulls.as_ref().unwrap_or(module);
 
         if (module.amends.is_some() || module.extends.is_some()) && super_members.is_none() {
@@ -1046,9 +1047,9 @@ impl Evaluator {
         // cannot yet be evaluated stays lazy too.
         let synthesized_inherited_types: HashSet<&str> = typed_body
             .as_ref()
+            .or(from_nulls.as_ref().map(|module| &module.body))
             .map(|typed| {
-                module
-                    .body
+                written_body
                     .iter()
                     .zip(typed.iter())
                     .filter_map(|(original, typed)| match (original, typed) {
@@ -1964,6 +1965,7 @@ impl Evaluator {
     /// module amending or extending it may replace them. A failure stays
     /// attached to the member.
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn inherited_value_type_failures(
         &mut self,
         body: &Body,
