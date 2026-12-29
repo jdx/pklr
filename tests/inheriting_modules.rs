@@ -554,6 +554,17 @@ fn an_inherited_output_fails_with_the_member_it_reads() {
             Ok(serde_json::json!(1))
         );
     }
+    let base = (
+        "base.pkl",
+        "open module base\nport: Int = 1\nother: Int = 2\noutput { value = module.port }\n",
+    );
+    let child = "amends \"base.pkl\"\nport = throw(\"broken\")\n";
+    fails_with(&[base, ("child.pkl", child)], "broken");
+    let child = "amends \"base.pkl\"\nother = throw(\"broken\")\n";
+    assert_eq!(
+        eval(&[base, ("child.pkl", child)]),
+        Ok(serde_json::json!(1))
+    );
     // Nor does it read a `local` of the child in place of a failed member.
     let base = (
         "base.pkl",
