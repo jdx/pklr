@@ -103,7 +103,7 @@ pub(super) fn resolve_inherited_names(
 /// is replaced.
 pub(super) fn rename_surrounding_names(entries: &Body, rename: &Rename) -> Option<Body> {
     let mut own = Vec::new();
-    bind_members(entries, &mut own);
+    bind_members(entries.iter(), &mut own);
     let at_module = Position {
         this_is_module: true,
         bound: own,

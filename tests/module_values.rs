@@ -1,5 +1,5 @@
 //! Modules used as values: amended, rendered, and read from. Every case was
-//! compared with pkl 0.33.2.
+//! compared with pkl 0.33.2; the messages of errors can differ.
 
 #![cfg(feature = "native-io")]
 
@@ -214,4 +214,19 @@ fn an_imported_module_does_not_render_its_hidden_members() {
         eval(&[lib, ("main.pkl", source)]),
         Ok(serde_json::json!({"r": {"v": 2}, "s": 1, "t": {"v": 6}, "u": 5}))
     );
+}
+
+#[test]
+fn a_module_value_takes_the_properties_of_a_spread_object_only() {
+    let spread = |value: &str| {
+        with_base(&format!(
+            "import \"base.pkl\"\nhidden s = 1\nr = (base) {{ ...{value} }}\n"
+        ))
+    };
+    let json = spread("new Dynamic { name = \"y\" }").unwrap();
+    assert_eq!(json["r"]["greeting"], "hello y");
+    for value in ["base", "module", "Map(\"name\", \"y\")"] {
+        let error = spread(value).unwrap_err();
+        assert!(error.contains("Cannot spread a module"), "{value}: {error}");
+    }
 }

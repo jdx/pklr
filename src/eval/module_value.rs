@@ -331,8 +331,15 @@ impl Evaluator {
                     else {
                         return Ok(None);
                     };
-                    if source.is_none_or(|source| source.kind == ObjectKind::Mapping) {
-                        return Ok(None);
+                    match source {
+                        Some(source) if source.kind == ObjectKind::Mapping => return Ok(None),
+                        Some(source) if !source.is_module && !source.is_module_binding() => {}
+                        // A module that hides nothing has no source either.
+                        _ => {
+                            return Err(Error::Eval(
+                                "Cannot spread a module or a `Map` into a module.".into(),
+                            ));
+                        }
                     }
                     body.extend(members.iter().map(|(name, value)| {
                         let bindings = LocalBindings(Arc::new(vec![(name.clone(), value.clone())]));
