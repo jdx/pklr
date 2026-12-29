@@ -1307,7 +1307,8 @@ impl Evaluator {
         if resolving.contains(&key) {
             return Err(Error::eval(format!("type alias '{name}' refers to itself")));
         }
-        let inner = alias_parameter_scope(declaring, use_scope, &params, args);
+        let compares_class = leads_to_class(body, declaring, 0);
+        let inner = alias_parameter_scope(declaring, use_scope, &params, args, compares_class);
         let body = body.clone();
         // The parameters shadow aliases of the same name that are being
         // resolved outside, so the body starts with its own guard.
@@ -2070,11 +2071,13 @@ fn top_level_error_type(ty: &crate::parser::TypeExpr, scope: &Scope) -> String {
 
 /// The scope the body of a generic alias declared in `declaring` resolves in,
 /// with each of its `params` standing for the argument written in `use_scope`.
+/// `compares_class` is set when the body leads to a `Class<T>`.
 pub(super) fn alias_parameter_scope(
     declaring: &Scope,
     use_scope: &Scope,
     params: &[&str],
     args: &[crate::parser::TypeExpr],
+    compares_class: bool,
 ) -> Scope {
     use crate::parser::TypeExpr;
     let mut inner = declaring.child();
@@ -2088,16 +2091,20 @@ pub(super) fn alias_parameter_scope(
             _ => arg,
         };
         // A class that has the name of another one where the alias is declared
-        // needs a name of its own there.
+        // needs a name of its own there. One that has no meaning there needs
+        // it only to be told apart from others: elsewhere the name it was
+        // written with finds it, and is the one errors show.
         if let TypeExpr::Named(name) = written
-            && let Some(Value::Object(_, Some(class))) = use_scope.get(name)
+            && let Some(value) = resolve_dotted(use_scope, name)
+            && let Value::Object(_, Some(class)) = &value
             && class.kind == ObjectKind::Class
-            && let Some(Value::Object(_, Some(other))) = declaring.get(name)
-            && other.type_identity != class.type_identity
-            && let Some(class) = use_scope.get(name)
+            && match resolve_dotted(declaring, name) {
+                Some(Value::Object(_, Some(other))) => other.type_identity != class.type_identity,
+                _ => compares_class,
+            }
         {
             let own_name = format!("\0argument:{name}");
-            inner.set(own_name.as_str(), class.clone());
+            inner.set(own_name.as_str(), value);
             inner.set_type_alias(*param, TypeExpr::Named(own_name));
             continue;
         }
@@ -2109,6 +2116,28 @@ pub(super) fn alias_parameter_scope(
         inner.set_type_alias(*param, written.clone());
     }
     inner
+}
+
+/// Whether `body`, written in `declaring`, is a `Class<T>`, directly or
+/// through other generic aliases.
+fn leads_to_class(body: &crate::parser::TypeExpr, declaring: &Scope, depth: usize) -> bool {
+    use crate::parser::TypeExpr;
+    match body {
+        TypeExpr::Generic(name, _) if name == "Class" => true,
+        TypeExpr::Generic(name, _) if depth < 16 => {
+            match declaring.get_type_alias(&generic_alias_key(name)) {
+                Some(TypeExpr::Generic(_, target)) => target
+                    .first()
+                    .is_some_and(|target| leads_to_class(target, declaring, depth + 1)),
+                _ => false,
+            }
+        }
+        TypeExpr::Nullable(inner) => leads_to_class(inner, declaring, depth),
+        TypeExpr::Union(alternatives) => alternatives
+            .iter()
+            .any(|alternative| leads_to_class(alternative, declaring, depth)),
+        _ => false,
+    }
 }
 
 /// The name a generic type alias's parameters and written target are kept

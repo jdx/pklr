@@ -615,3 +615,37 @@ fn an_instance_has_the_class_that_its_parent_names_by_an_alias() {
         ],
     );
 }
+
+#[test]
+fn an_alias_argument_names_the_class_of_the_module_that_writes_it() {
+    let dir = std::env::temp_dir().join(format!("pklr-alias-argument-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("other.pkl"),
+        "import \"pkl:base\" as b\nopen class Annotation {}\n\
+         typealias Ann = b.Annotation\ntypealias Wrap<T> = Class<T>\n\
+         typealias Twice<T> = Wrap<T>\ntypealias Same<T> = T\n",
+    )
+    .unwrap();
+    let main = dir.join("main.pkl");
+    std::fs::write(
+        &main,
+        "import \"pkl:base\" as b\nimport \"other.pkl\"\n\
+         twice = Int is other.Twice<K>\nsame: other.Same<K> = new { a = 2 }\n\
+         class String {}\nclass K { a: Int = 1 }\nclass Mark extends other.Ann {}\n\
+         own = String is other.Wrap<String>\nlibrary = b.String is other.Wrap<String>\n\
+         k = K is other.Wrap<K>\nint = Int is other.Wrap<K>\n\
+         marks = List(new Mark {}).filterIsInstance(b.Annotation).length\n\
+         others = List(new Mark {}).filterIsInstance(other.Annotation).length\n",
+    )
+    .unwrap();
+    let json = pklr::eval_to_json(&main);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        json.unwrap(),
+        serde_json::json!({
+            "own": true, "library": false, "k": true, "int": false,
+            "twice": false, "same": {"a": 2}, "marks": 1, "others": 0
+        })
+    );
+}

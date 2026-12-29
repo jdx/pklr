@@ -203,7 +203,7 @@ impl Evaluator {
         {
             return Some((args[index].clone(), scope.clone()));
         }
-        let inner = typecheck::alias_parameter_scope(&declaring, scope, &params, args);
+        let inner = typecheck::alias_parameter_scope(&declaring, scope, &params, args, true);
         Some((body.clone(), inner))
     }
 
