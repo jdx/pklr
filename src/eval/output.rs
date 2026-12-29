@@ -975,12 +975,21 @@ impl Evaluator {
             let value = if from_base {
                 snapshot.and_then(|snapshot| snapshot.values.get(name.as_ref()))
             } else {
-                scope.get(&name)
+                // The member of the module, not a `local` that the amending
+                // module declares under the same name.
+                match scope.get("module") {
+                    Some(Value::Object(members, _)) => members.get(&*name),
+                    _ => None,
+                }
+                .or_else(|| scope.get(&name))
             };
-            if let Some(value) = value {
-                base_scope.set(name.clone(), value.clone());
-            } else if !from_base && let Some(message) = scope.poison_of(&name) {
+            let failed = scope
+                .poison_of(&Scope::member_poison_key(&name))
+                .filter(|_| !from_base);
+            if let Some(message) = failed {
                 base_scope.poison(name.clone(), message.clone());
+            } else if let Some(value) = value {
+                base_scope.set(name.clone(), value.clone());
             }
             let alias = if from_base {
                 snapshot

@@ -158,7 +158,7 @@ impl Position {
 fn bind_members<'a>(entries: impl IntoIterator<Item = &'a Entry>, names: &mut Vec<Name>) {
     for entry in entries {
         match entry {
-            Entry::Property(prop) => names.push(name_of(method_name(&prop.name))),
+            Entry::Property(prop) => names.push(prop.name.clone()),
             Entry::ForGenerator(generator) => bind_members(generator.body.iter(), names),
             Entry::WhenGenerator(generator) => {
                 bind_members(generator.body.iter(), names);
@@ -335,7 +335,9 @@ impl Resolver<'_> {
                 let resolved_callee = match &**callee {
                     Expr::Ident(name) => (!at.this_is_module
                         && self.methods.contains(name.as_str())
-                        && !at.binds(name)
+                        // A call finds a method only, not a property or a
+                        // variable that holds a function.
+                        && !at.binds(&crate::parser::method_key(name))
                         && !is_base_name(name))
                     .then(|| Box::new(on_this(name))),
                     callee => self.boxed(callee, at),

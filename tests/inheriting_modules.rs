@@ -478,6 +478,16 @@ fn an_inherited_output_that_reads_a_value_of_the_wrong_type_fails() {
         &[files[0], files[1], ("top.pkl", "amends \"values.pkl\"\n")],
         "Type constraint `isBetween(0, 65535)` violated.",
     );
+    // A `local` of the amending module is not the member it reads.
+    let local = |parent: &str| format!("amends \"{parent}.pkl\"\nlocal port = 3\n");
+    fails_with(
+        &[files[0], files[1], ("top.pkl", &local("values"))],
+        "Type constraint `isBetween(0, 65535)` violated.",
+    );
+    assert_eq!(
+        eval(&[files[0], ("top.pkl", &local("base"))]),
+        Ok(serde_json::json!(1))
+    );
 }
 
 #[test]
@@ -507,4 +517,24 @@ fn a_class_does_not_read_a_local_of_its_parent_class() {
         &[base, ("child.pkl", child)],
         "Cannot find property `port`.",
     );
+}
+
+#[test]
+fn a_call_does_not_find_an_inherited_method_through_a_property_or_variable() {
+    let base = (
+        "base.pkl",
+        "open module base\nd: Dynamic\nfunction f(x) = x + 1\n",
+    );
+    for body in [
+        "f = 0; p = f(1)",
+        "f = (x) -> 9; p = f(1)",
+        "p = let (f = (x) -> 9) f(1)",
+        "local f = (x) -> 9; p = f(1)",
+    ] {
+        let child = format!("extends \"base.pkl\"\nd {{ {body} }}\n");
+        fails_with(&[base, ("child.pkl", &child)], "Cannot find method `f`.");
+    }
+    let child = "extends \"base.pkl\"\nd { local function f(x) = 9; p = f(1) }\n";
+    let json = eval(&[base, ("child.pkl", child)]).unwrap();
+    assert_eq!(json["d"]["p"], 9);
 }
