@@ -974,7 +974,10 @@ impl Scope {
         // module.
         let of_module = self.is_call
             && !self.declared.contains(name)
-            && !matches!(self.vars.get("this"), Some(Value::Object(_, Some(_))));
+            && !matches!(
+                self.vars.get("this"),
+                Some(Value::Object(_, Some(source))) if !source.is_module
+            );
         self.vars.contains_key(name) && !of_module
     }
 
