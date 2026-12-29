@@ -538,3 +538,51 @@ fn a_call_does_not_find_an_inherited_method_through_a_property_or_variable() {
     let json = eval(&[base, ("child.pkl", child)]).unwrap();
     assert_eq!(json["d"]["p"], 9);
 }
+
+#[test]
+fn an_inherited_output_fails_with_the_member_it_reads() {
+    let base = (
+        "base.pkl",
+        "open module base\nport: Int = 1\nother: Int = 2\noutput { value = port }\n",
+    );
+    for keyword in ["amends", "extends"] {
+        let child = format!("{keyword} \"base.pkl\"\nport = throw(\"broken\")\n");
+        fails_with(&[base, ("child.pkl", &child)], "broken");
+        let child = format!("{keyword} \"base.pkl\"\nother = throw(\"broken\")\n");
+        assert_eq!(
+            eval(&[base, ("child.pkl", &child)]),
+            Ok(serde_json::json!(1))
+        );
+    }
+    // Nor does it read a `local` of the child in place of a failed member.
+    let base = (
+        "base.pkl",
+        "open module base\nn: Int = throw(\"broken\")\noutput { value = n }\n",
+    );
+    let child = "extends \"base.pkl\"\nlocal n = 3\n";
+    let error = eval(&[base, ("child.pkl", child)]).unwrap_err();
+    assert!(error.contains("n"), "{error}");
+}
+
+#[test]
+fn an_output_that_a_generator_sets_reports_an_inherited_type_failure() {
+    let base = (
+        "base.pkl",
+        "open module base\nport: UInt16 = 99999\nn: Any = 1\n",
+    );
+    for output in [
+        "output { when (true) { value = module } }",
+        "m = module\noutput { when (true) { value = m } }",
+    ] {
+        let child = format!("extends \"base.pkl\"\n{output}\n");
+        fails_with(
+            &[base, ("child.pkl", &child)],
+            "Type constraint `isBetween(0, 65535)` violated.",
+        );
+    }
+    let child = "extends \"base.pkl\"\noutput { when (true) { value = 1 } }\n";
+    assert_eq!(
+        eval(&[base, ("child.pkl", child)]),
+        Ok(serde_json::json!(1))
+    );
+}

@@ -1197,6 +1197,8 @@ impl Evaluator {
                     return Err(Error::Eval(message.clone()));
                 }
                 self.rendered_member_failed |= rendered;
+                // `module` can still hold the value this one replaced.
+                scope.set_member_poison(&prop.name, Some(message.clone()));
                 poisoned_members.insert(
                     prop.name.clone(),
                     PoisonedMember {

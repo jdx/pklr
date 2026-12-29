@@ -682,7 +682,7 @@ impl Evaluator {
             let base_scope;
             let scope = match base {
                 Some(base) => {
-                    base_scope = self.base_module_scope(scope, base, prop);
+                    base_scope = self.base_module_scope(module, scope, base, prop);
                     &base_scope
                 }
                 None => scope,
@@ -853,11 +853,13 @@ impl Evaluator {
                 .collect()
         };
         let sets_value = |prop: &Property| {
+            // Generators can set it too.
+            let names = prop
+                .body
+                .as_ref()
+                .map(|body| super::body_property_names(body));
             prop.value.is_some()
-                || prop.body.iter().flat_map(|body| body.iter()).any(|entry| {
-                    matches!(entry, Entry::Property(member)
-                        if matches!(&*member.name, "value" | "text"))
-                })
+                || names.is_some_and(|names| names.contains("value") || names.contains("text"))
         };
         let output = members("output");
         if !output.iter().any(|prop| sets_value(prop)) {
@@ -917,7 +919,13 @@ impl Evaluator {
     /// values. Keep that scope detached: renderer lambdas that construct a
     /// value capture a whole scope for type resolution, and retaining every
     /// final module binding for each converted value is unbounded in practice.
-    fn base_module_scope(&mut self, scope: &Scope, base: &BaseModule, output: &Property) -> Scope {
+    fn base_module_scope(
+        &mut self,
+        module: &Module,
+        scope: &Scope,
+        base: &BaseModule,
+        output: &Property,
+    ) -> Scope {
         let mut base_scope = Scope {
             type_namespace: scope.type_namespace.clone(),
             ..Scope::default()
@@ -941,6 +949,16 @@ impl Evaluator {
             .filter(|key| self.module_scopes.contains_key(key))
             .unwrap_or_else(|| base.path.clone());
         let snapshot = self.module_scopes.get(&key);
+        let child_locals: rustc_hash::FxHashSet<super::Name> = module
+            .body
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Property(prop) if super::has_modifier(&prop.modifiers, Modifier::Local) => {
+                    Some(prop.name.clone())
+                }
+                _ => None,
+            })
+            .collect();
         while let Some(name) = pending_refs.pop() {
             let from_base = output_refs[&name];
             let alias = if from_base {
@@ -981,7 +999,7 @@ impl Evaluator {
                     Some(Value::Object(members, _)) => members.get(&*name),
                     _ => None,
                 }
-                .or_else(|| scope.get(&name))
+                .or_else(|| scope.get(&name).filter(|_| !child_locals.contains(&name)))
             };
             let failed = scope
                 .poison_of(&Scope::member_poison_key(&name))
