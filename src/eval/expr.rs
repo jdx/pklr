@@ -2030,7 +2030,12 @@ fn stdlib_member_type(
     field: &str,
 ) -> Option<Value> {
     let identity = source?.type_identity.as_deref()?;
-    if !field.starts_with(|c: char| c.is_ascii_uppercase()) || module.contains_key(field) {
+    // The module object marks a class it can construct (`base.Regex("a")`) with
+    // the name of the class.
+    let is_marker = matches!(module.get(field), Some(Value::String(name)) if **name == *field);
+    if !field.starts_with(|c: char| c.is_ascii_uppercase())
+        || (module.contains_key(field) && !is_marker)
+    {
         return None;
     }
     if identity == reflect::MODULE {

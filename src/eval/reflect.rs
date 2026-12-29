@@ -1101,12 +1101,7 @@ impl Evaluator {
             Ok(parsed) => parsed,
             Err(error) => return Some(Err(error)),
         };
-        // Types resolve in the module, and not where its mirror is read.
-        let own = (scope.type_namespace.as_deref() != Some(&*namespace)
-            && !self.reflected_modules.contains_key(&namespace))
-        .then(|| self.module_type_scope(&namespace))
-        .flatten();
-        let scope = self.reflected_scope(&parsed, &namespace, own.as_ref().unwrap_or(scope));
+        let scope = self.declaring_scope(&parsed, &namespace, scope);
         self.reflection.modules += 1;
         let mirrors = self.declaration_mirrors(&namespace, field == "classes", &scope, depth);
         self.reflection.modules -= 1;
@@ -1203,7 +1198,7 @@ impl Evaluator {
                 _ => {}
             }
         }
-        let scope = &self.reflected_scope(&parsed, namespace, scope);
+        let scope = &self.declaring_scope(&parsed, namespace, scope);
         let mut members = Vec::new();
         for entry in parsed.body.iter() {
             let Entry::Property(prop) = entry else {
@@ -1226,6 +1221,16 @@ impl Evaluator {
             superclass: base_class_data("Module").map(Box::new),
         };
         Ok((parsed, data.mirror().value))
+    }
+
+    /// [`Self::reflected_scope`] of a module that may not be the one `scope` is
+    /// in: its types resolve in the module, and not where its mirror is read.
+    fn declaring_scope(&mut self, parsed: &Module, namespace: &str, scope: &Scope) -> Scope {
+        let own = (scope.type_namespace.as_deref() != Some(namespace)
+            && !self.reflected_modules.contains_key(namespace))
+        .then(|| self.module_type_scope(namespace))
+        .flatten();
+        self.reflected_scope(parsed, namespace, own.as_ref().unwrap_or(scope))
     }
 
     /// What the members of the module `parsed` with type namespace `namespace`

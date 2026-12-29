@@ -301,3 +301,19 @@ same = classes["B"] == reflect.Class(other.B)
     assert_eq!(json["superclass"], json!(["inOther"]));
     assert_eq!(json["same"], true);
 }
+
+#[test]
+fn the_class_of_an_imported_module_names_the_types_of_that_module() {
+    let json = with_files(&[
+        (
+            "other.pkl",
+            "class A { fromOther: Int = 1 }\nx: A = new A {}\n",
+        ),
+        (
+            "main.pkl",
+            "import \"pkl:reflect\"\nimport \"other.pkl\"\nclass A { mine: Int = 1 }\n\
+             r = reflect.Module(other).moduleClass.properties[\"x\"].type.referent.properties.keys\n",
+        ),
+    ]);
+    assert_eq!(json["r"], json!(["fromOther"]));
+}

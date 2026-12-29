@@ -120,7 +120,7 @@ impl Evaluator {
         if matches!(value, Value::List(items) if items.kind() == ListKind::Dynamic)
             && matches!(
                 member,
-                "hasProperty" | "getPropertyOrNull" | "getProperty" | "getClass"
+                "hasProperty" | "getPropertyOrNull" | "getProperty" | "getClass" | "toTyped"
             )
         {
             return Ok(());

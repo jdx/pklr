@@ -1073,7 +1073,7 @@ impl Evaluator {
             parent_type_identities: Vec::new(),
             entry_scopes: cx.entry_scopes.map(<[_]>::to_vec).unwrap_or_default(),
             evaluated_properties: st.all_props.keys().cloned().collect(),
-            entry_names: written_as_entries(st.entry_names, &cx.pending_members),
+            entry_names: (!st.entry_names.is_empty()).then(|| Arc::new(st.entry_names)),
             elements: st.elements,
             mapping_value_types: Vec::new(),
             deprecated: collect_deprecated(entries),
@@ -1448,6 +1448,7 @@ impl Evaluator {
                     .unwrap_or_else(|| st.map.len());
                 shift_insert_at(&mut st.map, index, prop.name.as_ref().into(), value);
             } else {
+                st.entry_names.remove(&*prop.name);
                 st.map.insert(prop.name.as_ref().into(), value);
             }
         }
@@ -3175,15 +3176,6 @@ fn note_copied_names(
             st.entry_names.remove(name);
         }
     }
-}
-
-/// `entry_names` but for those the body also declares as `properties`.
-fn written_as_entries(
-    mut entry_names: HashSet<Arc<str>>,
-    properties: &HashSet<Name>,
-) -> Option<Arc<HashSet<Arc<str>>>> {
-    entry_names.retain(|name| !properties.contains(&**name));
-    (!entry_names.is_empty()).then(|| Arc::new(entry_names))
 }
 
 pub(super) fn body_property_names(entries: &[Entry]) -> HashSet<Name> {

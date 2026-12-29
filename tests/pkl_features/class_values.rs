@@ -565,3 +565,39 @@ fn a_class_passed_to_nested_aliases_of_another_module_is_the_callers() {
         json!({"a": true, "b": false, "c": true, "d": false})
     );
 }
+
+#[test]
+fn to_typed_reads_only_the_properties_a_dynamic_has() {
+    check(
+        "class Props { port: Int = 8080 }",
+        &[
+            (
+                "new Dynamic { when (false) { port = 7 }; [\"port\"] = 3 }.toTyped(Props).port",
+                json!(8080),
+            ),
+            (
+                "new Dynamic { when (true) { port = 7 } }.toTyped(Props).port",
+                json!(7),
+            ),
+            (
+                "new Dynamic { throw(\"unread\") }.toTyped(Props).port",
+                json!(8080),
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_class_that_pkl_base_constructs_is_a_class_through_its_import() {
+    check(
+        "import \"pkl:base\"",
+        &[
+            ("base.Regex is Class", json!(true)),
+            (
+                "List(Regex(\"a\"), 1).filterIsInstance(base.Regex).length",
+                json!(1),
+            ),
+            ("base.Regex(\"a+\").pattern", json!("a+")),
+        ],
+    );
+}
