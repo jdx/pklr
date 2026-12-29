@@ -138,6 +138,7 @@ impl Evaluator {
             failed_seen: false,
             late_failures: None,
             module_copies: Vec::new(),
+            output_namespace: None,
             defer_unresolved_names: false,
             unresolved_deferred: 0,
             last_unresolved: String::new(),
@@ -443,6 +444,7 @@ impl Evaluator {
         self.rendered_member_failed = false;
         self.late_failures = None;
         self.module_copies.clear();
+        self.output_namespace = None;
         self.module_methods.clear();
         self.reflected_modules.clear();
         self.partly_failing_imports.clear();
