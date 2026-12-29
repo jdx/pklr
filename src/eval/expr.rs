@@ -174,8 +174,12 @@ impl Evaluator {
                 if names.contains(WRITES_A_BODY) {
                     scope.capture_declared(&mut captured);
                 }
-                // Only a function of the module being output needs it.
-                if !self.module_copies.is_empty() && scope.type_namespace == self.output_namespace {
+                // Only a function of the module being output needs it. A call
+                // knows its module only if the function names one or a type.
+                if !self.module_copies.is_empty()
+                    && (scope.type_namespace.is_none()
+                        || scope.type_namespace == self.output_namespace)
+                {
                     scope.capture_inner_bindings(&mut captured);
                 }
                 // The captured `this` lacks its failed members, whose errors

@@ -967,6 +967,17 @@ fn map_address(map: &Arc<ObjectMap>) -> usize {
 }
 
 impl Scope {
+    /// Whether this level, inside the one of the module, binds `name` to
+    /// something else than the module's member of that name.
+    fn binds_inside(&self, name: &str) -> bool {
+        // A call binds the members of its receiver again, which can be the
+        // module.
+        let of_module = self.is_call
+            && !self.declared.contains(name)
+            && !matches!(self.vars.get("this"), Some(Value::Object(_, Some(_))));
+        self.vars.contains_key(name) && !of_module
+    }
+
     /// Records in `captured` which of its names are bound inside the module's
     /// scope while the module binds them too.
     pub(super) fn capture_inner_bindings(&self, captured: &mut ScopeMap) {
@@ -996,7 +1007,7 @@ impl Scope {
                 // A member that failed has no value there.
                 (module.vars.contains_key(&***name) || module.poisoned.contains_key(&***name))
                     && (known.is_some_and(|known| known.contains_key(&***name))
-                        || inside.iter().any(|scope| scope.vars.contains_key(&***name)))
+                        || inside.iter().any(|scope| scope.binds_inside(name)))
             })
             .map(|name| (name.clone(), Value::Null))
             .collect();
