@@ -148,6 +148,8 @@ pub struct Evaluator {
     late_failures: Option<Arc<failed::LateFailures>>,
     /// What `module` named at each step of evaluating the module being output.
     module_copies: Vec<std::sync::Weak<ObjectMap>>,
+    /// Which expression gives the value of the mapping entry being evaluated.
+    entry_result: Option<mapping::EntryResult>,
     /// The type namespace of that module's scope.
     output_namespace: Option<String>,
     /// Set for the last retry of a body's failed properties: a bare name

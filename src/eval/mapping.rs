@@ -576,27 +576,48 @@ pub(super) fn merge_partial_module_values(base: &Value, current: &Value) -> Opti
     Some(Value::Object(Arc::new(merged), source))
 }
 
+/// The expression whose value is that of a mapping entry: a branch of an `if`,
+/// the body of a `let` and what is traced give theirs.
+#[derive(Clone, Copy)]
+pub(super) struct EntryResult {
+    /// The address of the expression, which is not evaluated again meanwhile.
+    expr: usize,
+    /// Whether it amends the mapping's default: it is a body, or a `new` without
+    /// a type, which pkl infers from the default.
+    amends_default: bool,
+}
+
 impl Evaluator {
-    /// Whether the value of an entry is written as a body, or as a `new` without
-    /// a type, which pkl infers from the mapping's default. A condition or a
-    /// binding that fails does so again where the value is evaluated.
-    fn amends_mapping_default(&mut self, expr: &Expr, scope: &Scope, depth: usize) -> bool {
-        match expr {
-            Expr::New(None, ..) => true,
-            Expr::If(condition, then, other) => match self.eval_expr(condition, scope, depth) {
-                Ok(Value::Bool(true)) => self.amends_mapping_default(then, scope, depth),
-                Ok(Value::Bool(false)) => self.amends_mapping_default(other, scope, depth),
-                _ => false,
-            },
-            Expr::Let(name, value, body) => {
-                let Ok(value) = self.eval_expr(value, scope, depth) else {
-                    return false;
-                };
-                let mut inner = scope.child();
-                inner.set(name, value);
-                self.amends_mapping_default(body, &inner, depth)
-            }
-            _ => mapping_entry_body(expr).is_some(),
+    /// Evaluates the value of a mapping entry, and tells whether it amends the
+    /// mapping's default.
+    fn eval_entry_value(
+        &mut self,
+        expr: &Expr,
+        scope: &Scope,
+        depth: usize,
+    ) -> (Result<Value>, bool) {
+        let result = EntryResult {
+            expr: std::ptr::from_ref(expr) as usize,
+            amends_default: matches!(expr, Expr::New(None, ..))
+                || mapping_entry_body(expr).is_some(),
+        };
+        let around = self.entry_result.replace(result);
+        let value = self.eval_expr(expr, scope, depth);
+        let result = std::mem::replace(&mut self.entry_result, around).unwrap_or(result);
+        (value, result.amends_default)
+    }
+
+    /// Notes that the value of `expr` is the one of `result`, about to be
+    /// evaluated.
+    #[inline]
+    pub(super) fn gives_value_of(&mut self, expr: &Expr, result: &Expr) {
+        if let Some(entry) = &mut self.entry_result
+            && entry.expr == std::ptr::from_ref(expr) as usize
+        {
+            *entry = EntryResult {
+                expr: std::ptr::from_ref(result) as usize,
+                amends_default: matches!(result, Expr::New(None, ..) | Expr::ObjectBody(_)),
+            };
         }
     }
 }
@@ -1601,9 +1622,8 @@ impl Evaluator {
                             }
                             result
                         } else {
-                            let amends_default = default_template.is_some()
-                                && ev.amends_mapping_default(val_expr, entry_scope, depth + 1);
-                            let val = ev.eval_expr(val_expr, entry_scope, depth + 1);
+                            let (val, amends_default) =
+                                ev.eval_entry_value(val_expr, entry_scope, depth + 1);
                             let val = ev.defer_member_error(val)?;
                             apply_mapping_entry_template(
                                 // Only a body amends the default: a value that is

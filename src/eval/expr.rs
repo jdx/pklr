@@ -940,11 +940,9 @@ impl Evaluator {
                 let holds = expect_bool(&c)?;
                 // A `when` that became this `if` is recorded as itself.
                 self.record_condition(cond.location(), holds);
-                if holds {
-                    self.eval_expr(then_expr, scope, depth + 1)
-                } else {
-                    self.eval_expr(else_expr, scope, depth + 1)
-                }
+                let result = if holds { then_expr } else { else_expr };
+                self.gives_value_of(expr, result);
+                self.eval_expr(result, scope, depth + 1)
             }
             Expr::Let(name, val_expr, body_expr) => {
                 if let Some(local) = deferred_local(val_expr) {
@@ -966,9 +964,11 @@ impl Evaluator {
                         }
                         Err(error) => return Err(error),
                     }
+                    self.gives_value_of(expr, body_expr);
                     return self.eval_expr(body_expr, &child, depth + 1);
                 }
                 let val = self.eval_expr(val_expr, scope, depth + 1)?;
+                self.gives_value_of(expr, body_expr);
                 // `_` binds nothing: the value is only checked.
                 if name == "_" {
                     return self.eval_expr(body_expr, scope, depth + 1);
@@ -1077,8 +1077,9 @@ impl Evaluator {
                 let msg = self.eval_expr(msg_expr, scope, depth + 1)?;
                 Err(Error::eval(value_to_display(&msg)))
             }
-            Expr::Trace(expr, site) => {
-                let v = self.eval_expr(expr, scope, depth + 1)?;
+            Expr::Trace(traced, site) => {
+                self.gives_value_of(expr, traced);
+                let v = self.eval_expr(traced, scope, depth + 1)?;
                 self.trace(site, &v);
                 Ok(v)
             }

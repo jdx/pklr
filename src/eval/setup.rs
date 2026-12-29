@@ -138,6 +138,7 @@ impl Evaluator {
             failed_seen: false,
             late_failures: None,
             module_copies: Vec::new(),
+            entry_result: None,
             output_namespace: None,
             defer_unresolved_names: false,
             unresolved_deferred: 0,
