@@ -129,7 +129,7 @@ type Rename<'a> = dyn Fn(&str, bool) -> Option<String> + 'a;
 /// declares `name`.
 pub(super) fn is_base_name(name: &str) -> bool {
     matches!(name, "NaN" | "Infinity" | "TODO" | "Undefined")
-        || super::reflect_base::find(name).is_some()
+        || super::reflect_base::find(&super::reflect_base::BASE, name).is_some()
 }
 
 /// Where an expression is written.
