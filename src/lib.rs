@@ -17,7 +17,7 @@ pub mod value;
 pub use capabilities::NativeCapabilities;
 #[cfg(feature = "eval-core")]
 pub use capabilities::{EvalCapabilities, FetchBudget};
-pub use error::{Error, Result};
+pub use error::{Error, EvalError, Result};
 #[cfg(feature = "eval-core")]
 pub use eval::{Evaluator, GlobAccess, NativeGlobAccess, expand_glob, expand_glob_with};
 #[cfg(feature = "eval-core")]
@@ -485,7 +485,7 @@ impl EvaluatorBuilder {
         match task.await {
             Ok(result) => result.map(|(outcome, _)| outcome),
             Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-            Err(error) => Err(Error::Eval(format!("evaluation task failed: {error}"))),
+            Err(error) => Err(Error::eval(format!("evaluation task failed: {error}"))),
         }
     }
 }

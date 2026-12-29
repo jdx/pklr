@@ -78,7 +78,7 @@ pub(crate) fn validate_scheme(scheme: &str) -> Result<()> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
     if !valid {
-        return Err(crate::Error::Eval(format!(
+        return Err(crate::Error::eval(format!(
             "`{scheme}` is not a valid URI scheme for a reader."
         )));
     }
@@ -94,7 +94,7 @@ pub(crate) fn validate_scheme(scheme: &str) -> Result<()> {
         "prop",
     ];
     if BUILTIN.contains(&scheme) {
-        return Err(crate::Error::Eval(format!(
+        return Err(crate::Error::eval(format!(
             "Cannot register a reader for the built-in scheme `{scheme}`."
         )));
     }

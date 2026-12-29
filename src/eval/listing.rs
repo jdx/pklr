@@ -60,8 +60,8 @@ impl Evaluator {
                                 amendment_scope.set(&base_name, base.clone());
                                 let amendment = Expr::Binop(
                                     BinOp::Add,
-                                    Box::new(Expr::Ident(base_name)),
-                                    Box::new(Expr::ObjectBody(body.clone())),
+                                    ExprBox::new(Expr::Ident(base_name.into())),
+                                    ExprBox::new(Expr::ObjectBody(body.clone())),
                                 );
                                 self.eval_expr(
                                     &with_listing_locals(&amendment, &locals),
@@ -96,7 +96,7 @@ impl Evaluator {
                         &scope.header_for(&generator.collection),
                         depth + 1,
                     )?;
-                    for (key, item) in collection_to_items(collection)? {
+                    for (key, item) in collection_to_items(collection).located(entry.location())? {
                         let mut iter_scope = scope.child();
                         let mut iter_locals = locals.clone();
                         // Bind generator variables after enclosing locals so
@@ -107,12 +107,13 @@ impl Evaluator {
                         let value_binding = format!("\0listing_generator_value:{depth}");
                         iter_scope.set(&value_binding, item.clone());
                         iter_scope.set(&generator.val_var, item);
-                        iter_locals.push((generator.val_var.clone(), Expr::Ident(value_binding)));
+                        iter_locals
+                            .push((generator.val_var.clone(), Expr::Ident(value_binding.into())));
                         if let Some(key_var) = &generator.key_var {
                             let key_binding = format!("\0listing_generator_key:{depth}");
                             iter_scope.set(&key_binding, key.clone());
                             iter_scope.set(key_var, key);
-                            iter_locals.push((key_var.clone(), Expr::Ident(key_binding)));
+                            iter_locals.push((key_var.clone(), Expr::Ident(key_binding.into())));
                         }
                         self.eval_listing_member(
                             &generator.body,
@@ -150,7 +151,9 @@ impl Evaluator {
                         )?;
                     }
                 }
-                Entry::Predicate(..) => return Err(member_predicates_unsupported()),
+                Entry::Predicate(..) => {
+                    return Err(member_predicates_unsupported()).located(entry.location());
+                }
                 _ => {}
             }
         }
@@ -301,13 +304,17 @@ impl Evaluator {
                     let mut element = expr.clone();
                     parser::rewrite_untyped_result_new(&mut element, &mut |body| {
                         let made = Expr::Call(
-                            Box::new(Expr::Field(
-                                Box::new(Expr::Ident(LISTING_DEFAULT.into())),
+                            ExprBox::new(Expr::Field(
+                                ExprBox::new(Expr::Ident(LISTING_DEFAULT.into())),
                                 "apply".into(),
                             )),
                             vec![Expr::Int(index)],
                         );
-                        Expr::Binop(BinOp::Add, Box::new(made), Box::new(Expr::ObjectBody(body)))
+                        Expr::Binop(
+                            BinOp::Add,
+                            ExprBox::new(made),
+                            ExprBox::new(Expr::ObjectBody(body)),
+                        )
                     });
                     let rewritten = element;
                     let element = self.eval_expr(&rewritten, &listing_scope, depth + 1);
@@ -343,10 +350,11 @@ impl Evaluator {
                         }
                     };
                     let Value::Int(index) = index else {
-                        return Err(Error::Eval(format!(
+                        return Err(Error::eval(format!(
                             "Expected key of type `Int`, but got type `{}`.",
                             value_type_name(&index)
-                        )));
+                        )))
+                        .located(entry.location());
                     };
                     // Only the parent's elements can be amended by index, not
                     // ones this body adds.
@@ -357,16 +365,18 @@ impl Evaluator {
                         .ok()
                         .filter(|index| *index < parent_len)
                         .ok_or_else(|| {
-                            Error::Eval(format!(
+                            Error::eval(format!(
                                 "Element index `{}` is out of range `0`..`{}`.",
                                 group_digits(index),
                                 parent_len as i64 - 1
                             ))
-                        })?;
+                        })
+                        .located(entry.location())?;
                     if !written.insert(index) {
-                        return Err(Error::Eval(format!(
+                        return Err(Error::eval(format!(
                             "Duplicate definition of member `{index}`."
-                        )));
+                        )))
+                        .located(entry.location());
                     }
                     let element = if let Expr::ObjectBody(entries) = value {
                         self.eval_value_amendment(
@@ -400,8 +410,9 @@ impl Evaluator {
                 }
                 Entry::Spread(expr) => {
                     let value = self.eval_expr(expr, &listing_scope.header_for(expr), depth + 1)?;
-                    self.raise_failed_spread(&value)?;
-                    items.extend(listing_spread_values(value)?.iter().cloned());
+                    self.raise_failed_spread(&value).located(entry.location())?;
+                    let values = listing_spread_values(value).located(entry.location())?;
+                    items.extend(values.iter().cloned());
                 }
                 Entry::ForGenerator(generator) => {
                     let collection = self.eval_expr(
@@ -415,7 +426,9 @@ impl Evaluator {
                         .into_iter()
                         .chain(replaced_by(&replaced, at))
                         .collect::<Vec<_>>();
-                    for (key, value) in collection_to_items(collection)? {
+                    for (key, value) in
+                        collection_to_items(collection).located(generator.at.location())?
+                    {
                         let mut iter_scope = listing_scope.child();
                         iter_scope.set(&generator.val_var, value.clone());
                         if let Some(key_var) = &generator.key_var {
@@ -424,7 +437,8 @@ impl Evaluator {
                         let variables = std::iter::once((generator.val_var.as_str(), value))
                             .chain(generator.key_var.as_deref().map(|name| (name, key)));
                         listing_scope.open_generator(&mut iter_scope, variables);
-                        reject_generated_property(&listing_scope, &generator.body)?;
+                        reject_generated_property(&listing_scope, &generator.body)
+                            .located(entry.location())?;
                         self.eval_listing_inner(
                             &generator.body,
                             &iter_scope,
@@ -452,7 +466,8 @@ impl Evaluator {
                         generator.else_body.as_deref().map(Vec::as_slice)
                     };
                     if let Some(selected) = selected {
-                        reject_generated_property(&listing_scope, selected)?;
+                        reject_generated_property(&listing_scope, selected)
+                            .located(entry.location())?;
                         let later = replaced_after(&replaced, at, outer_replaced);
                         self.eval_listing_inner(
                             selected,
@@ -706,9 +721,9 @@ impl Evaluator {
             (Some(expr), _) => expr.clone(),
             (None, Some(body)) => {
                 let parent = Expr::Call(
-                    Box::new(Expr::Field(
-                        Box::new(Expr::Field(
-                            Box::new(Expr::Ident("super".into())),
+                    ExprBox::new(Expr::Field(
+                        ExprBox::new(Expr::Field(
+                            ExprBox::new(Expr::Ident("super".into())),
                             "default".into(),
                         )),
                         "apply".into(),
@@ -719,8 +734,8 @@ impl Evaluator {
                     Arc::from(vec![DEFAULT_INDEX.to_string()]),
                     Arc::new(Expr::Binop(
                         BinOp::Add,
-                        Box::new(parent),
-                        Box::new(Expr::ObjectBody(body.clone())),
+                        ExprBox::new(parent),
+                        ExprBox::new(Expr::ObjectBody(body.clone())),
                     )),
                 )
             }
@@ -1324,7 +1339,7 @@ pub(super) fn listing_spread_values(value: Value) -> Result<Arc<Vec<Value>>> {
     match value {
         Value::List(values) => Ok(Arc::new(values.to_vec())),
         // A `Map` is no object to spread: it has no source.
-        value @ Value::Object(_, None) => Err(Error::Eval(format!(
+        value @ Value::Object(_, None) => Err(Error::eval(format!(
             "Cannot spread value of type `Map` into object of type `Listing`.\nValue: {}",
             crate::eval::render::display_value(&value)
         ))),
@@ -1335,7 +1350,7 @@ pub(super) fn listing_spread_values(value: Value) -> Result<Arc<Vec<Value>>> {
             } else {
                 "properties"
             };
-            Err(Error::Eval(format!(
+            Err(Error::eval(format!(
                 "Cannot spread object containing {members} into object of type `Listing`."
             )))
         }

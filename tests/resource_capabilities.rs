@@ -39,7 +39,7 @@ impl Split {
 
     fn refuse(&self, side: Deny, what: &str) -> pklr::Result<()> {
         if self.deny == side {
-            Err(Error::Eval(format!("{what} denied")))
+            Err(Error::eval(format!("{what} denied")))
         } else {
             Ok(())
         }

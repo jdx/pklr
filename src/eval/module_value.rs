@@ -47,7 +47,7 @@ pub(super) struct ModuleValues {
 #[derive(Default)]
 struct Surroundings {
     values: Vec<(Name, Value)>,
-    failed: Vec<(Name, String)>,
+    failed: Vec<(Name, EvalError)>,
     type_aliases: Vec<(Name, TypeExpr)>,
     identities: Vec<(Name, String)>,
 }
@@ -189,7 +189,7 @@ impl Evaluator {
         let path = PathBuf::from(name);
         let module = Arc::new(Module {
             name: None,
-            amends: Some(format!("{VALUE_URI}{index}")),
+            amends: Some(format!("{VALUE_URI}{index}").into()),
             extends: None,
             imports: Vec::new(),
             import_exprs: Vec::new(),
@@ -268,9 +268,11 @@ impl Evaluator {
         let evaluated = std::mem::replace(&mut self.module_output, output);
         self.output_sets_value = sets_value;
         self.converters = converters;
-        Some(result.and_then(|_| {
-            evaluated.ok_or_else(|| Error::Eval("Cannot find property `output`.".into()))
-        }))
+        Some(
+            result.and_then(|_| {
+                evaluated.ok_or_else(|| Error::eval("Cannot find property `output`."))
+            }),
+        )
     }
 
     /// `value` as an object that names its class, when it is a module.
@@ -336,14 +338,14 @@ impl Evaluator {
                         Some(source) if !source.is_module && !source.is_module_binding() => {}
                         // A module that hides nothing has no source either.
                         _ => {
-                            return Err(Error::Eval(
-                                "Cannot spread a module or a `Map` into a module.".into(),
+                            return Err(Error::eval(
+                                "Cannot spread a module or a `Map` into a module.",
                             ));
                         }
                     }
                     body.extend(members.iter().map(|(name, value)| {
                         let bindings = LocalBindings(Arc::new(vec![(name.clone(), value.clone())]));
-                        let read = Box::new(Expr::Ident(name.to_string()));
+                        let read = ExprBox::new(Expr::Ident(name.to_string().into()));
                         Entry::Property(Arc::new(Property {
                             annotations: Vec::new(),
                             doc: None,
@@ -353,6 +355,7 @@ impl Evaluator {
                             value: Some(Expr::TemplateLocals(bindings, read)),
                             body: None,
                             is_method: false,
+                            at: Default::default(),
                         }))
                     }));
                 }

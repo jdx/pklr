@@ -79,6 +79,7 @@ impl<'a> Parser<'a> {
 
     /// Precedence climbing over pkl's binary operators.
     pub(super) fn parse_binary(&mut self, min_prec: u8) -> Result<Expr> {
+        let start = self.peek_tok().offset;
         let mut expr = self.parse_unary()?;
         while let Some((op, prec, left_assoc)) = binary_operator(self.peek()) {
             if prec < min_prec {
@@ -91,21 +92,21 @@ impl<'a> Parser<'a> {
             self.advance();
             self.deepen()?;
             expr = match op {
-                BinaryOp::Is => Expr::Is(Box::new(expr), self.parse_type()?),
-                BinaryOp::As => Expr::As(Box::new(expr), self.parse_type()?),
+                BinaryOp::Is => Expr::Is(ExprBox::at(expr, self.at(start)), self.parse_type()?),
+                BinaryOp::As => Expr::As(ExprBox::at(expr, self.at(start)), self.parse_type()?),
                 BinaryOp::Dot | BinaryOp::QDot => {
                     let field = self.expect_field_ident()?;
                     let access = if matches!(op, BinaryOp::Dot) {
-                        Expr::Field(Box::new(expr), field)
+                        Expr::Field(ExprBox::at(expr, self.at(start)), field)
                     } else {
-                        Expr::NullSafeField(Box::new(expr), field)
+                        Expr::NullSafeField(ExprBox::at(expr, self.at(start)), field)
                     };
-                    self.parse_call_args(access)?
+                    self.parse_call_args(access, start)?
                 }
                 BinaryOp::Bin(bin) => {
                     let next_min = if left_assoc { prec + 1 } else { prec };
                     let rhs = self.parse_binary(next_min)?;
-                    Expr::Binop(bin, Box::new(expr), Box::new(rhs))
+                    Expr::Binop(bin, ExprBox::at(expr, self.at(start)), ExprBox::new(rhs))
                 }
             };
         }
@@ -113,6 +114,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn parse_unary(&mut self) -> Result<Expr> {
+        let start = self.peek_tok().offset;
         match self.peek() {
             TokenKind::Minus => {
                 self.advance();
@@ -126,12 +128,13 @@ impl<'a> Parser<'a> {
                 }
                 self.deepen()?;
                 let operand = self.parse_unary()?;
-                Ok(Expr::Unop(UnOp::Neg, Box::new(operand)))
+                Ok(Expr::Unop(UnOp::Neg, ExprBox::at(operand, self.at(start))))
             }
             TokenKind::Bang => {
                 self.advance();
                 self.deepen()?;
-                Ok(Expr::Unop(UnOp::Not, Box::new(self.parse_unary()?)))
+                let operand = self.parse_unary()?;
+                Ok(Expr::Unop(UnOp::Not, ExprBox::at(operand, self.at(start))))
             }
             _ => self.parse_postfix(),
         }
@@ -152,8 +155,8 @@ impl<'a> Parser<'a> {
     }
 
     /// If the current token is `(` on the same line, parse call arguments
-    /// and wrap `callee` in a call.
-    pub(super) fn parse_call_args(&mut self, callee: Expr) -> Result<Expr> {
+    /// and wrap `callee`, which starts at the source offset `start`, in a call.
+    pub(super) fn parse_call_args(&mut self, callee: Expr, start: usize) -> Result<Expr> {
         if !matches!(self.peek(), TokenKind::LParen) || !self.on_same_line() {
             return Ok(callee);
         }
@@ -187,14 +190,18 @@ impl<'a> Parser<'a> {
                 if crate::eval::is_builtin_class_method(&name)
                     && !self.method_declared_around(&name, call_at) =>
             {
-                Expr::Field(Box::new(Expr::Ident("this".into())), name)
+                Expr::Field(
+                    ExprBox::at(Expr::Ident("this".into()), self.at(start)),
+                    name.into(),
+                )
             }
             callee => callee,
         };
-        Ok(Expr::Call(Box::new(callee), args))
+        Ok(Expr::Call(ExprBox::at(callee, self.at(start)), args))
     }
 
     pub(super) fn parse_postfix(&mut self) -> Result<Expr> {
+        let start = self.peek_tok().offset;
         let (mut expr, amendable) = self.parse_primary()?;
         let mut amendable = amendable;
         loop {
@@ -202,7 +209,7 @@ impl<'a> Parser<'a> {
                 TokenKind::BangBang => {
                     self.deepen()?;
                     self.advance();
-                    expr = Expr::Unop(UnOp::NonNull, Box::new(expr));
+                    expr = Expr::Unop(UnOp::NonNull, ExprBox::at(expr, self.at(start)));
                     amendable = false;
                 }
                 TokenKind::LBrace => {
@@ -215,7 +222,7 @@ impl<'a> Parser<'a> {
                         ));
                     }
                     let body = self.parse_object_body(false)?;
-                    expr = amend_expr(expr, body);
+                    expr = amend_expr(expr, body, self.at(start));
                 }
                 TokenKind::Dot | TokenKind::QuestionDot => {
                     self.deepen()?;
@@ -223,11 +230,11 @@ impl<'a> Parser<'a> {
                     self.advance();
                     let field = self.expect_field_ident()?;
                     let access = if null_safe {
-                        Expr::NullSafeField(Box::new(expr), field)
+                        Expr::NullSafeField(ExprBox::at(expr, self.at(start)), field)
                     } else {
-                        Expr::Field(Box::new(expr), field)
+                        Expr::Field(ExprBox::at(expr, self.at(start)), field)
                     };
-                    expr = self.parse_call_args(access)?;
+                    expr = self.parse_call_args(access, start)?;
                     amendable = false;
                 }
                 TokenKind::LBracket if self.on_same_line() => {
@@ -235,12 +242,12 @@ impl<'a> Parser<'a> {
                     self.advance();
                     let index = self.parse_expr()?;
                     self.expect(&TokenKind::RBracket, "]")?;
-                    expr = Expr::Index(Box::new(expr), Box::new(index));
+                    expr = Expr::Index(ExprBox::at(expr, self.at(start)), ExprBox::new(index));
                     amendable = false;
                 }
                 TokenKind::LParen if self.on_same_line() => {
                     self.deepen()?;
-                    expr = self.parse_call_args(expr)?;
+                    expr = self.parse_call_args(expr, start)?;
                     amendable = false;
                 }
                 _ => break,
@@ -253,6 +260,7 @@ impl<'a> Parser<'a> {
     /// follow to amend it: only parenthesized, `new` and amend expressions.
     pub(super) fn parse_primary(&mut self) -> Result<(Expr, bool)> {
         let tok = self.peek_tok();
+        let start = tok.offset;
         let expr = match tok.kind.clone() {
             TokenKind::Null => {
                 self.advance();
@@ -287,7 +295,12 @@ impl<'a> Parser<'a> {
                             interp_parts.push(StringInterpPart::Literal(s));
                         }
                         StringPart::Tokens(tokens) => {
-                            let mut nested = Parser::new(&tokens, self.source, self.name);
+                            let mut nested = Parser::for_text(
+                                &tokens,
+                                self.source,
+                                self.name,
+                                self.text.clone(),
+                            );
                             nested.enclosing = self.enclosing.clone();
                             nested
                                 .enclosing
@@ -314,11 +327,11 @@ impl<'a> Parser<'a> {
                 let body = self.parse_object_body(false)?;
                 if !body.params.is_empty() {
                     // `new Mixin { x -> ... }` is the function `(x) -> x { ... }`
-                    let arg = Expr::Ident(body.params[0].clone());
+                    let arg = Expr::Ident(body.params[0].as_str().into());
                     let lambda_body = Expr::Binop(
                         BinOp::Add,
-                        Box::new(arg),
-                        Box::new(Expr::ObjectBody(body.entries.into())),
+                        ExprBox::at(arg, self.at(start)),
+                        ExprBox::new(Expr::ObjectBody(body.entries.into())),
                     );
                     return Ok((
                         Expr::Lambda(body.params.into(), std::sync::Arc::new(lambda_body)),
@@ -332,7 +345,7 @@ impl<'a> Parser<'a> {
                 // against the type argument, which the names alone drop.
                 return Ok((
                     match checked_type {
-                        Some(ty) => Expr::Checked(Box::new(new), ty),
+                        Some(ty) => Expr::Checked(ExprBox::at(new, self.at(start)), ty),
                         None => new,
                     },
                     true,
@@ -346,43 +359,48 @@ impl<'a> Parser<'a> {
                 let then = self.parse_expr()?;
                 self.expect(&TokenKind::KwElse, "else")?;
                 let else_ = self.parse_expr()?;
-                Expr::If(Box::new(cond), Box::new(then), Box::new(else_))
+                Expr::If(
+                    ExprBox::at(cond, self.at(start)),
+                    ExprBox::new(then),
+                    ExprBox::new(else_),
+                )
             }
             TokenKind::KwLet => {
                 self.advance();
                 self.expect(&TokenKind::LParen, "(")?;
                 let (name, ty) = self.parse_typed_parameter()?;
                 self.expect(&TokenKind::Equals, "=")?;
+                let val_at = self.here();
                 let mut val = self.parse_expr()?;
                 if let Some(ty) = ty {
                     // `let (x: T = v)` checks `v` against `T`
-                    val = Expr::As(Box::new(val), ty);
+                    val = Expr::As(ExprBox::at(val, val_at), ty);
                 }
                 self.expect(&TokenKind::RParen, ")")?;
                 let body = self.parse_expr()?;
-                Expr::Let(name, Box::new(val), Box::new(body))
+                Expr::Let(name, ExprBox::at(val, self.at(start)), ExprBox::new(body))
             }
-            TokenKind::KwThrow => Expr::Throw(Box::new(self.parse_keyword_call()?)),
+            TokenKind::KwThrow => Expr::Throw(self.parse_keyword_call()?),
             TokenKind::KwTrace => self.parse_trace_call()?,
-            TokenKind::KwRead => {
-                Expr::Read(Box::new(self.parse_keyword_call()?), self.name.to_string())
-            }
+            TokenKind::KwRead => Expr::Read(self.parse_keyword_call()?, self.name.to_string()),
             TokenKind::KwReadOrNull => {
-                Expr::ReadOrNull(Box::new(self.parse_keyword_call()?), self.name.to_string())
+                Expr::ReadOrNull(self.parse_keyword_call()?, self.name.to_string())
             }
             TokenKind::KwReadGlob => {
-                Expr::ReadGlob(Box::new(self.parse_keyword_call()?), self.name.to_string())
+                Expr::ReadGlob(self.parse_keyword_call()?, self.name.to_string())
             }
             TokenKind::KwImport => {
+                let at = self.here();
                 self.advance();
                 let uri = self.parse_import_expr_uri()?;
                 self.import_exprs.push(uri.clone());
-                Expr::Import(uri, self.name.to_string())
+                Expr::Import(SourceStr::at(uri, at), self.name.to_string())
             }
             TokenKind::KwImportStar => {
+                let at = self.here();
                 self.advance();
                 let uri = self.parse_import_expr_uri()?;
-                Expr::ImportGlob(uri, self.name.to_string())
+                Expr::ImportGlob(SourceStr::at(uri, at), self.name.to_string())
             }
             TokenKind::Ident(name) => {
                 if let Some(keyword) = self.keyword_at(tok)
@@ -391,28 +409,37 @@ impl<'a> Parser<'a> {
                     return Err(self.keyword_error(&keyword));
                 }
                 self.advance();
-                return Ok((self.parse_call_args(Expr::Ident(name))?, false));
+                return Ok((
+                    self.parse_call_args(Expr::Ident(SourceStr::at(name, self.at(start))), start)?,
+                    false,
+                ));
             }
             TokenKind::KwThis => {
                 self.advance();
-                Expr::Ident("this".into())
+                Expr::Ident(SourceStr::at("this", self.at(start)))
             }
             TokenKind::KwModule => {
                 self.advance();
-                Expr::Ident("module".into())
+                Expr::Ident(SourceStr::at("module", self.at(start)))
             }
             TokenKind::KwSuper => {
                 self.advance();
                 if matches!(self.peek(), TokenKind::Dot) {
                     self.advance();
                     let field = self.expect_field_ident()?;
-                    let access = Expr::Field(Box::new(Expr::Ident("super".into())), field);
-                    self.parse_call_args(access)?
+                    let access = Expr::Field(
+                        ExprBox::at(Expr::Ident("super".into()), self.at(start)),
+                        field,
+                    );
+                    self.parse_call_args(access, start)?
                 } else {
                     self.expect(&TokenKind::LBracket, "[")?;
                     let index = self.parse_expr()?;
                     self.expect(&TokenKind::RBracket, "]")?;
-                    Expr::Index(Box::new(Expr::Ident("super".into())), Box::new(index))
+                    Expr::Index(
+                        ExprBox::at(Expr::Ident("super".into()), self.at(start)),
+                        ExprBox::new(index),
+                    )
                 }
             }
             TokenKind::Eof => {
@@ -426,16 +453,18 @@ impl<'a> Parser<'a> {
         Ok((expr, false))
     }
 
-    /// Parse `(expr)` after `throw` and `read`.
-    pub(super) fn parse_keyword_call(&mut self) -> Result<Expr> {
+    /// Parse `(expr)` after `throw` and `read`, as the operand of that call.
+    pub(super) fn parse_keyword_call(&mut self) -> Result<ExprBox> {
+        let at = self.here();
         self.advance(); // keyword
         self.expect(&TokenKind::LParen, "(")?;
         let expr = self.parse_expr()?;
         self.expect(&TokenKind::RParen, ")")?;
-        Ok(expr)
+        Ok(ExprBox::at(expr, at))
     }
 
     pub(super) fn parse_trace_call(&mut self) -> Result<Expr> {
+        let at = self.here();
         self.advance(); // trace
         self.expect(&TokenKind::LParen, "(")?;
         let start = self.pos;
@@ -449,7 +478,7 @@ impl<'a> Parser<'a> {
             .get(end.saturating_sub(1))
             .map_or(self.source.len(), |token| token.end);
         Ok(Expr::Trace(
-            Box::new(expr),
+            ExprBox::at(expr, at),
             std::sync::Arc::new(TraceSite {
                 source: self
                     .source
@@ -516,6 +545,7 @@ impl<'a> Parser<'a> {
 
     /// Parse a parenthesized expression or a function literal; `(` is next.
     pub(super) fn parse_paren_or_lambda(&mut self) -> Result<(Expr, bool)> {
+        let at = self.here();
         self.advance(); // (
         let is_lambda = match self.peek() {
             TokenKind::RParen => true,
@@ -535,9 +565,10 @@ impl<'a> Parser<'a> {
             // whatever type is expected. The error is raised when it is
             // evaluated.
             let expr = match expr {
-                Expr::New(None, ..) => Expr::Throw(Box::new(Expr::String(
-                    "Cannot tell which parent to amend.".into(),
-                ))),
+                Expr::New(None, ..) => Expr::Throw(ExprBox::at(
+                    Expr::String("Cannot tell which parent to amend.".into()),
+                    at,
+                )),
                 other => other,
             };
             return Ok((expr, true));
@@ -560,7 +591,7 @@ impl<'a> Parser<'a> {
         if matches!(body, Expr::New(None, ..)) {
             return Err(self.error_at(body_start, "Cannot tell which parent to amend."));
         }
-        let body = check_signature(&typed_params, None, body);
+        let body = check_signature(&typed_params, None, body, At::default());
         Ok((
             Expr::Lambda(params.into(), std::sync::Arc::new(body)),
             false,

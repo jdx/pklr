@@ -146,11 +146,11 @@ pub(super) fn module_path_segments(uri: &str) -> Result<Vec<String>> {
         .and_then(|rest| rest.strip_prefix(":/"))
     else {
         return Err(Error::Eval(if scheme == "modulepath" {
-            format!("Module URI `{uri}` is missing a `/` after `modulepath:`.")
+            format!("Module URI `{uri}` is missing a `/` after `modulepath:`.").into()
         } else {
             format!(
                 "Module URI `{uri}` is missing a `/` after `{scheme}:`. pklr reads modules from a module reader by hierarchical URIs, such as `{scheme}:/Module.pkl`."
-            )
+            ).into()
         }));
     };
     let not_found = || Error::ImportNotFound(uri.to_string());
@@ -253,7 +253,7 @@ impl Evaluator {
             return Ok(cached.clone());
         }
         if self.offline {
-            return Err(Error::Eval(format!(
+            return Err(Error::eval(format!(
                 "offline mode prevented HTTP fetch for {url}"
             )));
         }
@@ -357,7 +357,7 @@ impl Evaluator {
         let Some(policy) = &self.allowed_modules else {
             return Ok(());
         };
-        let patterns = policy.as_ref().map_err(|e| Error::Eval(e.clone()))?;
+        let patterns = policy.as_ref().map_err(|e| Error::eval(e.clone()))?;
         // The standard library is always loadable.
         if uri.starts_with("pkl:") {
             return Ok(());
@@ -368,7 +368,7 @@ impl Evaluator {
         {
             return Ok(());
         }
-        Err(Error::Eval(format!(
+        Err(Error::eval(format!(
             "Refusing to load module `{uri}` because it does not match any entry in the module allowlist."
         )))
     }
@@ -726,7 +726,7 @@ impl Evaluator {
 
     pub(super) fn eval_source_inner(&mut self, source: &str, path: &Path) -> Result<Value> {
         if let Some(error) = &self.setup_error {
-            return Err(Error::Eval(error.clone()));
+            return Err(Error::eval(error.clone()));
         }
         // Seed import cache for the entry file so circular back-references work.
         // Mark it in flight too, so a narrowed import that reads this
@@ -760,7 +760,7 @@ impl Evaluator {
         self.on_grown_stack(|this| {
             this.begin_evaluation();
             if let Some(error) = &this.setup_error {
-                return Err(Error::Eval(error.clone()));
+                return Err(Error::eval(error.clone()));
             }
             this.check_module_path_allowed(path)?;
             let source = this.read_to_string_io(path)?;
@@ -1006,7 +1006,7 @@ impl Evaluator {
             _ => path == base_path,
         };
         if same {
-            return Err(Error::Eval(format!(
+            return Err(Error::eval(format!(
                 "Module `{}` cannot {verb} itself.",
                 module_display_name(module, path)
             )));
@@ -1041,20 +1041,20 @@ impl Evaluator {
             ));
         }
         if uri.starts_with("file:") && !uri.starts_with("file:/") {
-            return Err(Error::Eval(format!(
+            return Err(Error::eval(format!(
                 "Module URI `{uri}` has invalid syntax. File URIs must have a path that starts with `/` (e.g. file:/path/to/my_module.pkl)."
             )));
         }
         for scheme in ["http", "https"] {
             if uri.starts_with(&format!("{scheme}:")) {
-                return Err(Error::Eval(format!(
+                return Err(Error::eval(format!(
                     "Cannot expand glob pattern `{uri}` because scheme `{scheme}` is not globbable."
                 )));
             }
         }
         if self.is_path_scheme(uri) {
             let scheme = super::resource::uri_scheme(uri).unwrap_or_default();
-            return Err(Error::Eval(format!(
+            return Err(Error::eval(format!(
                 "Cannot expand glob pattern `{uri}` because scheme `{scheme}` is not globbable."
             )));
         }

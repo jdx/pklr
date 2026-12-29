@@ -29,18 +29,18 @@ pub(super) fn package_cache_paths(
 pub(super) fn validate_package_bytes(url: &str, extension: &str, bytes: &[u8]) -> Result<()> {
     if extension == "pkl" {
         std::str::from_utf8(bytes)
-            .map_err(|error| Error::Eval(format!("package source is not UTF-8: {url}: {error}")))?;
+            .map_err(|error| Error::eval(format!("package source is not UTF-8: {url}: {error}")))?;
     }
     #[cfg(feature = "package-zip")]
     if extension == "zip" {
         let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
-            .map_err(|error| Error::Eval(format!("package archive is invalid: {url}: {error}")))?;
+            .map_err(|error| Error::eval(format!("package archive is invalid: {url}: {error}")))?;
         for index in 0..archive.len() {
             let mut entry = archive.by_index(index).map_err(|error| {
-                Error::Eval(format!("package archive is invalid: {url}: {error}"))
+                Error::eval(format!("package archive is invalid: {url}: {error}"))
             })?;
             std::io::copy(&mut entry, &mut std::io::sink()).map_err(|error| {
-                Error::Eval(format!(
+                Error::eval(format!(
                     "package archive entry is invalid: {url}: {}: {error}",
                     String::from_utf8_lossy(entry.name_raw())
                 ))
@@ -108,7 +108,7 @@ pub(super) fn split_package_checksum(uri: &str) -> Result<(String, Option<&str>)
         .strip_prefix("sha256:")
         .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
     if !valid {
-        return Err(Error::Eval(format!(
+        return Err(Error::eval(format!(
             "invalid package checksum (expected `::sha256:<64 hex digits>`): {uri}"
         )));
     }
@@ -132,7 +132,7 @@ pub(super) fn resolve_package_uri(uri: &str) -> Result<PackageSource> {
             || fragment.contains('\\')
             || fragment.split('/').any(|part| part == "..")
         {
-            return Err(Error::Eval(format!(
+            return Err(Error::eval(format!(
                 "invalid package entry path: {fragment}"
             )));
         }
@@ -145,7 +145,7 @@ pub(super) fn resolve_package_uri(uri: &str) -> Result<PackageSource> {
                     | std::path::Component::Prefix(_)
             )
         }) {
-            return Err(Error::Eval(format!(
+            return Err(Error::eval(format!(
                 "invalid package entry path: {fragment}"
             )));
         }
@@ -199,7 +199,7 @@ pub(super) fn resolve_package_uri(uri: &str) -> Result<PackageSource> {
         let zip_url = format!("https://{base}.zip");
         return Ok(PackageSource::Zip(zip_url, file_path));
     }
-    Err(Error::Eval(format!("unsupported package URI: {uri}")))
+    Err(Error::eval(format!("unsupported package URI: {uri}")))
 }
 
 /// Lowercase hex SHA-256 of `bytes`.
@@ -246,7 +246,7 @@ impl Evaluator {
         let metadata = self.fetch_package_bytes(metadata_url, "json")?;
         if sha256_hex(&metadata) != expected {
             self.remove_package_cache(metadata_url, "json");
-            return Err(Error::Eval(format!(
+            return Err(Error::eval(format!(
                 "package metadata checksum mismatch: {metadata_url} (expected sha256:{expected})"
             )));
         }
@@ -259,14 +259,14 @@ impl Evaluator {
                     .map(str::to_ascii_lowercase)
             })
             .ok_or_else(|| {
-                Error::Eval(format!(
+                Error::eval(format!(
                     "package metadata has no packageZipChecksums.sha256: {metadata_url}"
                 ))
             })?;
         let bytes = self.fetch_package_bytes(zip_url, "zip")?;
         if sha256_hex(&bytes) != zip_checksum {
             self.remove_package_cache(zip_url, "zip");
-            return Err(Error::Eval(format!(
+            return Err(Error::eval(format!(
                 "package archive checksum mismatch: {zip_url} (expected sha256:{zip_checksum})"
             )));
         }
@@ -279,7 +279,7 @@ impl Evaluator {
         }
         let bytes = self.fetch_package_bytes(url, "pkl")?;
         let source = String::from_utf8(bytes)
-            .map_err(|error| Error::Eval(format!("package source is not UTF-8: {url}: {error}")))?;
+            .map_err(|error| Error::eval(format!("package source is not UTF-8: {url}: {error}")))?;
         self.http_cache.insert(url.to_string(), source.clone());
         Ok(source)
     }
@@ -309,7 +309,7 @@ impl Evaluator {
                 .as_ref()
                 .map(|path| path.display().to_string())
                 .unwrap_or_else(|| "<disabled>".to_string());
-            return Err(Error::Eval(format!(
+            return Err(Error::eval(format!(
                 "package is not cached and offline mode is enabled: {url} (cache: {cache})"
             )));
         }

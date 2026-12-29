@@ -58,7 +58,7 @@ impl JsonParser<'_> {
             end -= 1;
         }
         let line = self.text[..end].bytes().filter(|&b| b == b'\n').count() + 1;
-        Error::Eval(format!(
+        Error::eval(format!(
             "Error parsing JSON document.\n\n{message} at line {line}."
         ))
     }

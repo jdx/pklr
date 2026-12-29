@@ -221,14 +221,16 @@ impl<'a> Parser<'a> {
                     let name = crate::parser::method_name(&property.name);
                     (!names.insert(name.to_string())).then(|| name.to_string())
                 }
-                Entry::ClassDef(name, ..) => (!members.insert(name.clone())).then(|| name.clone()),
+                Entry::ClassDef(name, ..) => {
+                    (!members.insert(name.to_string())).then(|| name.to_string())
+                }
                 Entry::TypeAlias(name, ..) => {
-                    let names = if object_scope && self.local_type_aliases.contains(name) {
+                    let names = if object_scope && self.local_type_aliases.contains(name.as_str()) {
                         &mut local_members
                     } else {
                         &mut members
                     };
-                    (!names.insert(name.clone())).then(|| name.clone())
+                    (!names.insert(name.to_string())).then(|| name.to_string())
                 }
                 Entry::DynProperty(key, _) => constant_entry_name(key)
                     .and_then(|name| (!dynamic_entries.insert(name.clone())).then_some(name)),

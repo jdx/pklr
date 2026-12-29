@@ -266,7 +266,7 @@ fn is_literal_glob_part(part: &str) -> bool {
 }
 
 fn invalid_glob(pattern: &str, reason: &str) -> Error {
-    Error::Eval(format!("Invalid glob pattern `{pattern}`. {reason}"))
+    Error::eval(format!("Invalid glob pattern `{pattern}`. {reason}"))
 }
 
 /// One element of a compiled glob.

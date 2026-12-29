@@ -40,7 +40,7 @@ pub(super) fn error_with_values(message: impl Into<String>, values: &[(&str, &Va
         message.push_str(": ");
         message.push_str(&render_value_limited(value, ERROR_VALUE_LIMIT));
     }
-    Error::Eval(message)
+    Error::eval(message)
 }
 
 /// An instance of the built-in class `type_name` with the given members.
@@ -115,8 +115,8 @@ pub(super) fn dynamic_object(
     }
     let member = |name: &Arc<str>| {
         Expr::Index(
-            Box::new(Expr::Ident(MEMBERS.into())),
-            Box::new(Expr::String(name.clone())),
+            ExprBox::new(Expr::Ident(MEMBERS.into())),
+            ExprBox::new(Expr::String(name.clone())),
         )
     };
     source.entries = members
@@ -125,6 +125,7 @@ pub(super) fn dynamic_object(
         .map(|(i, name)| {
             if is_property(i) {
                 Entry::Property(Arc::new(Property {
+                    at: Default::default(),
                     annotations: Vec::new(),
                     doc: None,
                     modifiers: Vec::new(),
@@ -137,8 +138,8 @@ pub(super) fn dynamic_object(
             } else {
                 Entry::DynProperty(
                     Expr::Index(
-                        Box::new(Expr::Ident(KEYS.into())),
-                        Box::new(Expr::Int(i as i64)),
+                        ExprBox::new(Expr::Ident(KEYS.into())),
+                        ExprBox::new(Expr::Int(i as i64)),
                     ),
                     member(name),
                 )
@@ -275,7 +276,7 @@ pub(crate) fn module_class_name(identity: &str) -> Option<&str> {
 
 /// The error for a `getClass()` pklr cannot answer faithfully.
 pub(super) fn get_class_unsupported(what: &str) -> Error {
-    Error::Eval(format!(
+    Error::eval(format!(
         "getClass() is not supported on {what}: pklr does not track its class"
     ))
 }
@@ -324,7 +325,7 @@ pub(super) fn get_class(value: &Value) -> Result<Value> {
 /// deeply nested, to print a value; one that has no value is shown as
 /// undefined, and any other failure is raised. A class or reference prints
 /// without reading its members.
-fn unprintable_member(value: &Value) -> Option<String> {
+fn unprintable_member(value: &Value) -> Option<EvalError> {
     match value {
         Value::Object(members, source) => {
             if source.as_deref().is_some_and(|source| {
@@ -347,7 +348,7 @@ fn unprintable_member(value: &Value) -> Option<String> {
         Value::List(items) => items.iter().find_map(unprintable_member),
         // A `Listing` element or `Mapping` value that failed.
         Value::Failed(message) if !message.ends_with(super::amend::UNDEFINED_SUFFIX) => {
-            Some(message.to_string())
+            Some(message.clone())
         }
         _ => None,
     }
@@ -386,7 +387,7 @@ pub(super) fn operator_not_defined(op: &str, left: &Value, right: &Value) -> Err
 
 /// pkl's error for a negative count.
 pub(super) fn expected_positive(n: i64) -> Error {
-    Error::Eval(format!("Expected a positive number, but got `{n}`."))
+    Error::eval(format!("Expected a positive number, but got `{n}`."))
 }
 
 /// The arguments of a built-in method, checked against its declared types.
@@ -398,7 +399,7 @@ pub(super) struct Args<'a> {
 impl<'a> Args<'a> {
     fn get(&self, index: usize) -> Result<&'a Value> {
         self.args.get(index).ok_or_else(|| {
-            Error::Eval(format!(
+            Error::eval(format!(
                 "Too few arguments for method `{}`: expected more than {}.",
                 self.method,
                 self.args.len()
@@ -437,7 +438,7 @@ pub(super) fn check_arity(args: &[Value], expected: usize) -> Result<()> {
     if args.len() == expected {
         return Ok(());
     }
-    Err(Error::Eval(format!(
+    Err(Error::eval(format!(
         "Expected {expected} function arguments but got {}.",
         args.len()
     )))
@@ -487,7 +488,7 @@ impl Evaluator {
             }
         }
         if let Some(message) = unprintable_member(value) {
-            return Err(Error::Eval(message));
+            return Err(Error::eval(message));
         }
         Ok(to_pkl_string(value))
     }

@@ -26,7 +26,7 @@ struct ModuleMembers<'b> {
     /// The non-local properties that evaluated, by name.
     evaluated: HashMap<&'b str, Value>,
     /// The members that failed, with their errors.
-    failed: HashMap<&'b str, String>,
+    failed: HashMap<&'b str, EvalError>,
 }
 
 /// What a union property without a selected default fails with.
@@ -133,7 +133,10 @@ impl Evaluator {
                         .filter_map(|(_, ty)| ty.as_ref())
                         .chain(signature.return_type.as_ref())
                         .map(|ty| {
-                            Entry::Elem(Expr::Is(Box::new(Expr::Null), without_default_marks(ty)))
+                            Entry::Elem(Expr::Is(
+                                ExprBox::new(Expr::Null),
+                                without_default_marks(ty),
+                            ))
                         })
                 })
             }))
@@ -178,7 +181,9 @@ impl Evaluator {
                 Entry::ClassDef(name, modifiers, ..) if !modifiers.contains(&Modifier::Local) => {
                     exported.insert(name.as_str().into());
                 }
-                Entry::TypeAlias(name, ..) if !module.local_type_aliases.contains(name) => {
+                Entry::TypeAlias(name, ..)
+                    if !module.local_type_aliases.contains(name.as_str()) =>
+                {
                     exported.insert(name.as_str().into());
                 }
                 _ => {}
@@ -808,7 +813,7 @@ impl Evaluator {
     ) -> Result<Value> {
         if depth > self.max_depth || crate::stack::exhausted() {
             crate::stack::limit_hit();
-            return Err(Error::Eval(format!(
+            return Err(Error::eval(format!(
                 "max import depth {} exceeded",
                 self.max_depth
             )));
@@ -960,7 +965,8 @@ impl Evaluator {
             &mut scope,
             &deferred_inherited_imports,
             &mut base,
-        )?;
+        )
+        .located(module.amends.as_ref().and_then(SourceStr::location))?;
 
         self.bind_amended_base_classes(module, path, depth, &mut scope, &mut base)?;
 
@@ -971,7 +977,8 @@ impl Evaluator {
             &mut scope,
             &deferred_inherited_imports,
             &mut base,
-        )?;
+        )
+        .located(module.extends.as_ref().and_then(SourceStr::location))?;
         let ModuleBase {
             members: base_obj,
             late_properties: mut late_inherited_properties,
@@ -1136,7 +1143,7 @@ impl Evaluator {
             // rejects. A `local` alias replaces no member, and an inherited
             // class or alias is not rendered.
             if let Entry::TypeAlias(name, ..) = entry
-                && !module.local_type_aliases.contains(name)
+                && !module.local_type_aliases.contains(name.as_str())
                 && let Some(replaced) = out.get(name.as_str())
             {
                 let is_class = |value: &Value| {
@@ -1166,7 +1173,7 @@ impl Evaluator {
                 poisoned_members.insert(
                     nm(name),
                     PoisonedMember {
-                        message,
+                        message: message.into(),
                         rendered: true,
                     },
                 );
@@ -1203,7 +1210,7 @@ impl Evaluator {
                     && depth == 0
                     && self.output_use(module, path)? != OutputUse::ReadsMembers
                 {
-                    return Err(Error::Eval(message.clone()));
+                    return Err(Error::eval(message.clone()));
                 }
                 self.rendered_member_failed |= rendered;
                 // `module` can still hold the value this one replaced.
@@ -1233,7 +1240,7 @@ impl Evaluator {
                     .as_ref()
                     .is_some_and(|ty| type_lacks_default(ty, &scope))
             {
-                let message = undefined_property_message(&prop.name);
+                let message = undefined_property(prop);
                 self.rendered_member_failed = true;
                 self.failed_seen = true;
                 poisoned_members.insert(
@@ -1265,11 +1272,12 @@ impl Evaluator {
                     && !child_property_names.contains(prop.name.as_ref())
             })
         {
-            return Err(Error::Eval(format!(
+            return Err(Error::eval(format!(
                 "abstract property '{}' must be assigned a value in {}",
                 prop.name,
                 path.display()
-            )));
+            )))
+            .located(prop.at.location());
         }
         let child_candidates = body
             .iter()
@@ -1384,7 +1392,7 @@ impl Evaluator {
                                 })
                         }))
             {
-                return Err(Error::Eval(message));
+                return Err(Error::eval(message)).located(prop.at.location());
             }
         }
 
@@ -1491,7 +1499,7 @@ impl Evaluator {
                         && depth == 0
                         && self.output_use(module, path)? == OutputUse::HoldsModule
                     {
-                        return Err(Error::Eval(message.clone()));
+                        return Err(Error::eval(message.clone()));
                     }
                     self.rendered_member_failed |= rendered;
                     poisoned_members.insert(
@@ -1535,7 +1543,7 @@ impl Evaluator {
                 poisoned_members.insert(
                     prop.name.clone(),
                     PoisonedMember {
-                        message: undefined_property_message(&prop.name),
+                        message: undefined_property(prop),
                         rendered: true,
                     },
                 );
@@ -1579,7 +1587,7 @@ impl Evaluator {
                 poisoned_members.insert(
                     name,
                     PoisonedMember {
-                        message,
+                        message: message.into(),
                         rendered: true,
                     },
                 );
@@ -1796,7 +1804,7 @@ impl Evaluator {
                 {
                     let bindings = LocalBindings(Arc::new(vec![(nm("super"), base.clone())]));
                     Arc::new(Property {
-                        value: Some(Expr::TemplateLocals(bindings, Box::new(value.clone()))),
+                        value: Some(Expr::TemplateLocals(bindings, ExprBox::new(value.clone()))),
                         ..(*prop).clone()
                     })
                 }
@@ -1882,7 +1890,7 @@ impl Evaluator {
             if self.rendered_member_failed
                 && let Some(message) = self.unconverted_module_failure(&module_map)
             {
-                return Err(Error::Eval(message));
+                return Err(Error::eval(message));
             }
         }
         Ok(Value::Object(module_map, source))
@@ -1899,7 +1907,7 @@ impl Evaluator {
         inherited_type_scope: &Scope,
         synthesized_inherited_types: &HashSet<&str>,
         depth: usize,
-    ) -> Result<IndexMap<Name, String>> {
+    ) -> Result<IndexMap<Name, EvalError>> {
         let mut inherited_type_failures = IndexMap::new();
         for entry in body.iter() {
             if let Entry::Property(prop) = entry
@@ -1919,7 +1927,10 @@ impl Evaluator {
                         match self.eval_type_check(value, ty, scope, depth + 1) {
                             Ok(true) => None,
                             Ok(false) => {
-                                Some(self.type_mismatch_message(ty, value, Some(&prop.name), scope))
+                                let mut mismatch =
+                                    self.type_mismatch_message(ty, value, Some(&prop.name), scope);
+                                mismatch.locate(prop.at.location());
+                                Some(mismatch)
                             }
                             // An explicit Pkl `throw` is observable after the
                             // member is materialized. Keep other evaluator
@@ -1970,10 +1981,11 @@ impl Evaluator {
             && !self.inherits_stdlib_module(module, path)
         {
             let module_name = self.amended_module_name(module, path);
-            return Err(Error::Eval(format!(
+            return Err(Error::eval(format!(
                 "Cannot find property `{}` in module `{module_name}`.",
                 prop.name
-            )));
+            )))
+            .located(prop.at.location());
         }
         Ok(())
     }
@@ -1989,7 +2001,7 @@ impl Evaluator {
         scope: &Scope,
         type_scope: &Scope,
         depth: usize,
-        failures: &mut IndexMap<Name, String>,
+        failures: &mut IndexMap<Name, EvalError>,
     ) {
         // The inherited type is resolved here, where a child alias of the same
         // name could shadow the base's; leave such a child unchecked.
@@ -2028,7 +2040,9 @@ impl Evaluator {
                 self.eval_type_check(value, ty, type_scope, depth + 1),
                 Ok(false)
             ) {
-                let message = self.type_mismatch_message(ty, value, Some(&prop.name), type_scope);
+                let mut message =
+                    self.type_mismatch_message(ty, value, Some(&prop.name), type_scope);
+                message.locate(prop.at.location());
                 failures.insert(prop.name.clone(), message);
             }
         }
@@ -2048,7 +2062,7 @@ impl Evaluator {
         members: &Arc<ObjectMap>,
         type_scope: &Scope,
         depth: usize,
-        failures: &mut IndexMap<Name, String>,
+        failures: &mut IndexMap<Name, EvalError>,
     ) -> Result<()> {
         let body = &module.body;
         let overridden: HashSet<&str> = body
@@ -2122,7 +2136,7 @@ impl Evaluator {
     #[allow(clippy::too_many_arguments)]
     fn propagate_inherited_type_failures(
         &mut self,
-        inherited_type_failures: &mut IndexMap<Name, String>,
+        inherited_type_failures: &mut IndexMap<Name, EvalError>,
         body: &Body,
         scope: &Scope,
         all_props: &ObjectMap,
@@ -2232,11 +2246,11 @@ impl Evaluator {
     /// The classes of the module's bases that a type alias of its own hides:
     /// what the bases declare still names them.
     fn shadowed_base_classes(&mut self, module: &Module, path: &Path) -> Vec<(String, Value)> {
-        let aliases: Vec<&String> = module
+        let aliases: Vec<&str> = module
             .body
             .iter()
             .filter_map(|entry| match entry {
-                Entry::TypeAlias(name, ..) => Some(name),
+                Entry::TypeAlias(name, ..) => Some(name.as_str()),
                 _ => None,
             })
             .collect();
@@ -2251,7 +2265,7 @@ impl Evaluator {
             .into_iter()
             .filter_map(|name| {
                 // An alias of the base can name a class as well.
-                let mut target = name.as_str();
+                let mut target = name;
                 for _ in 0..16 {
                     match declared.get_type_alias(target) {
                         Some(crate::parser::TypeExpr::Named(named)) => target = named,
@@ -2263,7 +2277,7 @@ impl Evaluator {
             })
             .filter_map(|(name, class)| match class {
                 Value::Object(_, Some(ref source)) if source.kind == ObjectKind::Class => {
-                    Some((name.clone(), class))
+                    Some((name.to_string(), class))
                 }
                 _ => None,
             })
@@ -2291,7 +2305,7 @@ impl Evaluator {
         requested_eval_fields: &Option<HashSet<Name>>,
         requested_output_fields: &Option<HashSet<Name>>,
         synthesized_inherited_types: &HashSet<&str>,
-    ) -> Result<IndexMap<Name, String>> {
+    ) -> Result<IndexMap<Name, EvalError>> {
         // A union property with no selected default fails only when read, so
         // it is handed back to poison the member rather than fail the module.
         let mut deferred = IndexMap::new();
@@ -2640,7 +2654,7 @@ impl Evaluator {
         // error surfaces only where the member is used (or rendered, below).
         let mut class_names: std::collections::HashSet<Name> = std::collections::HashSet::default();
         let mut evaluated: HashMap<&str, Value> = HashMap::default();
-        let mut failed: HashMap<&str, String> = HashMap::default();
+        let mut failed: HashMap<&str, EvalError> = HashMap::default();
         let mut failed_indices: HashSet<usize> = HashSet::default();
         let plan = Arc::clone(
             &self
@@ -2663,7 +2677,7 @@ impl Evaluator {
         // evaluated: through a dynamic `module[key]`, which the order can't
         // account for. Members that failed are evaluated again, along with
         // the members that read them, until a pass changes nothing.
-        let mut previous_failures: Option<HashMap<&str, String>> = None;
+        let mut previous_failures: Option<HashMap<&str, EvalError>> = None;
         let methods = module_methods(body);
         let reflecting = scope
             .type_namespace
@@ -2700,10 +2714,17 @@ impl Evaluator {
                                 // A declared type is checked when the local is
                                 // read, so a mismatch poisons it.
                                 match &prop.type_ann {
-                                    Some(ty) => self.check_local_value(value, ty, scope, depth),
+                                    Some(ty) => self.check_local_value(
+                                        value,
+                                        ty,
+                                        scope,
+                                        depth,
+                                        prop.at.location(),
+                                    ),
                                     None => Ok(value),
                                 }
-                            });
+                            })
+                            .located(prop.at.location());
                         match evaluated {
                             Ok(val) => {
                                 if let Some(name) = awaited.get(prop.name.as_ref()) {
@@ -2729,7 +2750,8 @@ impl Evaluator {
                         if let Some(parent_name) = parent.as_deref() {
                             let (parent_name, from) = supertype_through_aliases(scope, parent_name);
                             let parent_val = resolve_dotted(from, parent_name);
-                            check_supertype(scope, name, parent_name, parent_val.as_ref())?;
+                            check_supertype(scope, name, parent_name, parent_val.as_ref())
+                                .located(name.location())?;
                         }
                         match self.eval_class_def(
                             name,
@@ -2788,7 +2810,7 @@ impl Evaluator {
                         // A non-local alias to a class is a module member, like
                         // the class, and its value is schema, not data. An
                         // inherited property of the same name stays data.
-                        if !module.local_type_aliases.contains(name)
+                        if !module.local_type_aliases.contains(name.as_str())
                             && !base_obj.contains_key(name.as_str())
                             && matches!(
                                 scope.get(name),
@@ -2829,17 +2851,19 @@ impl Evaluator {
                                 // Satisfied by base — add to scope so other properties can reference it
                                 scope.set(&prop.name, v.clone());
                             } else if has_modifier(mods, Modifier::External) {
-                                return Err(Error::Eval(format!(
+                                return Err(Error::eval(format!(
                                     "external property '{}' must be assigned a value in {}",
                                     prop.name,
                                     path.display()
-                                )));
+                                )))
+                                .located(prop.at.location());
                             } else if depth == 0 && !module_is_abstract(module) {
-                                return Err(Error::Eval(format!(
+                                return Err(Error::eval(format!(
                                     "abstract property '{}' must be assigned a value in {}",
                                     prop.name,
                                     path.display()
-                                )));
+                                )))
+                                .located(prop.at.location());
                             }
                             continue;
                         }
@@ -2917,7 +2941,7 @@ impl Evaluator {
                                 .filter(|inherited| inherited.name == prop.name)
                                 .find_map(|inherited| immutable_member_error(prop, inherited))
                             {
-                                return Err(Error::Eval(message));
+                                return Err(Error::eval(message));
                             }
                             if let Some(name) = awaited.get(prop.name.as_ref()) {
                                 self.module_methods.insert(name.clone(), v.clone());
@@ -2939,7 +2963,7 @@ impl Evaluator {
                                 .as_ref()
                                 .is_some_and(|ty| type_lacks_default(ty, scope))
                         {
-                            let message = undefined_property_message(&prop.name);
+                            let message = undefined_property(prop);
                             scope.declare_poisoned(prop.name.clone(), message);
                         }
                     }
@@ -3252,7 +3276,7 @@ impl Evaluator {
                     self.check_not_self(module, path, &extends_path, "extend")?;
                     let base_module = self.parse_file(&extends_path)?;
                     if base_module.amends.is_some() {
-                        return Err(Error::Eval(format!(
+                        return Err(Error::eval(format!(
                             "Module `{}` cannot be extended or used as type because it amends another module.",
                             self.amended_module_name(&base_module, &extends_path)
                         )));
@@ -3271,7 +3295,7 @@ impl Evaluator {
                             "pklr:module:Open" | "pklr:module:Abstract"
                         )
                     }) {
-                        return Err(Error::Eval(format!(
+                        return Err(Error::eval(format!(
                             "Cannot extend non-open module `{}`.",
                             extends_path
                                 .file_stem()
@@ -3319,7 +3343,7 @@ impl Evaluator {
                             }
                             // A `local` type alias stays in the module that declares it.
                             Entry::TypeAlias(name, ty, generic)
-                                if !ext_module.local_type_aliases.contains(name) =>
+                                if !ext_module.local_type_aliases.contains(name.as_str()) =>
                             {
                                 self.eval_type_alias(name, ty, generic.as_ref(), scope);
                             }
@@ -3355,7 +3379,7 @@ impl Evaluator {
                 let tokens = lexer::lex_named(&source, uri)?;
                 let ext_module = self.parse_registered(&tokens, &source, uri)?;
                 if ext_module.amends.is_some() {
-                    return Err(Error::Eval(format!(
+                    return Err(Error::eval(format!(
                         "Module `{}` cannot be extended or used as type because it amends another module.",
                         self.amended_module_name(&ext_module, Path::new(uri))
                     )));
@@ -3366,7 +3390,7 @@ impl Evaluator {
                         "pklr:module:Open" | "pklr:module:Abstract"
                     )
                 }) {
-                    return Err(Error::Eval(format!(
+                    return Err(Error::eval(format!(
                         "Cannot extend non-open module `{}`.",
                         Path::new(uri)
                             .file_stem()
@@ -3447,226 +3471,252 @@ impl Evaluator {
     ) -> Result<Vec<(String, PathBuf)>> {
         let mut deferred_inherited_imports = Vec::new();
 
-        // Process imports
         for import in &module.imports {
-            // A relative import inside a remote module resolves against that URL.
-            let resolved_uri = self.resolve_relative(path, &import.uri);
-            let uri: &str = resolved_uri.as_deref().unwrap_or(&import.uri);
-
-            // Handle glob imports: import* "dir/*.pkl" as Alias
-            if import.is_glob {
-                let alias = import
-                    .alias
-                    .clone()
-                    .ok_or_else(|| Error::Eval("import* requires an alias".into()))?;
-                if !referenced_imports.contains(alias.as_str()) {
-                    continue;
-                }
-
-                // Code in other modules can read the alias without being analyzed
-                // here: an amended or extended base reads it from this module's
-                // scope, and a module amending or extending this one inherits it.
-                let requested =
-                    if module.amends.is_none() && module.extends.is_none() && !evaluated_as_base {
-                        glob_index_keys(import_field_uses, &alias)
-                    } else {
-                        None
-                    };
-                let mapping = self.eval_glob_import(uri, path, depth, requested.as_ref())?;
-                scope.declare(alias, mapping);
-                continue;
-            }
-
-            if uri.starts_with("https://") || uri.starts_with("http://") {
-                // HTTP import
-                let alias = import
-                    .alias
-                    .clone()
-                    .or_else(|| remote_import_alias(uri))
-                    .unwrap_or_default();
-                if !referenced_imports.contains(alias.as_str()) {
-                    continue;
-                }
-                let requested = requested_fields_for_import(import_field_uses, &alias);
-                let source = self.fetch_source(uri)?;
-                let imported_val = {
-                    let tokens = lexer::lex_named(&source, uri)?;
-                    let imp_module = self.parse_registered(&tokens, &source, uri)?;
-                    self.eval_module_with_scope(
-                        &imp_module,
-                        Path::new(uri),
-                        depth + 1,
-                        None,
-                        requested,
-                    )?
-                };
-                self.bind_import_type_aliases(
-                    scope,
-                    &alias,
-                    Path::new(uri),
-                    &imported_val,
-                    alias_use(module, evaluated_as_base, import_field_uses, &alias),
-                );
-                scope.declare(&alias, imported_val);
-                scope.set_module_identity(alias, canonical_remote_module_identity(uri));
-                continue;
-            }
-
-            if uri.starts_with("package://") {
-                self.check_module_allowed(uri)?;
-                let pkg = self.resolve_package(uri)?;
-                self.note_package_base(uri, &pkg);
-                let alias = import
-                    .alias
-                    .clone()
-                    .or_else(|| remote_import_alias(uri))
-                    .unwrap_or_default();
-                if !referenced_imports.contains(alias.as_str()) {
-                    continue;
-                }
-                let requested = requested_fields_for_import(import_field_uses, &alias);
-                // For zip packages, extract to temp dir and eval as local file
-                if let PackageSource::Zip(zip_url, _) = &pkg {
-                    #[cfg(feature = "package-zip")]
-                    {
-                        let pkg_dir = self.extract_package_zip(zip_url)?;
-                        let fragment = uri.split_once('#').map(|(_, f)| f).unwrap_or("");
-                        let file_path = fragment.strip_prefix('/').unwrap_or(fragment);
-                        let local_path = pkg_dir.join(file_path);
-                        let imported_val = self.eval_file_with_requested_fields(
-                            &local_path,
-                            depth + 1,
-                            requested,
-                        )?;
-                        let identity = self.module_type_namespace(&local_path);
-                        self.bind_import_type_aliases(
-                            scope,
-                            &alias,
-                            &local_path,
-                            &imported_val,
-                            alias_use(module, evaluated_as_base, import_field_uses, &alias),
-                        );
-                        scope.declare(&alias, imported_val);
-                        scope.set_module_identity(alias, identity);
-                        continue;
-                    }
-                    #[cfg(not(feature = "package-zip"))]
-                    {
-                        return Err(Error::Unsupported(format!(
-                            "package zip imports require pklr's 'package-zip' feature: {zip_url}"
-                        )));
-                    }
-                }
-                let url = match &pkg {
-                    PackageSource::Direct { url, .. } => url.clone(),
-                    PackageSource::Zip(..) => unreachable!(),
-                };
-                let root = match &pkg {
-                    PackageSource::Direct { root, .. } => root,
-                    PackageSource::Zip(..) => unreachable!(),
-                };
-                let source = self.fetch_direct_package_source(&url, root)?;
-                let imported_val = {
-                    let tokens = lexer::lex_named(&source, &url)?;
-                    let imp_module = self.parse_registered(&tokens, &source, &url)?;
-                    self.eval_module_with_scope(
-                        &imp_module,
-                        Path::new(&url),
-                        depth + 1,
-                        None,
-                        requested,
-                    )?
-                };
-                self.bind_import_type_aliases(
-                    scope,
-                    &alias,
-                    Path::new(&url),
-                    &imported_val,
-                    alias_use(module, evaluated_as_base, import_field_uses, &alias),
-                );
-                scope.declare(&alias, imported_val);
-                scope.set_module_identity(alias, url);
-                continue;
-            }
-
-            // Handle pkl: standard library imports
-            if let Some(module_name) = uri.strip_prefix("pkl:") {
-                let stdlib_val = self.stdlib_module(module_name, depth)?;
-                let alias = import
-                    .alias
-                    .clone()
-                    .unwrap_or_else(|| module_name.to_string());
-                if !referenced_imports.contains(alias.as_str()) {
-                    continue;
-                }
-                scope.declare(alias.clone(), stdlib_val);
-                // The binding records which standard library module it is, so
-                // a type qualified through it (`base.Regex`) can be told from a
-                // member of another value.
-                scope.set_module_identity(alias, format!("pkl:{module_name}"));
-                continue;
-            }
-
-            // Skip other non-local imports
-            if uri.contains("://") && !uri.starts_with("file://") {
-                continue;
-            }
-
-            // A `modulepath:` or reader import that is used is checked by its
-            // URI before the module path or the reader is asked for it; one
-            // that is not used is never looked up. A malformed URI is reported
-            // either way.
-            let path_alias = if self.is_path_scheme(uri) {
-                let alias = path_scheme_import_alias(import.alias.as_deref(), uri)?;
-                if !referenced_imports.contains(alias.as_str()) {
-                    continue;
-                }
-                self.check_module_path_uri(uri)?;
-                Some(alias)
-            } else {
-                None
-            };
-            let import_path = self.local_file_path(path, uri)?;
-            let alias = path_alias
-                .or_else(|| import.alias.clone())
-                .unwrap_or_else(|| default_import_alias(&import_path));
-            if !referenced_imports.contains(alias.as_str()) {
-                // Unused imports are intentionally lazy: missing local paths are
-                // reported only if the imported binding is actually referenced.
-                continue;
-            }
-            self.check_import_allowed(uri, &import_path)?;
-            if !self.path_exists_io(&import_path)? {
-                return Err(Error::ImportNotFound(import_path.display().to_string()));
-            }
-            let mut inherited_path = None;
-            for candidate in inherited_local_paths {
-                if self.same_local_path(candidate, &import_path)? {
-                    inherited_path = Some(candidate);
-                    break;
-                }
-            }
-            if let Some(inherited_path) = inherited_path {
-                deferred_inherited_imports.push((alias, inherited_path.clone()));
-                continue;
-            }
-            {
-                let requested = requested_fields_for_import(import_field_uses, &alias);
-                let imported_val =
-                    self.eval_file_with_requested_fields(&import_path, depth + 1, requested)?;
-                let identity = self.module_type_namespace(&import_path);
-                self.bind_import_type_aliases(
-                    scope,
-                    &alias,
-                    &import_path,
-                    &imported_val,
-                    alias_use(module, evaluated_as_base, import_field_uses, &alias),
-                );
-                scope.declare(&alias, imported_val);
-                scope.set_module_identity(alias, identity);
-            }
+            self.bind_import(
+                module,
+                import,
+                path,
+                depth,
+                evaluated_as_base,
+                scope,
+                referenced_imports,
+                import_field_uses,
+                inherited_local_paths,
+                &mut deferred_inherited_imports,
+            )
+            .located(import.at.location())?;
         }
         Ok(deferred_inherited_imports)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_import(
+        &mut self,
+        module: &Module,
+        import: &Import,
+        path: &Path,
+        depth: usize,
+        evaluated_as_base: bool,
+        scope: &mut Scope,
+        referenced_imports: &HashSet<Name>,
+        import_field_uses: &HashMap<String, ImportUse>,
+        inherited_local_paths: &[PathBuf],
+        deferred_inherited_imports: &mut Vec<(String, PathBuf)>,
+    ) -> Result<()> {
+        // A relative import inside a remote module resolves against that URL.
+        let resolved_uri = self.resolve_relative(path, &import.uri);
+        let uri: &str = resolved_uri.as_deref().unwrap_or(&import.uri);
+
+        // Handle glob imports: import* "dir/*.pkl" as Alias
+        if import.is_glob {
+            let alias = import
+                .alias
+                .clone()
+                .ok_or_else(|| Error::Eval("import* requires an alias".into()))?;
+            if !referenced_imports.contains(alias.as_str()) {
+                return Ok(());
+            }
+
+            // Code in other modules can read the alias without being analyzed
+            // here: an amended or extended base reads it from this module's
+            // scope, and a module amending or extending this one inherits it.
+            let requested =
+                if module.amends.is_none() && module.extends.is_none() && !evaluated_as_base {
+                    glob_index_keys(import_field_uses, &alias)
+                } else {
+                    None
+                };
+            let mapping = self.eval_glob_import(uri, path, depth, requested.as_ref())?;
+            scope.declare(alias, mapping);
+            return Ok(());
+        }
+
+        if uri.starts_with("https://") || uri.starts_with("http://") {
+            // HTTP import
+            let alias = import
+                .alias
+                .clone()
+                .or_else(|| remote_import_alias(uri))
+                .unwrap_or_default();
+            if !referenced_imports.contains(alias.as_str()) {
+                return Ok(());
+            }
+            let requested = requested_fields_for_import(import_field_uses, &alias);
+            let source = self.fetch_source(uri)?;
+            let imported_val = {
+                let tokens = lexer::lex_named(&source, uri)?;
+                let imp_module = self.parse_registered(&tokens, &source, uri)?;
+                self.eval_module_with_scope(
+                    &imp_module,
+                    Path::new(uri),
+                    depth + 1,
+                    None,
+                    requested,
+                )?
+            };
+            self.bind_import_type_aliases(
+                scope,
+                &alias,
+                Path::new(uri),
+                &imported_val,
+                alias_use(module, evaluated_as_base, import_field_uses, &alias),
+            );
+            scope.declare(&alias, imported_val);
+            scope.set_module_identity(alias, canonical_remote_module_identity(uri));
+            return Ok(());
+        }
+
+        if uri.starts_with("package://") {
+            self.check_module_allowed(uri)?;
+            let pkg = self.resolve_package(uri)?;
+            self.note_package_base(uri, &pkg);
+            let alias = import
+                .alias
+                .clone()
+                .or_else(|| remote_import_alias(uri))
+                .unwrap_or_default();
+            if !referenced_imports.contains(alias.as_str()) {
+                return Ok(());
+            }
+            let requested = requested_fields_for_import(import_field_uses, &alias);
+            // For zip packages, extract to temp dir and eval as local file
+            if let PackageSource::Zip(zip_url, _) = &pkg {
+                #[cfg(feature = "package-zip")]
+                {
+                    let pkg_dir = self.extract_package_zip(zip_url)?;
+                    let fragment = uri.split_once('#').map(|(_, f)| f).unwrap_or("");
+                    let file_path = fragment.strip_prefix('/').unwrap_or(fragment);
+                    let local_path = pkg_dir.join(file_path);
+                    let imported_val =
+                        self.eval_file_with_requested_fields(&local_path, depth + 1, requested)?;
+                    let identity = self.module_type_namespace(&local_path);
+                    self.bind_import_type_aliases(
+                        scope,
+                        &alias,
+                        &local_path,
+                        &imported_val,
+                        alias_use(module, evaluated_as_base, import_field_uses, &alias),
+                    );
+                    scope.declare(&alias, imported_val);
+                    scope.set_module_identity(alias, identity);
+                    return Ok(());
+                }
+                #[cfg(not(feature = "package-zip"))]
+                {
+                    return Err(Error::Unsupported(format!(
+                        "package zip imports require pklr's 'package-zip' feature: {zip_url}"
+                    )));
+                }
+            }
+            let url = match &pkg {
+                PackageSource::Direct { url, .. } => url.clone(),
+                PackageSource::Zip(..) => unreachable!(),
+            };
+            let root = match &pkg {
+                PackageSource::Direct { root, .. } => root,
+                PackageSource::Zip(..) => unreachable!(),
+            };
+            let source = self.fetch_direct_package_source(&url, root)?;
+            let imported_val = {
+                let tokens = lexer::lex_named(&source, &url)?;
+                let imp_module = self.parse_registered(&tokens, &source, &url)?;
+                self.eval_module_with_scope(
+                    &imp_module,
+                    Path::new(&url),
+                    depth + 1,
+                    None,
+                    requested,
+                )?
+            };
+            self.bind_import_type_aliases(
+                scope,
+                &alias,
+                Path::new(&url),
+                &imported_val,
+                alias_use(module, evaluated_as_base, import_field_uses, &alias),
+            );
+            scope.declare(&alias, imported_val);
+            scope.set_module_identity(alias, url);
+            return Ok(());
+        }
+
+        // Handle pkl: standard library imports
+        if let Some(module_name) = uri.strip_prefix("pkl:") {
+            let stdlib_val = self.stdlib_module(module_name, depth)?;
+            let alias = import
+                .alias
+                .clone()
+                .unwrap_or_else(|| module_name.to_string());
+            if !referenced_imports.contains(alias.as_str()) {
+                return Ok(());
+            }
+            scope.declare(alias.clone(), stdlib_val);
+            // The binding records which standard library module it is, so
+            // a type qualified through it (`base.Regex`) can be told from a
+            // member of another value.
+            scope.set_module_identity(alias, format!("pkl:{module_name}"));
+            return Ok(());
+        }
+
+        // Skip other non-local imports
+        if uri.contains("://") && !uri.starts_with("file://") {
+            return Ok(());
+        }
+
+        // A `modulepath:` or reader import that is used is checked by its
+        // URI before the module path or the reader is asked for it; one
+        // that is not used is never looked up. A malformed URI is reported
+        // either way.
+        let path_alias = if self.is_path_scheme(uri) {
+            let alias = path_scheme_import_alias(import.alias.as_deref(), uri)?;
+            if !referenced_imports.contains(alias.as_str()) {
+                return Ok(());
+            }
+            self.check_module_path_uri(uri)?;
+            Some(alias)
+        } else {
+            None
+        };
+        let import_path = self.local_file_path(path, uri)?;
+        let alias = path_alias
+            .or_else(|| import.alias.clone())
+            .unwrap_or_else(|| default_import_alias(&import_path));
+        if !referenced_imports.contains(alias.as_str()) {
+            // Unused imports are intentionally lazy: missing local paths are
+            // reported only if the imported binding is actually referenced.
+            return Ok(());
+        }
+        self.check_import_allowed(uri, &import_path)?;
+        if !self.path_exists_io(&import_path)? {
+            return Err(Error::ImportNotFound(import_path.display().to_string()));
+        }
+        let mut inherited_path = None;
+        for candidate in inherited_local_paths {
+            if self.same_local_path(candidate, &import_path)? {
+                inherited_path = Some(candidate);
+                break;
+            }
+        }
+        if let Some(inherited_path) = inherited_path {
+            deferred_inherited_imports.push((alias, inherited_path.clone()));
+            return Ok(());
+        }
+        {
+            let requested = requested_fields_for_import(import_field_uses, &alias);
+            let imported_val =
+                self.eval_file_with_requested_fields(&import_path, depth + 1, requested)?;
+            let identity = self.module_type_namespace(&import_path);
+            self.bind_import_type_aliases(
+                scope,
+                &alias,
+                &import_path,
+                &imported_val,
+                alias_use(module, evaluated_as_base, import_field_uses, &alias),
+            );
+            scope.declare(&alias, imported_val);
+            scope.set_module_identity(alias, identity);
+        }
+        Ok(())
     }
 }
 
@@ -3859,38 +3909,44 @@ pub(super) fn check_module_annotations(module: &Module, scope: &Scope) -> Result
                 continue;
             }
             let Some(resolved) = resolve_alias(&annotation.name) else {
-                return Err(Error::Eval("Expected an annotation class.".into()));
+                return Err(Error::Eval("Expected an annotation class.".into()))
+                    .located(annotation.name.location());
             };
             let name = resolved.as_str();
             if classes.contains_key(name) {
                 if !is_annotation_class(name) {
-                    return Err(Error::Eval("Expected an annotation class.".into()));
+                    return Err(Error::Eval("Expected an annotation class.".into()))
+                        .located(annotation.name.location());
                 }
                 continue;
             }
             if scope.get_type_alias(name).is_some() {
                 continue;
             }
-            if name == annotation.name && properties.contains(name) {
-                return Err(Error::Eval(format!(
+            if annotation.name == name && properties.contains(name) {
+                return Err(Error::eval(format!(
                     "Expected `{name}` to be a type, but it is not."
-                )));
+                )))
+                .located(annotation.name.location());
             }
             match scope.get(name) {
                 Some(Value::String(marker)) if &**marker == name => {
                     if name != "Annotation" && STDLIB_NON_ANNOTATION_TYPES.contains(&name) {
-                        return Err(Error::Eval("Expected an annotation class.".into()));
+                        return Err(Error::Eval("Expected an annotation class.".into()))
+                            .located(annotation.name.location());
                     }
                 }
                 Some(Value::Object(_, Some(source)))
                     if source.type_name.as_deref() == Some(name) => {}
                 Some(_) => {
-                    return Err(Error::Eval(format!(
+                    return Err(Error::eval(format!(
                         "Expected `{name}` to be a type, but it is not."
-                    )));
+                    )))
+                    .located(annotation.name.location());
                 }
                 None if STDLIB_NON_ANNOTATION_TYPES.contains(&name) => {
-                    return Err(Error::Eval("Expected an annotation class.".into()));
+                    return Err(Error::Eval("Expected an annotation class.".into()))
+                        .located(annotation.name.location());
                 }
                 None => {}
             }
@@ -4702,7 +4758,7 @@ pub(super) fn module_local_names(module: &Module) -> HashSet<Arc<str>> {
             Entry::ClassDef(name, modifiers, ..) if modifiers.contains(&Modifier::Local) => {
                 Some(Arc::from(name.as_str()))
             }
-            Entry::TypeAlias(name, ..) if module.local_type_aliases.contains(name) => {
+            Entry::TypeAlias(name, ..) if module.local_type_aliases.contains(name.as_str()) => {
                 Some(Arc::from(name.as_str()))
             }
             _ => None,

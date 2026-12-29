@@ -8,11 +8,11 @@ use indexmap::IndexMap;
 use std::path::{Path, PathBuf};
 
 use crate::capabilities::EvalCapabilities;
-use crate::error::{Error, Result};
+use crate::error::{Error, EvalError, LocateError, Result};
 use crate::lexer;
 use crate::parser::{
-    self, BinOp, Body, Entry, Expr, LateLocalBindings, LocalBindings, Modifier, Module, Property,
-    StringInterpPart, UnOp,
+    self, At, BinOp, Body, Entry, Expr, ExprBox, Import, LateLocalBindings, LocalBindings,
+    Modifier, Module, Property, SourceStr, StringInterpPart, UnOp,
 };
 use crate::parser::{alias_class_key, alias_class_name};
 use crate::value::{
@@ -87,7 +87,7 @@ use types::*;
 
 /// The error a cancelled evaluation fails with.
 fn cancelled() -> Error {
-    Error::Eval("evaluation cancelled".to_string())
+    Error::eval("evaluation cancelled".to_string())
 }
 
 const DYNAMIC_SIBLING_REF: &str = "\0pklr:dynamic-sibling";
@@ -116,7 +116,14 @@ pub struct Evaluator {
     http_cache: HashMap<String, String>,
     /// The constraint (its source text) and the value that failed the last
     /// type check, for the error that reports it.
-    type_violation: Option<(String, Value)>,
+    type_violation: Option<TypeViolation>,
+    /// Where the value whose members are being checked is written or declared,
+    /// for the error of a member that is not of its type.
+    checked_at: At,
+    /// What the conditions of `when` and `if` were in the amendment being
+    /// evaluated, by the address of their module's text and their offset, for
+    /// where a value was assigned. `None` outside an amendment.
+    conditions: Option<HashMap<(usize, u32), bool>>,
     /// How many constraint bodies are being evaluated, and the value a nested
     /// constraint last bound `this` to. pkl leaks that binding to the
     /// enclosing constraint, which shows when the enclosing one fails.
@@ -331,6 +338,16 @@ pub struct Evaluator {
     /// Whether an evaluation moved to the large stack, so what the evaluator
     /// holds may be nested too deeply to free on a small one.
     grew: bool,
+}
+
+/// The constraint a value failed.
+struct TypeViolation {
+    /// Its source text.
+    text: String,
+    /// Where it is written.
+    at: At,
+    /// The value that failed it.
+    value: Value,
 }
 
 type ParsedDeclarations = (

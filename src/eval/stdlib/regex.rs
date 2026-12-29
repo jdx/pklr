@@ -23,7 +23,7 @@ impl<'a> Pattern<'a> {
 /// Compile `pattern`, failing with pkl's message for a syntax error.
 pub(crate) fn compile(pattern: &str) -> Result<Regex> {
     let syntax_error =
-        |message: String| Error::Eval(format!("Syntax error in regex `{pattern}`: {message}"));
+        |message: String| Error::eval(format!("Syntax error in regex `{pattern}`: {message}"));
     check_group_names(pattern).map_err(syntax_error)?;
     Regex::new(pattern).map_err(|error| {
         syntax_error(java_syntax_error(pattern).unwrap_or_else(|| error.to_string()))
@@ -233,7 +233,7 @@ pub(super) fn literal(literal: &str) -> Result<Arc<Regex>> {
 }
 
 fn engine_error(e: fancy_regex::Error) -> Error {
-    Error::Eval(format!("Error matching regex: {e}"))
+    Error::eval(format!("Error matching regex: {e}"))
 }
 
 /// The byte ranges of a match's groups; group 0 is the whole match, and a
@@ -460,7 +460,7 @@ pub(super) fn replace(
         let (start, end) = groups[0].expect("group 0 always matches");
         out.push_str(&text[last_end..start]);
         expand_replacement(regex, text, groups, replacement, &mut out).map_err(|message| {
-            Error::Eval(format!(
+            Error::eval(format!(
                 "Error replacing matches for regex `{}` with `{replacement}`: `{message}`",
                 regex.pattern()
             ))

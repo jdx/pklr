@@ -195,9 +195,12 @@ impl<'a> Parser<'a> {
                     let start = self.peek_tok().offset;
                     let body = self.parse_expr()?;
                     let text = self.source_since(start);
-                    let next = Expr::Constraint(Box::new(body), unparenthesized(&text));
+                    let next =
+                        Expr::Constraint(ExprBox::at(body, self.at(start)), unparenthesized(&text));
                     constraint = Some(match constraint {
-                        Some(prev) => Expr::Binop(BinOp::And, Box::new(prev), Box::new(next)),
+                        Some(prev) => {
+                            Expr::Binop(BinOp::And, ExprBox::new(prev), ExprBox::new(next))
+                        }
                         None => next,
                     });
                     if !matches!(self.peek(), TokenKind::Comma) {
@@ -218,7 +221,7 @@ impl<'a> Parser<'a> {
                         }
                         _ => type_expr_runtime_name(&ty),
                     },
-                    Box::new(constraint.expect("at least one constraint")),
+                    ExprBox::new(constraint.expect("at least one constraint")),
                     if quoted_name && matches!(ty, TypeExpr::Named(_)) {
                         BaseForm::Quoted
                     } else {

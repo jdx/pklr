@@ -110,7 +110,7 @@ impl<'a> Xml<'a> {
         if valid {
             Ok(())
         } else {
-            Err(Error::Eval(format!(
+            Err(Error::eval(format!(
                 "Invalid XML {} {kind} name: `{name}`",
                 self.version
             )))
@@ -144,7 +144,7 @@ impl<'a> Xml<'a> {
                 Value::Int(n) => n.to_string(),
                 Value::Float(f) => java_double_to_string(*f),
                 _ => {
-                    return Err(Error::Eval(format!(
+                    return Err(Error::eval(format!(
                         "Expected value of type `String` or `Boolean` for attribute `{key}` of `{name}`."
                     )));
                 }
