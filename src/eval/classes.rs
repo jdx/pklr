@@ -77,6 +77,17 @@ impl Evaluator {
                 .and_then(|(root, member)| {
                     let declaring = self.module_type_scope(scope.module_identity(root)?)?;
                     let (name, _) = supertype_through_aliases(&declaring, member);
+                    // Its target can be `base.C`, through an import of `pkl:base`.
+                    let name = match name.split_once('.') {
+                        Some((root, class))
+                            if declaring
+                                .module_identity(root)
+                                .is_some_and(|module| &**module == "pkl:base") =>
+                        {
+                            class
+                        }
+                        _ => name,
+                    };
                     let base = super::reflect_base::base_class(name)?;
                     let is_declared = matches!(declaring.get(name), Some(Value::Object(..)));
                     (name != member && !is_declared).then(|| format!("pkl:base#{base}"))
