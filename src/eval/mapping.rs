@@ -147,16 +147,9 @@ pub(super) fn apply_mapping_entry_template(
     type_defaults: &[(String, Value)],
     scope: &Scope,
 ) -> Result<Value> {
-    // A module is no amendment of the default, nor is the current one, which has
-    // no source to tell.
-    let is_module = match (&value, scope.get("module")) {
-        (Value::Object(_, Some(source)), _) if source.is_module => true,
-        (Value::Object(members, _), Some(Value::Object(module, _))) => Arc::ptr_eq(members, module),
-        _ => false,
-    };
     let merge = |value: Value| match template {
-        Some(template) if !is_module => merge_values(template, value),
-        _ => value,
+        Some(template) => merge_values(template, value),
+        None => value,
     };
     let Value::Object(_, Some(value_src)) = &value else {
         return Ok(merge(value));
@@ -575,6 +568,17 @@ pub(super) fn merge_partial_module_values(base: &Value, current: &Value) -> Opti
         (None, source) | (source, None) => source.clone(),
     };
     Some(Value::Object(Arc::new(merged), source))
+}
+
+/// Whether the value of an entry is written as a body, or as a `new` without a
+/// type, which pkl infers from the mapping's default.
+fn amends_mapping_default(expr: &Expr) -> bool {
+    match expr {
+        Expr::New(None, ..) => true,
+        Expr::If(_, then, other) => amends_mapping_default(then) || amends_mapping_default(other),
+        Expr::Let(_, _, body) => amends_mapping_default(body),
+        _ => mapping_entry_body(expr).is_some(),
+    }
 }
 
 pub(super) fn mapping_entry_body(expr: &Expr) -> Option<&[Entry]> {
@@ -1578,7 +1582,11 @@ impl Evaluator {
                             let val = ev.eval_expr(val_expr, entry_scope, depth + 1);
                             let val = ev.defer_member_error(val)?;
                             apply_mapping_entry_template(
-                                default_template.map(|(_, template)| template),
+                                // Only a body amends the default: a value that is
+                                // assigned is the entry as it is.
+                                default_template
+                                    .filter(|_| amends_mapping_default(val_expr))
+                                    .map(|(_, template)| template),
                                 val,
                                 value_type_names,
                                 type_defaults,

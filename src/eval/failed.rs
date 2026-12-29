@@ -810,7 +810,7 @@ pub(super) struct LateFailures {
 
 /// The names a function captured from scopes inside the module's, which has
 /// members of those names too.
-const INNER_BINDINGS: &str = "\0pklr:inner.bindings";
+pub(super) const INNER_BINDINGS: &str = "\0pklr:inner.bindings";
 
 impl LateFailures {
     fn is_copy(&self, value: &Value) -> bool {
@@ -922,11 +922,12 @@ impl LateFailures {
 
     #[cold]
     fn refreshed(&self, scope: &Scope) -> Result<Option<Scope>> {
-        let Some(Value::Object(stale, _)) =
-            scope.get("module").filter(|module| self.is_copy(module))
-        else {
+        if !scope
+            .get("module")
+            .is_some_and(|module| self.is_copy(module))
+        {
             return Ok(None);
-        };
+        }
         let mut fresh = scope.clone();
         for (name, held) in &scope.flatten() {
             let value = if self.is_copy(held) {
@@ -942,11 +943,9 @@ impl LateFailures {
         }
         for (name, message) in &self.members {
             fresh.set_member_poison(name, Some(message.clone()));
-            // The scope can be flattened, so what tells the member from another
-            // binding of its name is the value it had.
             let is_member = !self.locals.contains(name)
-                && matches!((scope.get(name), stale.get(&**name)), (Some(held), Some(member))
-                    if held.same_data(member));
+                && scope.get(name).is_some()
+                && !scope.is_bound_inside_module(name);
             if is_member {
                 if fresh.vars.contains_key(&**name) {
                     Arc::make_mut(&mut fresh.vars).shift_remove(&**name);
@@ -1011,6 +1010,46 @@ impl Scope {
         self.vars.contains_key(name) && !of_module
     }
 
+    /// Whether `name` is bound inside the module's scope, which also holds what
+    /// was bound inside it when it was flattened.
+    fn is_bound_inside_module(&self, name: &str) -> bool {
+        let mut level = Some(self);
+        while let Some(scope) = level {
+            if scope.vars.contains_key("module") {
+                return matches!(scope.vars.get(INNER_BINDINGS),
+                    Some(Value::Object(names, _)) if names.contains_key(name));
+            }
+            if scope.binds_inside(name) {
+                return true;
+            }
+            level = scope.parent.as_deref();
+        }
+        false
+    }
+
+    /// Records which names are bound inside the module's scope in this one, which
+    /// holds the bindings of `inner` over those of `outer`.
+    pub(super) fn merge_inner_bindings(&mut self, inner: &ScopeMap, outer: &ScopeMap) {
+        let names = |values: &ScopeMap| match values.get(INNER_BINDINGS) {
+            Some(Value::Object(names, _)) => Some(Arc::clone(names)),
+            _ => None,
+        };
+        let (own, other) = (names(inner), names(outer));
+        if own.is_none() && other.is_none() {
+            return;
+        }
+        let mut merged = own.map_or_else(ObjectMap::default, |names| ObjectMap::clone(&names));
+        if let Some(other) = other {
+            merged.extend(
+                other
+                    .iter()
+                    .filter(|(name, _)| !inner.contains_key(&***name))
+                    .map(|(name, value)| (name.clone(), value.clone())),
+            );
+        }
+        self.set(INNER_BINDINGS, Value::Object(Arc::new(merged), None));
+    }
+
     /// Records in `captured` which of its names are bound inside the module's
     /// scope while the module binds them too.
     pub(super) fn capture_inner_bindings(&self, captured: &mut ScopeMap) {
@@ -1033,14 +1072,18 @@ impl Scope {
         if inside.is_empty() && known.is_none() {
             return;
         }
-        let names: ObjectMap = captured
-            .keys()
+        let bound = inside
+            .iter()
+            .flat_map(|scope| scope.vars.keys().filter(|name| scope.binds_inside(name)));
+        let names: ObjectMap = known
+            .into_iter()
+            .flat_map(|names| names.keys())
+            .chain(bound)
             .filter(|name| !matches!(&***name, "this" | "module" | "super"))
+            // A member that failed has no value there.
             .filter(|name| {
-                // A member that failed has no value there.
                 (module.vars.contains_key(&***name) || module.poisoned.contains_key(&***name))
-                    && (known.is_some_and(|known| known.contains_key(&***name))
-                        || inside.iter().any(|scope| scope.binds_inside(name)))
+                    && captured.contains_key(&***name)
             })
             .map(|name| (name.clone(), Value::Null))
             .collect();

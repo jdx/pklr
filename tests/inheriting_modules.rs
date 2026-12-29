@@ -1100,11 +1100,37 @@ fn amending_what_holds_the_module_does_not_bring_back_an_invalid_value() {
 }
 
 #[test]
-fn a_mapping_default_does_not_amend_a_module() {
-    let main = "n = 5\nitems = new Mapping { default { z = 1 }; [\"a\"] = module.n; [\"b\"] {} }\n\
-                hidden held = new Mapping { default { z = 1 }; [\"a\"] = module }\n\
-                output { value = module.held[\"a\"].hasProperty(\"z\") }\n";
-    assert_eq!(eval(&[("main.pkl", main)]), Ok(serde_json::json!(false)));
+fn a_mapping_default_amends_only_what_is_written_as_a_body() {
+    let other = "n = 5\n";
+    let run = |entry: &str| {
+        let main = format!(
+            "hidden o {{ n = 5 }}\nhidden n = 5\n\
+             r = new Mapping {{ default {{ z = 1 }}; [\"a\"] {entry} }}\n"
+        );
+        eval(&[("other.pkl", other), ("main.pkl", &main)])
+    };
+    for entry in [
+        "= import(\"other.pkl\")",
+        "= o",
+        "= module.o",
+        "= if (true) o else o",
+        "= let (x = o) x",
+        "= Map(\"n\", 5)",
+        "= new Dynamic { n = 5 }",
+    ] {
+        assert_eq!(
+            run(entry),
+            Ok(serde_json::json!({"r": {"a": {"n": 5}}})),
+            "{entry}"
+        );
+    }
+    for entry in ["{ n = 5 }", "= new { n = 5 }"] {
+        assert_eq!(
+            run(entry),
+            Ok(serde_json::json!({"r": {"a": {"n": 5, "z": 1}}})),
+            "{entry}"
+        );
+    }
 }
 
 #[test]
@@ -1116,5 +1142,65 @@ fn a_new_object_that_fails_only_until_what_it_reads_is_bound_has_its_value() {
     assert_eq!(
         eval(&[("base.pkl", base), ("child.pkl", child)]),
         Ok(serde_json::json!({"k": 3}))
+    );
+}
+
+#[test]
+fn a_binding_with_the_value_of_a_failed_member_is_not_that_member() {
+    let base = "open module base\nport: UInt16 = 1\n";
+    for (members, value) in [
+        (
+            "hidden o { port = 99999; inner { held = port } }",
+            "((module.o.inner) { q = 2 }).held",
+        ),
+        (
+            "hidden o { local port = 99999; inner { held = port } }",
+            "((module.o.inner) { q = 2 }).held",
+        ),
+        (
+            "function f(port) = new Dynamic { held = port }",
+            "((module.f(99999)) { q = 2 }).held",
+        ),
+        (
+            "hidden o = let (port = 99999) new Dynamic { held = port }",
+            "((module.o) { q = 2 }).held",
+        ),
+        (
+            "hidden o { local port = 99999; list = new Listing { default { n = 1 }; port } }",
+            "((module.o.list) { default { n = 2 } })[0]",
+        ),
+        (
+            "hidden o { local port = 99999; map = new Mapping { [\"a\"] = port } }",
+            "((module.o.map) { [\"b\"] = 2 })[\"a\"]",
+        ),
+        (
+            "hidden m = new Mapping { [\"a\"] = 1 }\n\
+             hidden o { local port = 99999; map = (m) { [\"b\"] = port } }",
+            "((module.o.map) { [\"c\"] = 2 })[\"b\"]",
+        ),
+    ] {
+        let child = format!(
+            "extends \"base.pkl\"\nport = 99999\n{members}\noutput {{ value = {value} }}\n"
+        );
+        assert_eq!(
+            eval(&[("base.pkl", base), ("child.pkl", &child)]),
+            Ok(serde_json::json!(99999)),
+            "{members}"
+        );
+    }
+    // The entry of the amendment reads the module, not what is around the base.
+    let child = "extends \"base.pkl\"\nport = 99999\n\
+                 hidden o { local port = 3; map = new Mapping { [\"a\"] = port } }\n\
+                 hidden amended = (module.o.map) { [\"b\"] = port }\n\
+                 output { value = ((module.amended) { [\"c\"] = 1 })[KEY] }\n";
+    let run = |key: &str| {
+        let child = child.replace("KEY", key);
+        eval(&[("base.pkl", base), ("child.pkl", &child)])
+    };
+    assert_eq!(run("\"a\""), Ok(serde_json::json!(3)));
+    assert!(
+        run("\"b\"")
+            .unwrap_err()
+            .contains("`isBetween(0, 65535)` violated")
     );
 }
