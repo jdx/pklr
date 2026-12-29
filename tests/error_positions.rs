@@ -574,3 +574,39 @@ fn a_generator_whose_condition_reads_around_it_is_blamed_only_when_it_ran() {
         );
     }
 }
+
+#[test]
+fn another_instance_from_the_same_generator_does_not_change_the_place() {
+    // `child` runs the other branch of the same generator before `x` of the
+    // object around it is checked.
+    for local in ["local k: Int = 1", ""] {
+        fails_at(
+            &format!(
+                "class C {{ x: Int = 1; child: Any = null; z: Int = 1 }}\nlocal c = new C {{}}\nfunction f(on) = (c) {{\n  when (on) {{\n    {local}\n    x = \"bad\"\n  }} else {{\n    {local}\n    x = 2\n  }}\n  child = if (on) f(false) else null\n}}\ny = (f(true)) {{ z = 3 }}\n"
+            ),
+            "Expected value of type `Int`",
+            6,
+            5,
+        );
+    }
+}
+
+#[test]
+fn an_inherited_generator_that_did_not_run_is_not_blamed() {
+    // `x` fails once `z` is 2. The generator, by then part of the base, left
+    // it alone.
+    for body in [
+        "local k: Int = 1\n    x = 3",
+        "x = 3",
+        "when (true) {\n      x = 3\n    }",
+    ] {
+        fails_at(
+            &format!(
+                "class C {{\n  x: Int = if (z == 1) 1 else \"bad\"\n  z: Int = 1\n}}\nb = new C {{}}\nc = (b) {{\n  when (false) {{\n    {body}\n  }}\n}}\ny = (c) {{ z = 2 }}\n"
+            ),
+            "Expected value of type `Int`",
+            2,
+            3,
+        );
+    }
+}

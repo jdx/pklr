@@ -112,6 +112,27 @@ impl Evaluator {
         current_scope: &Scope,
         depth: usize,
     ) -> Result<Value> {
+        // Another instance made meanwhile may run the same generators.
+        let outer = self.conditions.replace(HashMap::default());
+        let result = self.eval_amended_object_in(
+            base_map,
+            base_source,
+            overlay_entries,
+            current_scope,
+            depth,
+        );
+        self.conditions = outer;
+        result
+    }
+
+    fn eval_amended_object_in(
+        &mut self,
+        base_map: &Arc<ObjectMap>,
+        base_source: &Arc<ObjectSource>,
+        overlay_entries: &[Entry],
+        current_scope: &Scope,
+        depth: usize,
+    ) -> Result<Value> {
         // Class defaults can recursively materialize more class defaults
         // without passing through `eval_expr`. Keep that path under the same
         // depth ceiling as ordinary expression evaluation.
@@ -3256,10 +3277,15 @@ fn lift_when_overrides(base: &[Entry], overlay: &[Entry]) -> Option<Vec<Entry>> 
                 }))
         })
     };
-    let has_value = |name: &str| {
-        base.iter().any(|entry| {
-            matches!(entry, Entry::Property(prop)
-                if &*prop.name == name && (prop.value.is_some() || prop.body.is_some()))
+    // Where the base gives a member its value.
+    let base_value = |name: &str| {
+        base.iter().rev().find_map(|entry| match entry {
+            Entry::Property(prop)
+                if &*prop.name == name && (prop.value.is_some() || prop.body.is_some()) =>
+            {
+                Some(&prop.at)
+            }
+            _ => None,
         })
     };
     let assigned_directly = |name: &str| {
@@ -3309,7 +3335,7 @@ fn lift_when_overrides(base: &[Entry], overlay: &[Entry]) -> Option<Vec<Entry>> 
         // member declared with only a type may not have.
         let values: Option<Vec<Expr>> = names
             .iter()
-            .map(|name| when_value(generator, name, has_value(name)))
+            .map(|name| when_value(generator, name, base_value(name)))
             .collect();
         let Some(values) = values else {
             out.push(entry.clone());
@@ -3450,14 +3476,15 @@ fn with_branch_locals(body: &Body, mut value: Expr) -> Expr {
 }
 
 /// The value `generator` gives the member `name`: what the branch taken
-/// assigns, or the base's value where that branch leaves it alone. `None`
-/// where a branch leaves it alone and the base gives it no value to keep.
+/// assigns, or the base's value, assigned at `base`, where that branch leaves it
+/// alone. `None` where a branch leaves it alone and the base gives it no value
+/// to keep. Each branch has the place of what it gives.
 fn when_value(
     generator: &crate::parser::WhenGenerator,
     name: &str,
-    base_has_value: bool,
+    base: Option<&At>,
 ) -> Option<Expr> {
-    let branch = |body: Option<&Body>| -> Option<Expr> {
+    let branch = |body: Option<&Body>| -> Option<ExprBox> {
         let assigned = body.and_then(|body| {
             body.iter()
                 .find_map(|entry| match entry {
@@ -3465,24 +3492,26 @@ fn when_value(
                         if &*prop.name == name
                             && !has_modifier(&prop.modifiers, Modifier::Local) =>
                     {
-                        Some(prop.value.clone())
+                        Some((prop.value.clone(), &prop.at))
                     }
                     Entry::WhenGenerator(nested) if when_mentions(nested, name) => {
-                        Some(when_value(nested, name, base_has_value))
+                        Some((when_value(nested, name, base), &nested.at))
                     }
                     _ => None,
                 })
-                .map(|value| value.map(|value| with_branch_locals(body, value)))
+                .map(|(value, at)| {
+                    value.map(|value| ExprBox::at(with_branch_locals(body, value), at.clone()))
+                })
         });
         match assigned {
             Some(value) => value,
-            None => base_has_value.then(|| super_member(name)),
+            None => base.map(|at| ExprBox::at(super_member(name), at.clone())),
         }
     };
     Some(Expr::If(
         ExprBox::at(generator.condition.clone(), generator.at.clone()),
-        ExprBox::new(branch(Some(&generator.body))?),
-        ExprBox::new(branch(generator.else_body.as_ref())?),
+        branch(Some(&generator.body))?,
+        branch(generator.else_body.as_ref())?,
     ))
 }
 
@@ -3604,12 +3633,15 @@ impl Evaluator {
         location: Option<&crate::error::SourceLocation>,
         holds: bool,
     ) {
-        if let Some(location) = location {
-            self.conditions
-                .entry(condition_key(location))
-                .or_insert_with(|| (holds, Arc::clone(&location.source)))
-                .0 = holds;
+        if let (Some(conditions), Some(location)) = (&mut self.conditions, location) {
+            conditions.insert(condition_key(location), holds);
         }
+    }
+
+    /// What the condition at `at` was, where that is known.
+    fn condition_held(&self, at: Option<&crate::error::SourceLocation>) -> Option<bool> {
+        let conditions = self.conditions.as_ref()?;
+        conditions.get(&condition_key(at?)).copied()
     }
 
     /// Where `entries`, which have been evaluated, give the member `name` its
@@ -3618,21 +3650,42 @@ impl Evaluator {
     fn value_at(&self, entries: &[Entry], name: &str) -> Option<At> {
         entries.iter().rev().find_map(|entry| {
             let Entry::WhenGenerator(generator) = entry else {
-                return assignment(entry, name).map(|prop| prop.at.clone());
+                let prop = assignment(entry, name)?;
+                let at = prop.at.clone();
+                return Some(match &prop.value {
+                    Some(value) => self.lifted_value_at(value, at),
+                    None => at,
+                });
             };
             if !when_mentions(generator, name) {
                 return None;
             }
-            let held = generator
-                .at
-                .location()
-                .and_then(|location| self.conditions.get(&condition_key(location)));
-            match held {
-                Some((true, _)) => self.value_at(&generator.body, name),
-                Some((false, _)) => self.value_at(generator.else_body.as_ref()?, name),
+            match self.condition_held(generator.at.location()) {
+                Some(true) => self.value_at(&generator.body, name),
+                Some(false) => self.value_at(generator.else_body.as_ref()?, name),
                 None => Some(assigned_at(generator, name)),
             }
         })
+    }
+
+    /// Where `value`, assigned at `at`, is from: the branch that ran of a `when`
+    /// that [`when_value`] made an `if`, and `at` for any other value.
+    fn lifted_value_at(&self, mut value: &Expr, at: At) -> At {
+        while let Expr::Let(_, _, body) = value {
+            value = body;
+        }
+        // An `if` in the source is after the name it is assigned to. The
+        // condition of a `when` is before what the generator assigns.
+        if let Expr::If(condition, then_expr, else_expr) = value
+            && let (Some(condition), Some(assigned)) = (condition.location(), at.location())
+            && Arc::ptr_eq(&condition.source, &assigned.source)
+            && condition.offset <= assigned.offset
+            && let Some(held) = self.condition_held(Some(condition))
+        {
+            let branch = if held { then_expr } else { else_expr };
+            return self.lifted_value_at(branch, branch.location().into());
+        }
+        at
     }
 }
 
