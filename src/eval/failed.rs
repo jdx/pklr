@@ -822,8 +822,8 @@ pub(super) struct LateFailures {
 }
 
 /// The names a function or an object captured from scopes inside the module's.
-/// Only the scope of the module being
-/// output has it from the start, empty: no other module is asked for it.
+/// Only the scope of the module being output has it from the start, empty: no
+/// other module is asked for it.
 pub(super) const INNER_BINDINGS: &str = "\0pklr:inner.bindings";
 
 fn inner_bindings(captured: &ScopeMap) -> Option<&Arc<ObjectMap>> {
@@ -977,6 +977,24 @@ impl LateFailures {
         Ok(Some(fresh))
     }
 
+    #[cold]
+    fn poison_lost(&self, scope: &mut Scope, captured: &ScopeMap) {
+        let is_module = match (captured.get("module"), &self.module) {
+            (Some(held @ Value::Object(map, _)), Value::Object(module, _)) => {
+                self.is_copy(held) || Arc::ptr_eq(map, module)
+            }
+            _ => false,
+        };
+        if !is_module {
+            return;
+        }
+        for (name, message) in &self.members {
+            if !captured.contains_key(&**name) && !self.locals.contains(name) {
+                scope.fail(name.clone(), message.clone());
+            }
+        }
+    }
+
     /// Makes a read of a failed member in a function of the module raise its
     /// error, where the function has captured the value it had.
     #[cold]
@@ -1045,18 +1063,26 @@ impl Scope {
     }
 
     /// Records which names are bound inside the module's scope in this one, which
-    /// holds the bindings of `inner` over those of `outer`.
-    pub(super) fn merge_inner_bindings(&mut self, inner: &ScopeMap, outer: &ScopeMap) {
+    /// holds the bindings of `inner` over those of `outer`, except the names that
+    /// `is_outer` tells.
+    pub(super) fn merge_inner_bindings(
+        &mut self,
+        inner: &ScopeMap,
+        outer: &ScopeMap,
+        is_outer: impl Fn(&str) -> bool,
+    ) {
         let (own, other) = (inner_bindings(inner), inner_bindings(outer));
-        if own.or(other).is_none() {
+        if own.is_none() && other.is_none() {
             return;
         }
-        let mut names = own.map_or_else(ObjectMap::default, |names| ObjectMap::clone(names));
-        for (name, value) in other.into_iter().flat_map(|names| names.iter()) {
-            if !inner.contains_key(&**name) {
-                names.insert(name.clone(), value.clone());
-            }
-        }
+        let from_outer = |name: &str| is_outer(name) || !inner.contains_key(name);
+        let own = own.into_iter().flat_map(|names| names.keys());
+        let other = other.into_iter().flat_map(|names| names.keys());
+        let names: ObjectMap = own
+            .filter(|name| !from_outer(name))
+            .chain(other.filter(|name| from_outer(name)))
+            .map(|name| (name.clone(), Value::Null))
+            .collect();
         self.set(INNER_BINDINGS, Value::Object(Arc::new(names), None));
     }
 
@@ -1101,7 +1127,8 @@ impl Scope {
             .collect::<Vec<_>>();
         let names = match known {
             Some(known) if bound.is_empty() => Arc::clone(known),
-            None if bound.is_empty() => return,
+            // An object the function makes looks for the record.
+            None if bound.is_empty() && !captured.contains_key("module") => return,
             _ => {
                 let mut names =
                     known.map_or_else(ObjectMap::default, |names| ObjectMap::clone(names));
@@ -1109,9 +1136,6 @@ impl Scope {
                 Arc::new(names)
             }
         };
-        if names.is_empty() {
-            return;
-        }
         captured.insert(nm(INNER_BINDINGS), Value::Object(names, None));
     }
 }
@@ -1126,6 +1150,16 @@ impl Evaluator {
             failures.poison(&mut scope, captured)?;
         }
         Ok(scope)
+    }
+
+    /// Makes the members of the module being output that failed raise their errors
+    /// in `scope`, made from the bindings an object `captured` and others: a name
+    /// that had failed has no binding there, and is not one of the others.
+    #[inline]
+    pub(super) fn poison_lost_members(&self, scope: &mut Scope, captured: &ScopeMap) {
+        if let Some(failures) = &self.late_failures {
+            failures.poison_lost(scope, captured);
+        }
     }
 
     /// `scope` with the module as it is in the end, if it holds an earlier copy

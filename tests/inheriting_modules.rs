@@ -1244,3 +1244,74 @@ fn a_binding_captured_before_the_module_has_a_failed_member_is_not_that_member()
         );
     }
 }
+
+#[test]
+fn an_object_a_function_makes_keeps_what_the_call_binds() {
+    let base = "open module base\nport: UInt16 = 1\nn: Int = 5\n";
+    for (function, value) in [
+        (
+            "function f(port) = new Dynamic { held = port; m = module.n }",
+            "((module.f(99999)) { q = 2 }).held",
+        ),
+        (
+            "function f() = let (port = 99999) new Dynamic { held = port; m = module.n }",
+            "((module.f()) { q = 2 }).held",
+        ),
+        (
+            "hidden o = module.f(99999)\nfunction f(port) = new Dynamic { held = port; m = module.n }",
+            "((module.o) { q = 2 }).held",
+        ),
+        (
+            "hidden o = List(99999).map((port) -> new Dynamic { held = port; m = module.n })",
+            "((module.o[0]) { q = 2 }).held",
+        ),
+        (
+            "function f(port) = new Mapping { [\"a\"] = port; [\"m\"] = module.n }",
+            "((module.f(99999)) { [\"b\"] = 2 })[\"a\"]",
+        ),
+    ] {
+        let child = format!(
+            "extends \"base.pkl\"\nport = 99999\n{function}\noutput {{ value = {value} }}\n"
+        );
+        assert_eq!(
+            eval(&[("base.pkl", base), ("child.pkl", &child)]),
+            Ok(serde_json::json!(99999)),
+            "{function}"
+        );
+    }
+}
+
+#[test]
+fn amending_what_a_function_makes_does_not_bring_back_an_invalid_value() {
+    let base = "open module base\nport: UInt16 = 1\n";
+    for (function, value) in [
+        (
+            "function f(x) = new Dynamic { held = port; own = x }",
+            "((module.f(1)) { q = 2 }).held",
+        ),
+        (
+            "hidden f = (x) -> new Dynamic { held = port; own = x }",
+            "((module.f.apply(1)) { q = 2 }).held",
+        ),
+        (
+            "function f(x) = new Mapping { [\"a\"] = port; [\"own\"] = x }",
+            "((module.f(1)) { [\"b\"] = 2 })[\"a\"]",
+        ),
+    ] {
+        let run = |port: &str, value: &str| {
+            let child = format!(
+                "extends \"base.pkl\"\nport = {port}\n{function}\noutput {{ value = {value} }}\n"
+            );
+            eval(&[("base.pkl", base), ("child.pkl", &child)])
+        };
+        assert_eq!(run("7", value), Ok(serde_json::json!(7)), "{function}");
+        let error = run("99999", value).unwrap_err();
+        assert!(error.contains("`isBetween(0, 65535)` violated"), "{error}");
+        assert!(run("throw(\"boom\")", value).unwrap_err().contains("boom"));
+        // What does not read the member still works.
+        let own = value
+            .replace(".held", ".own")
+            .replace("[\"a\"]", "[\"own\"]");
+        assert_eq!(run("99999", &own), Ok(serde_json::json!(1)), "{function}");
+    }
+}

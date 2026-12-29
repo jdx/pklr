@@ -458,7 +458,7 @@ impl Evaluator {
                     // type-aware evaluator so single-type and union mappings both keep
                     // mapping defaults plus converter type metadata after amendment.
                     let (inherited_scope, mut amendment_scope) =
-                        mapping_amendment_scopes(src, scope);
+                        mapping_amendment_scopes(self, src, scope);
                     amendment_scope.set(
                         "super",
                         Value::Object(Arc::clone(existing_map), Some(Arc::clone(src))),

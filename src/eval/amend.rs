@@ -587,7 +587,7 @@ impl Evaluator {
         for (k, v) in &amendment_captured.values {
             // Inherited entries retain their original parent. The overlay's
             // parent is captured separately in amendment_entry_scope.
-            if &**k == "super" {
+            if matches!(&**k, "super" | super::failed::INNER_BINDINGS) {
                 continue;
             }
             let (k, v) = (k.clone(), v.clone());
@@ -618,6 +618,10 @@ impl Evaluator {
             };
             eval_scope.set_name(k, value);
         }
+        eval_scope.merge_inner_bindings(&amendment_captured.values, base_source.scope(), |name| {
+            preserved_inherited_bindings.contains(name)
+        });
+        self.poison_lost_members(&mut eval_scope, base_source.scope());
         for (name, identity) in &amendment_captured.module_identities {
             if !preserved_inherited_bindings.contains(name.as_str()) {
                 eval_scope.set_module_identity(name.clone(), identity.clone());
@@ -1491,7 +1495,7 @@ impl Evaluator {
                 // amendment path, which preserves Listing-shaped entry bodies.
             } else {
                 let (inherited_scope, mut amendment_scope) =
-                    mapping_amendment_scopes(base_src, scope);
+                    mapping_amendment_scopes(self, base_src, scope);
                 amendment_scope.set("super", base.clone());
                 let mut receiver_entries = base_map
                     .keys()
@@ -1625,7 +1629,7 @@ impl Evaluator {
                 || (base_src.kind == ObjectKind::Mapping && has_mapping_default)
             {
                 let (inherited_scope, mut amendment_scope) =
-                    mapping_amendment_scopes(base_src, scope);
+                    mapping_amendment_scopes(self, base_src, scope);
                 amendment_scope.set("super", base.clone());
                 let mut receiver_entries = base_map
                     .keys()
