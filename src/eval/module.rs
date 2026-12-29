@@ -1108,6 +1108,7 @@ impl Evaluator {
         self.keep_module_copy(depth, &all_props);
         if depth == 0 {
             self.output_namespace = scope.type_namespace.clone();
+            scope.track_inner_bindings();
         }
 
         let ModuleMembers {
