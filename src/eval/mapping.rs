@@ -147,9 +147,16 @@ pub(super) fn apply_mapping_entry_template(
     type_defaults: &[(String, Value)],
     scope: &Scope,
 ) -> Result<Value> {
+    // A module is no amendment of the default, nor is the current one, which has
+    // no source to tell.
+    let is_module = match (&value, scope.get("module")) {
+        (Value::Object(_, Some(source)), _) if source.is_module => true,
+        (Value::Object(members, _), Some(Value::Object(module, _))) => Arc::ptr_eq(members, module),
+        _ => false,
+    };
     let merge = |value: Value| match template {
-        Some(template) => merge_values(template, value),
-        None => value,
+        Some(template) if !is_module => merge_values(template, value),
+        _ => value,
     };
     let Value::Object(_, Some(value_src)) = &value else {
         return Ok(merge(value));

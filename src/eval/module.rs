@@ -1349,14 +1349,21 @@ impl Evaluator {
                 break;
             }
         }
-        // A member that is late bound can still get a value. An amendment
-        // composed with what it amends can too, but unlike the member itself,
-        // that is not checked against every type the member has.
+        // A member that is late bound can still get a value. An amendment of an
+        // inherited one can too, but unlike the member itself, that is not
+        // checked against every type the member has.
         let is_late = |name: &Name| {
-            late_child_properties
+            late_child_properties.iter().any(|prop| {
+                prop.name == *name
+                    && (prop.value.is_some()
+                        // It would add its elements to those it has already.
+                        || !prop.body.as_ref().is_some_and(|body| entries_add_elements(body)))
+            }) && (!late_inherited_properties
                 .iter()
-                .any(|prop| prop.name == *name && prop.value.is_some())
-                && !composed_amendments.iter().any(|prop| prop.name == *name)
+                .any(|prop| prop.name == *name)
+                || child_candidates
+                    .iter()
+                    .any(|prop| prop.name == *name && prop.value.is_some()))
         };
         if let Some((_, message)) = read_failures.iter().find(|(name, _)| !is_late(name)) {
             return Err(Error::eval(message.clone()));

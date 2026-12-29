@@ -1057,3 +1057,64 @@ fn a_method_called_by_another_one_reads_its_object_over_a_failed_member() {
         assert!(error.contains("`isBetween(0, 65535)` violated"), "{error}");
     }
 }
+
+#[test]
+fn amending_what_holds_the_module_does_not_bring_back_an_invalid_value() {
+    let base = "open module base\nport: UInt16 = 1\nn: Int = 5\n";
+    let run = |port: &str, value: &str| {
+        let child = format!(
+            "extends \"base.pkl\"\nport = {port}\n\
+             hidden list = new Listing {{ default {{ n = 1 }}; module; new {{ p = 3 }} }}\n\
+             hidden map = new Mapping {{ default {{ n = 1 }}; [\"a\"] = module }}\n\
+             hidden object {{ held = module; bare = port; q = 1 }}\n\
+             output {{ value = {value} }}\n"
+        );
+        eval(&[("base.pkl", base), ("child.pkl", &child)])
+    };
+    for value in [
+        "((module.list) { default { n = 2 } })[0].port",
+        "module.map[\"a\"].port",
+        "((module.map) { default { n = 2 } })[\"a\"].port",
+        "((module.map) { [\"b\"] = 1 })[\"a\"].port",
+        "((module.object) { q = 2 }).held.port",
+        "((module.object) { q = 2 }).bare",
+    ] {
+        assert_eq!(run("7", value), Ok(serde_json::json!(7)), "{value}");
+        let error = run("99999", value).unwrap_err();
+        assert!(error.contains("`isBetween(0, 65535)` violated"), "{error}");
+        assert!(run("throw(\"boom\")", value).unwrap_err().contains("boom"));
+    }
+    // What does not read the member still works.
+    for (value, expected) in [
+        ("((module.list) { default { n = 2 } })[0].n", 5),
+        ("((module.list) { default { n = 2 } })[1].n", 2),
+        ("((module.map) { default { n = 2 } })[\"a\"].n", 5),
+        ("((module.object) { q = 2 }).q", 2),
+    ] {
+        assert_eq!(
+            run("99999", value),
+            Ok(serde_json::json!(expected)),
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn a_mapping_default_does_not_amend_a_module() {
+    let main = "n = 5\nitems = new Mapping { default { z = 1 }; [\"a\"] = module.n; [\"b\"] {} }\n\
+                hidden held = new Mapping { default { z = 1 }; [\"a\"] = module }\n\
+                output { value = module.held[\"a\"].hasProperty(\"z\") }\n";
+    assert_eq!(eval(&[("main.pkl", main)]), Ok(serde_json::json!(false)));
+}
+
+#[test]
+fn a_new_object_that_fails_only_until_what_it_reads_is_bound_has_its_value() {
+    let base = "open module base\nx: Int = 1\nderived = x\n";
+    let child = "extends \"base.pkl\"\nx = 2\n\
+                 hidden made { [if (module.derived == 1) throw(\"unsettled\") else \"k\"] = 3 }\n\
+                 output { value = module.made }\n";
+    assert_eq!(
+        eval(&[("base.pkl", base), ("child.pkl", child)]),
+        Ok(serde_json::json!({"k": 3}))
+    );
+}
