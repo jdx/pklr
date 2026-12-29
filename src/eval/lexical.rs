@@ -71,6 +71,7 @@ pub(super) fn resolve_inherited_names(
     let resolver = Resolver {
         properties: names(false),
         methods: names(true),
+        module: &module.body,
         lambdas: Default::default(),
     };
     if resolver.properties.is_empty() && resolver.methods.is_empty() {
@@ -79,6 +80,7 @@ pub(super) fn resolve_inherited_names(
     let at_module = Position {
         this_is_module: true,
         bound: Vec::new(),
+        inherits: Inherits::Nothing,
     };
     let body = resolver.entries(&module.body, &at_module, &at_module)?;
     // The violations are known by the address of the lambda's body.
@@ -110,6 +112,19 @@ struct Position {
     this_is_module: bool,
     /// What the enclosing bodies, functions, `let`s and generators bind.
     bound: Vec<Name>,
+    /// Where `this` is the instance of a class with a parent, what it inherits.
+    inherits: Inherits,
+}
+
+/// The members a class inherits. A bare name reads them in the class, but not
+/// in an object written in it.
+#[derive(Clone, Default)]
+enum Inherits {
+    #[default]
+    Nothing,
+    These(Vec<Name>),
+    /// A parent is declared in another module.
+    Unknown,
 }
 
 impl Position {
@@ -123,12 +138,18 @@ impl Position {
     fn inside(&self, entries: &[Entry]) -> Position {
         let mut position = self.clone();
         position.this_is_module = false;
+        position.inherits = Inherits::Nothing;
         bind_members(entries, &mut position.bound);
         position
     }
 
     fn binds(&self, name: &str) -> bool {
         self.bound.iter().any(|bound| **bound == *name)
+            || match &self.inherits {
+                Inherits::Nothing => false,
+                Inherits::These(names) => names.iter().any(|inherited| **inherited == *name),
+                Inherits::Unknown => true,
+            }
     }
 }
 
@@ -155,6 +176,7 @@ fn bind_members(entries: &[Entry], names: &mut Vec<Name>) {
 struct Resolver<'a> {
     properties: HashSet<&'a str>,
     methods: HashSet<&'a str>,
+    module: &'a Body,
     /// The lambda bodies that changed, before and after.
     lambdas: std::cell::RefCell<Vec<(Arc<Expr>, Arc<Expr>)>>,
 }
@@ -237,13 +259,39 @@ impl Resolver<'_> {
                 })
             }
             Entry::ClassDef(name, modifiers, parent, body) => self
-                .object(body, inside)
+                .entries(body, inside, &{
+                    let mut position = inside.inside(body);
+                    position.inherits = self.class_inherits(parent.as_deref());
+                    position
+                })
                 .map(|body| Entry::ClassDef(name.clone(), modifiers.clone(), parent.clone(), body)),
             Entry::TypeAlias(..) => None,
         }
     }
 
-    /// An object or class body written at `position`.
+    /// What a class that extends `parent` inherits.
+    fn class_inherits(&self, parent: Option<&str>) -> Inherits {
+        let mut names = Vec::new();
+        let mut seen = Vec::new();
+        let mut next = parent;
+        while let Some(parent) = next {
+            let declared = self.module.iter().find_map(|entry| match entry {
+                Entry::ClassDef(name, _, parent_of, body) if name == parent => {
+                    Some((parent_of, body))
+                }
+                _ => None,
+            });
+            let Some((parent_of, body)) = declared.filter(|_| !seen.contains(&parent)) else {
+                return Inherits::Unknown;
+            };
+            seen.push(parent);
+            bind_members(body, &mut names);
+            next = parent_of.as_deref();
+        }
+        Inherits::These(names)
+    }
+
+    /// An object body written at `position`.
     fn object(&self, body: &Body, position: &Position) -> Option<Body> {
         self.entries(body, position, &position.inside(body))
     }

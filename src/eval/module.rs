@@ -1321,6 +1321,7 @@ impl Evaluator {
         }
         let deferred_failures = self.run_late_binding_passes(
             module,
+            path,
             depth,
             evaluated_as_base,
             &mut scope,
@@ -2169,6 +2170,36 @@ impl Evaluator {
         Ok(())
     }
 
+    /// The classes of the module's bases that a type alias of its own hides:
+    /// what the bases declare still names them.
+    fn shadowed_base_classes(&mut self, module: &Module, path: &Path) -> Vec<(String, Value)> {
+        let aliases: Vec<&String> = module
+            .body
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::TypeAlias(name, ..) => Some(name),
+                _ => None,
+            })
+            .collect();
+        if aliases.is_empty() {
+            return Vec::new();
+        }
+        let Some(base) = self.inherited_bases.get(path).cloned() else {
+            return Vec::new();
+        };
+        let declared = self.layered_module_scope(&base);
+        aliases
+            .into_iter()
+            .filter(|name| declared.get_type_alias(name).is_none())
+            .filter_map(|name| match declared.get(name)? {
+                class @ Value::Object(_, Some(source)) if source.kind == ObjectKind::Class => {
+                    Some((name.clone(), class.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Evaluate the late-bound properties again until their values settle:
     /// the inherited properties this module does not override, and the
     /// child properties that read a late-bound one. Each pass updates
@@ -2177,6 +2208,7 @@ impl Evaluator {
     fn run_late_binding_passes(
         &mut self,
         module: &Module,
+        path: &Path,
         depth: usize,
         evaluated_as_base: bool,
         scope: &mut Scope,
@@ -2277,6 +2309,7 @@ impl Evaluator {
                 }
             })
         };
+        let shadowed_classes = self.shadowed_base_classes(module, path);
         let mut pass = 0;
         let mut quiet_passes = 0;
         loop {
@@ -2324,6 +2357,12 @@ impl Evaluator {
                     if first {
                         fresh_scope = Some(self.declared_amendment_scope(prop, scope, depth));
                     }
+                }
+                if !shadowed_classes.is_empty() {
+                    fresh_scope = Some(with_base_classes(
+                        fresh_scope.as_ref().unwrap_or(scope),
+                        &shadowed_classes,
+                    ));
                 }
                 match self.eval_property_with(
                     prop,
@@ -4381,6 +4420,20 @@ fn redeclares_a_type(
                 .contains(name.as_str()),
             _ => false,
         })
+}
+
+/// `scope` with each name of `classes` standing for that class.
+#[cold]
+fn with_base_classes(scope: &Scope, classes: &[(String, Value)]) -> Scope {
+    let mut scope = scope.child();
+    for (name, class) in classes {
+        // `new` looks the class up as a value, a type as an alias first.
+        scope.set(name, class.clone());
+        let unshadowed = alias_class_key(name);
+        scope.set(&unshadowed, class.clone());
+        scope.set_type_alias(name.as_str(), crate::parser::TypeExpr::Named(unshadowed));
+    }
+    scope
 }
 
 /// Whether the inherited property `name` reads, directly or through other

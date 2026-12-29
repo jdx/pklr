@@ -434,3 +434,37 @@ fn an_output_that_uses_the_module_meets_an_inherited_value_of_the_wrong_type() {
         assert_eq!(json, Ok(serde_json::json!(2)), "{value}");
     }
 }
+
+#[test]
+fn a_class_reads_what_its_parent_class_declares_but_not_what_the_module_inherits() {
+    let base = ("base.pkl", "open module base\nconst port = 8080\n");
+    let class = |member: &str| {
+        format!(
+            "extends \"base.pkl\"\nopen class A {{ port = 5; function f() = 3 }}\n\
+             open class M extends A {{}}\nclass B extends M {{ {member} }}\n\
+             result = new B {{ port = 7 }}.r\n"
+        )
+    };
+    for (member, value) in [
+        ("r = port", 7),
+        ("r = f()", 3),
+        ("r = List(1).map((x) -> port + x).first", 8),
+    ] {
+        let json = eval(&[base, ("child.pkl", &class(member))]).unwrap();
+        assert_eq!(json["result"], value, "{member}");
+    }
+    fails_with(
+        &[base, ("child.pkl", &class("r = new Dynamic { p = port }"))],
+        "Cannot find property `port`.",
+    );
+}
+
+#[test]
+fn an_inherited_value_keeps_the_class_that_an_alias_of_the_same_name_hides() {
+    let base = "open module base\nclass T { x: String; y = 1 }\nt: T = new T { x = \"a\" }\n";
+    for alias in ["local typealias T = Int", "typealias T = Int\nq: T = 3"] {
+        let child = format!("extends \"base.pkl\"\n{alias}\n");
+        let json = eval(&[("base.pkl", base), ("child.pkl", &child)]).unwrap();
+        assert_eq!(json["t"], serde_json::json!({"x": "a", "y": 1}), "{alias}");
+    }
+}
