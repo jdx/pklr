@@ -1129,6 +1129,10 @@ impl Evaluator {
         let mut out = base_obj;
         let mut poisoned_members = IndexMap::new();
         let mut late_failures: IndexMap<Name, PoisonedMember> = IndexMap::new();
+        // The failed members that the output reads for certain, and those that
+        // `out` would hold, each with its position there.
+        let mut read_failures: Vec<(Name, EvalError)> = Vec::new();
+        let mut missing: Vec<(Name, usize)> = Vec::new();
         for entry in body.iter() {
             // A typealias to a class is a module member too, so an importer
             // can write `new Alias.Name {}`.
@@ -1215,7 +1219,10 @@ impl Evaluator {
                         OutputUse::RendersModule | OutputUse::HoldsModule
                     )
                 {
-                    return Err(Error::eval(message.clone()));
+                    read_failures.push((prop.name.clone(), message.clone()));
+                }
+                if rendered && !out.contains_key(prop.name.as_ref()) {
+                    missing.push((prop.name.clone(), out.len() + missing.len()));
                 }
                 self.rendered_member_failed |= rendered;
                 // `module` can still hold the value this one replaced.
@@ -1342,6 +1349,18 @@ impl Evaluator {
                 break;
             }
         }
+        // A member that is late bound can still get a value. An amendment
+        // composed with what it amends can too, but unlike the member itself,
+        // that is not checked against every type the member has.
+        let is_late = |name: &Name| {
+            late_child_properties
+                .iter()
+                .any(|prop| prop.name == *name && prop.value.is_some())
+                && !composed_amendments.iter().any(|prop| prop.name == *name)
+        };
+        if let Some((_, message)) = read_failures.iter().find(|(name, _)| !is_late(name)) {
+            return Err(Error::eval(message.clone()));
+        }
         let deferred_failures = self.run_late_binding_passes(
             module,
             path,
@@ -1358,6 +1377,31 @@ impl Evaluator {
             &requested_output_fields,
             &synthesized_inherited_types,
         )?;
+        // What failed only until the members it reads were bound has a value.
+        let is_bound =
+            |name: &Name, scope: &Scope| is_late(name) && scope.poison_of(name).is_none();
+        if let Some((_, message)) = read_failures
+            .iter()
+            .find(|(name, _)| !is_bound(name, &scope))
+        {
+            return Err(Error::eval(message.clone()));
+        }
+        late_failures.retain(|name, _| {
+            let failed = !is_bound(name, &scope);
+            if !failed {
+                scope.set_member_poison(name, None);
+                poisoned_members.shift_remove(name);
+            }
+            failed
+        });
+        let mut absent = 0;
+        for (name, position) in missing {
+            // It was added last, not where the module declares it.
+            match out.get_index_of(name.as_ref()) {
+                Some(index) => out.move_index(index, position - absent),
+                None => absent += 1,
+            }
+        }
 
         if depth == 0 {
             for prop in &late_inherited_properties {
