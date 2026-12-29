@@ -893,7 +893,12 @@ impl Evaluator {
             let mut prop = module_reads_by_name(prop);
             if let Some(body) = &prop.body {
                 let is_given = |entry: &Entry| match entry {
-                    Entry::Property(member) if member.value.is_some() => Some(member.name.clone()),
+                    Entry::Property(member)
+                        if member.value.is_some()
+                            && !super::has_modifier(&member.modifiers, Modifier::Local) =>
+                    {
+                        Some(member.name.clone())
+                    }
                     _ => None,
                 };
                 let kept = body.iter().filter(
