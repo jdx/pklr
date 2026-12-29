@@ -130,6 +130,7 @@ impl Evaluator {
             );
         }
         check_stale_class_read(base_map, base_source, overlay_entries, current_scope)?;
+        let unlifted_overlay = overlay_entries;
         let lifted = lift_when_overrides(&base_source.entries, overlay_entries);
         let overlay_entries = lifted.as_deref().unwrap_or(overlay_entries);
         // A failing replay starts from here, before the rewrites that need
@@ -779,14 +780,15 @@ impl Evaluator {
                             check_scope,
                         );
                         // The value is wrong, not the declaration.
-                        // A `when` beside an assignment in one body assigns
-                        // nothing, or the member would be defined twice.
-                        let assigned = written_overlay
-                            .iter()
-                            .find_map(|entry| assignment(entry, &prop.name))
-                            .map(|assigned| assigned.at.clone())
-                            .or_else(|| value_at(written_overlay, &prop.name))
-                            .or_else(|| value_at(base_entries, &prop.name))
+                        let assigned = self
+                            .overlay_value_at(
+                                unlifted_overlay,
+                                &prop.name,
+                                (base_map, base_source),
+                                current_scope,
+                                depth,
+                            )
+                            .or_else(|| self.base_value_at(base_source, &prop.name, depth))
                             .unwrap_or_else(|| prop.at.clone());
                         mismatch.locate(assigned.location());
                         Some(mismatch)
@@ -3596,14 +3598,75 @@ fn last_assignment<'a>(entries: &'a [Entry], name: &str) -> Option<(usize, &'a P
     None
 }
 
-/// Where the last of `entries` that may give the member `name` a value does.
-fn value_at(entries: &[Entry], name: &str) -> Option<At> {
-    entries.iter().rev().find_map(|entry| match entry {
-        Entry::WhenGenerator(generator) if when_mentions(generator, name) => {
-            Some(assigned_at(generator, name))
+impl Evaluator {
+    /// Where the body `entries`, which amends `base` in `scope`, gives the
+    /// member `name` its value, for the error of one of the wrong type.
+    fn overlay_value_at(
+        &mut self,
+        entries: &[Entry],
+        name: &str,
+        (map, source): (&Arc<ObjectMap>, &Arc<ObjectSource>),
+        scope: &Scope,
+        depth: usize,
+    ) -> Option<At> {
+        let mut scope = scope.child();
+        scope.set(
+            "super",
+            Value::Object(Arc::clone(map), Some(Arc::clone(source))),
+        );
+        entries
+            .iter()
+            .rev()
+            .find_map(|entry| self.entry_value_at(entry, name, &scope, depth))
+    }
+
+    /// Where the entries of `source` give the member `name` its value.
+    fn base_value_at(&mut self, source: &ObjectSource, name: &str, depth: usize) -> Option<At> {
+        for (index, entry) in source.entries.iter().enumerate().rev() {
+            let at = match entry {
+                Entry::WhenGenerator(generator) if when_mentions(generator, name) => {
+                    let scope = match source.entry_scopes.get(index).and_then(Option::as_ref) {
+                        Some(captured) => restore_scope(captured),
+                        None => restore_scope(&capture_object_source_scope(source)),
+                    };
+                    self.entry_value_at(entry, name, &scope, depth)
+                }
+                entry => assignment(entry, name).map(|prop| prop.at.clone()),
+            };
+            if at.is_some() {
+                return at;
+            }
         }
-        entry => assignment(entry, name).map(|prop| prop.at.clone()),
-    })
+        None
+    }
+
+    /// Where `entry` gives the member `name` a value. Only the branch that a
+    /// `when` takes does. Where its condition cannot be evaluated here, it is
+    /// where the generator may assign the member.
+    fn entry_value_at(
+        &mut self,
+        entry: &Entry,
+        name: &str,
+        scope: &Scope,
+        depth: usize,
+    ) -> Option<At> {
+        let Entry::WhenGenerator(generator) = entry else {
+            return assignment(entry, name).map(|prop| prop.at.clone());
+        };
+        if !when_mentions(generator, name) {
+            return None;
+        }
+        let condition = &generator.condition;
+        let taken = match self.eval_expr(condition, &scope.header_for(condition), depth + 1) {
+            Ok(Value::Bool(true)) => Some(&generator.body),
+            Ok(Value::Bool(false)) => generator.else_body.as_ref(),
+            _ => return Some(assigned_at(generator, name)),
+        };
+        taken?
+            .iter()
+            .rev()
+            .find_map(|entry| self.entry_value_at(entry, name, scope, depth + 1))
+    }
 }
 
 /// The property `entry` is, where it gives the member `name` a value.

@@ -393,12 +393,12 @@ fn a_value_that_a_when_generator_assigns_is_located_at_its_assignment() {
         7,
         5,
     );
-    // Which branch ran is not known, so the condition is reported.
+    // Of several branches, in the one that ran.
     fails_at(
         "class C {\n  x: Int = 1\n}\n\ny = new C {\n  when (true) {\n    x = \"bad\"\n  } else {\n    x = 2\n  }\n}\n",
         "Expected value of type `Int`",
-        6,
-        9,
+        7,
+        5,
     );
 }
 
@@ -529,4 +529,30 @@ fn a_mistyped_member_of_a_local_is_located_at_the_local() {
 #[test]
 fn a_constraint_that_cannot_be_called_is_located() {
     fails_at("typealias T = Int(() -> true)\n\nx: T = 1\n", "", 1, 19);
+}
+
+#[test]
+fn a_generator_that_did_not_run_is_not_blamed() {
+    let bad = "class C { x: Int = 1; z: Int = 1 }\nc = new C {\n  when (true) {\n    local k: Int = 1\n    x = \"bad\"\n  }\n}\nlocal on = false\n";
+    for amended in [
+        // One that stays a generator, and one that becomes a property.
+        "y = (c) {\n  when (on) {\n    local k: Int = 1\n    x = 2\n  }\n}\n",
+        "y = (c) {\n  when (on) {\n    x = 2\n  }\n}\n",
+        "y = (c) {\n  when (super.z == 2) {\n    x = 2\n  }\n}\n",
+        "y = (c) {\n  when (!on) {\n    when (on) {\n      x = 2\n    }\n  }\n}\n",
+    ] {
+        fails_at(
+            &format!("{bad}{amended}"),
+            "Expected value of type `Int`",
+            5,
+            5,
+        );
+    }
+    // The base's own generator that did not run.
+    fails_at(
+        "class C { x: Int = 1; z: Int = 1 }\nlocal on = false\nc = new C {\n  when (!on) {\n    local k: Int = 1\n    x = \"bad\"\n  }\n  when (on) {\n    local k: Int = 1\n    x = 2\n  }\n}\ny = (c) { z = 3 }\n",
+        "Expected value of type `Int`",
+        6,
+        5,
+    );
 }
