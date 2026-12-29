@@ -612,6 +612,8 @@ fn an_output_that_a_nearer_module_replaces_does_not_use_the_module() {
         ("m", "m = 3", 3),
         ("n; local unused = module", "", 1),
         ("n; local value2 = module.n", "output { value = 4 }", 4),
+        ("held; local held = module.n", "", 1),
+        ("m; local m = 6", "", 6),
     ] {
         let child = format!("amends \"base.pkl\"\n{child}\n");
         assert_eq!(

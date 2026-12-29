@@ -889,9 +889,10 @@ impl Evaluator {
         let mut reads: Vec<super::Name> = Vec::new();
         // So does a member of `output` replace the one of a farther `output`.
         let mut replaced: Vec<super::Name> = Vec::new();
-        // The `local` members of `output`, which count only when they are read.
-        let mut locals: Vec<Arc<Property>> = Vec::new();
         for prop in output {
+            // Its `local` members, which count only when it reads them, and
+            // hide the members of the module that have their names.
+            let mut locals: Vec<Arc<Property>> = Vec::new();
             let mut prop = module_reads_by_name(prop);
             if let Some(body) = &prop.body {
                 let is_given = |entry: &Entry| match entry {
@@ -922,7 +923,20 @@ impl Evaluator {
                 prop.body = Some(kept.into());
                 replaced.extend(given);
             }
-            reads.extend(super::property_and_type_reference_names(&prop));
+            let mut own_reads: Vec<super::Name> = super::property_and_type_reference_names(&prop)
+                .into_iter()
+                .collect();
+            let mut followed: Vec<super::Name> = Vec::new();
+            while let Some(read) = own_reads.pop() {
+                let Some(local) = locals.iter().find(|local| local.name == read) else {
+                    reads.push(read);
+                    continue;
+                };
+                if !followed.contains(&read) {
+                    own_reads.extend(super::property_and_type_reference_names(local));
+                    followed.push(read);
+                }
+            }
         }
         while let Some(read) = reads.pop() {
             if matches!(&*read, "module" | "this" | "outer" | "super" | "output")
@@ -937,10 +951,6 @@ impl Evaluator {
             if !reached.contains(&read) {
                 for prop in members(&read) {
                     reads.extend(super::property_and_type_reference_names(prop));
-                }
-                for prop in locals.iter().filter(|prop| prop.name == read) {
-                    let prop = module_reads_by_name(prop);
-                    reads.extend(super::property_and_type_reference_names(&prop));
                 }
                 reached.push(read);
             }
