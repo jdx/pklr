@@ -1396,7 +1396,7 @@ impl Evaluator {
             && source.kind != ObjectKind::Class
             && reflect::is_external_class(source)
         {
-            return Err(Error::Eval(format!(
+            return Err(Error::eval(format!(
                 "Cannot instantiate, or amend an instance of, external class `{}`.",
                 pkl_class_name(&base)
             )));

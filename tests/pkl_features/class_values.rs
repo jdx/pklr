@@ -545,3 +545,23 @@ fn a_standard_library_class_value_is_amended_as_the_class() {
         ],
     );
 }
+
+#[test]
+fn a_class_passed_to_nested_aliases_of_another_module_is_the_callers() {
+    let dir = TestTempDir::new("class-values");
+    std::fs::write(
+        dir.path().join("other.pkl"),
+        "class A { q: Int = 1 }\ntypealias Id<U> = U\ntypealias Wrap<U> = Id<U>\n",
+    )
+    .unwrap();
+    let source = "import \"other.pkl\"\nclass A\n\
+                  a = A is Class<other.Wrap<A>>\nb = other.A is Class<other.Wrap<A>>\n\
+                  c = new A {} is other.Wrap<A>\nd = new other.A {} is other.Wrap<A>\n";
+    let result = Evaluator::new()
+        .eval_source(source, &dir.path().join("main.pkl"))
+        .unwrap();
+    assert_eq!(
+        result.to_json(),
+        json!({"a": true, "b": false, "c": true, "d": false})
+    );
+}

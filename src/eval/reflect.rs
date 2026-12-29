@@ -123,7 +123,7 @@ impl Evaluator {
     pub(super) fn amendable_stdlib_class(&mut self, class: &ObjectSource) -> Result<Option<Value>> {
         let identity = class.type_identity.as_deref().unwrap_or_default();
         let external = |name: &str| {
-            Error::Eval(format!(
+            Error::eval(format!(
                 "Cannot instantiate, or amend an instance of, external class `{name}`."
             ))
         };
@@ -144,7 +144,7 @@ impl Evaluator {
         };
         let name = qualified_class_name(Some(identity), class.type_name.as_deref().unwrap_or(""));
         if declared.modifiers.contains(&"abstract") {
-            return Err(Error::Eval(format!(
+            return Err(Error::eval(format!(
                 "Cannot instantiate abstract class `{name}`."
             )));
         }
@@ -1152,7 +1152,7 @@ impl Evaluator {
                 };
                 match class {
                     Some(class) => self.reflect_class(&class, scope, depth),
-                    None => Err(Error::Eval(format!("Cannot find property `{name}`."))),
+                    None => Err(Error::eval(format!("Cannot find property `{name}`."))),
                 }
             } else {
                 let namespace = Some(namespace.to_string());

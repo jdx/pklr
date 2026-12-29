@@ -6,7 +6,7 @@ use super::*;
 /// The class argument of a method declared to take a `Class`.
 pub(super) fn class_arg(args: &[Value]) -> Result<&Arc<ObjectSource>> {
     let [class] = args else {
-        return Err(Error::Eval(format!(
+        return Err(Error::eval(format!(
             "Expected 1 function argument but got {}.",
             args.len()
         )));
@@ -244,7 +244,7 @@ impl Evaluator {
         depth: usize,
     ) -> Result<Value> {
         self.typed_instance(args, depth, |name| match map.get(name)? {
-            Value::Failed(message) => Some(Err(message.to_string())),
+            Value::Failed(message) => Some(Err(message.clone())),
             value => Some(Ok(value.clone())),
         })
     }
@@ -277,7 +277,7 @@ impl Evaluator {
         &mut self,
         args: &[Value],
         depth: usize,
-        given: impl Fn(&str) -> Option<std::result::Result<Value, String>>,
+        given: impl Fn(&str) -> Option<std::result::Result<Value, EvalError>>,
     ) -> Result<Value> {
         let class = class_arg(args)?;
         check_typed_class(class)?;
@@ -351,7 +351,7 @@ impl Evaluator {
                     return (!unset).then_some(Err(message));
                 }
                 match defaults.get(&*property.name)? {
-                    Value::Failed(message) => Some(Err(message.to_string())),
+                    Value::Failed(message) => Some(Err(message.clone())),
                     value => Some(Ok(value.clone())),
                 }
             });
@@ -360,9 +360,12 @@ impl Evaluator {
                 Some(Ok(value)) => {
                     let binding = format!("\0typed:{}", property.name);
                     scope.declare(&binding, value);
-                    Expr::Ident(binding)
+                    Expr::Ident(binding.into())
                 }
-                Some(Err(message)) => Expr::Throw(Box::new(Expr::String(message.as_str().into()))),
+                Some(Err(message)) => {
+                    let text = Expr::String(message.as_str().into());
+                    Expr::Throw(ExprBox::at(text, message.location().into()))
+                }
             };
             body.push(Entry::Property(Arc::new(Property {
                 annotations: Vec::new(),
@@ -374,6 +377,7 @@ impl Evaluator {
                 value: Some(value),
                 body: None,
                 is_method: false,
+                at: property.at.clone(),
             })));
         }
         body.reverse();
@@ -401,7 +405,7 @@ fn check_typed_class(class: &ObjectSource) -> Result<()> {
         return Ok(());
     };
     if !reflect_base::is_base_subclass(name, "Typed") {
-        return Err(Error::Eval(format!(
+        return Err(Error::eval(format!(
             "Class `{name}` is not a subtype of `Typed`."
         )));
     }
@@ -409,7 +413,7 @@ fn check_typed_class(class: &ObjectSource) -> Result<()> {
 }
 
 fn abstract_class_error(class: &ObjectSource) -> Error {
-    Error::Eval(format!(
+    Error::eval(format!(
         "Cannot instantiate abstract class `{}`.",
         qualified_class_name(
             class.type_identity.as_deref(),
@@ -419,7 +423,7 @@ fn abstract_class_error(class: &ObjectSource) -> Error {
 }
 
 fn unsupported_class(class: &ObjectSource) -> Error {
-    Error::Eval(format!(
+    Error::eval(format!(
         "toTyped() is not supported for class `{}`: pklr does not track its declaration",
         stdlib::render::class_display_name(class)
     ))

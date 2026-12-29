@@ -772,7 +772,7 @@ impl Evaluator {
             return message.with_message(format!("{message}{location}"));
         }
         if let Some(message) = class_argument_mismatch(ty, val, scope) {
-            return format!("{message}{location}");
+            return format!("{message}{location}").into();
         }
         let expected = top_level_error_type(ty, scope);
         if is_null_value(val) && !matches!(ty, crate::parser::TypeExpr::Union(_)) {
@@ -2092,6 +2092,20 @@ pub(super) fn alias_parameter_scope(
             }
             _ => arg,
         };
+        // A class that has the name of another one where the alias is declared
+        // needs a name of its own there.
+        if let TypeExpr::Named(name) = written
+            && let Some(Value::Object(_, Some(class))) = use_scope.get(name)
+            && class.kind == ObjectKind::Class
+            && let Some(Value::Object(_, Some(other))) = declaring.get(name)
+            && other.type_identity != class.type_identity
+            && let Some(class) = use_scope.get(name)
+        {
+            let own_name = format!("\0argument:{name}");
+            inner.set(own_name.as_str(), class.clone());
+            inner.set_type_alias(*param, TypeExpr::Named(own_name));
+            continue;
+        }
         inner.set_type_alias(*param, written.clone());
     }
     inner

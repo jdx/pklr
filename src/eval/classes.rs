@@ -1055,7 +1055,7 @@ pub(super) fn check_supertype(
     }
     match parent {
         Some(Value::Object(_, Some(source))) if reflect::is_external_class(source) => {
-            Err(Error::Eval(format!(
+            Err(Error::eval(format!(
                 "Cannot extend external class `{}`.",
                 qualified_class_name(source.type_identity.as_deref(), parent_name)
             )))
@@ -1121,7 +1121,7 @@ pub(super) fn check_instantiable(
             )
         ))),
         Some(Value::Object(_, Some(source))) if reflect::is_external_class(source) => {
-            Err(Error::Eval(format!(
+            Err(Error::eval(format!(
                 "Cannot instantiate, or amend an instance of, external class `{}`.",
                 qualified_class_name(source.type_identity.as_deref(), type_name)
             )))
