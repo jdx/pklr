@@ -1483,12 +1483,9 @@ impl Evaluator {
                 }
                 // Rendering the binding, or reading all of it, reports them.
                 let failed = inherited_type_failures.iter().map(|(name, message)| {
-                    let hidden = effective_properties.iter().any(|prop| {
-                        prop.name == *name && has_modifier(&prop.modifiers, Modifier::Hidden)
-                    });
                     let member = PoisonedMember {
                         message: message.clone(),
-                        rendered: !hidden,
+                        rendered: !hidden_members.contains(name),
                     };
                     (name.clone(), member)
                 });
@@ -1497,9 +1494,11 @@ impl Evaluator {
                     _ => ObjectSource::clone(&module_source(None)),
                 };
                 source.poisoned_members = Some(Arc::new(failed.collect()));
-                if let Some(Value::Object(_, Some(module))) = scope.get("module") {
-                    source.hidden_members = module.hidden_members.clone();
-                }
+                // It is still what `module` names here.
+                source.hidden_members = Some(Arc::new(HiddenMembers {
+                    names: hidden_members.clone(),
+                    is_binding: true,
+                }));
                 self.failed_seen = true;
                 let binding = Value::Object(Arc::clone(&all_props), Some(Arc::new(source)));
                 scope.set("this", binding.clone());

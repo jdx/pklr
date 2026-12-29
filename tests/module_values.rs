@@ -327,3 +327,16 @@ fn modules_that_hide_different_members_are_not_equal() {
     let json = eval(&[a, b, ("main.pkl", source)]).unwrap();
     assert_eq!(json, serde_json::json!({"r": false, "s": 2, "t": true}));
 }
+
+#[test]
+fn a_hidden_member_of_the_wrong_type_stays_out_of_a_rendered_module() {
+    let base = ("base.pkl", "open module base\nhidden bad: Int = 1\nv = 2\n");
+    let run = |value: &str| {
+        let child = format!("amends \"base.pkl\"\nbad = \"wrong\"\noutput {{ value = {value} }}\n");
+        eval(&[base, ("child.pkl", &child)])
+    };
+    assert_eq!(run("module"), Ok(serde_json::json!({"v": 2})));
+    assert_eq!(run("List(module)"), Ok(serde_json::json!([{"v": 2}])));
+    let error = run("module.bad").unwrap_err();
+    assert!(error.contains("Expected value of type `Int`"), "{error}");
+}
