@@ -1051,6 +1051,19 @@ impl Evaluator {
                 .filter(|_| !from_base);
             if let Some(message) = failed {
                 base_scope.poison(name.clone(), message.clone());
+            } else if let ("module", Some(Value::Object(members, source))) = (&*name, value) {
+                // It can still hold what a failed member replaced.
+                let mut members = Arc::clone(members);
+                for (key, message) in scope.poisoned_bindings() {
+                    let Some(member) = key.strip_prefix("module.") else {
+                        continue;
+                    };
+                    if members.contains_key(member) {
+                        Arc::make_mut(&mut members).shift_remove(member);
+                    }
+                    base_scope.set_member_poison(member, Some(message.clone()));
+                }
+                base_scope.set(name.clone(), Value::Object(members, source.clone()));
             } else if let Some(value) = value {
                 base_scope.set(name.clone(), value.clone());
             }
