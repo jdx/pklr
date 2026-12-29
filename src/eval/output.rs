@@ -144,48 +144,57 @@ pub(super) enum OutputUse {
     HoldsModule,
 }
 
+/// `expr` with each `module.name` in it replaced with the bare `name`, except
+/// for the names in `own`, which mean something else there.
+fn by_name(expr: &Expr, own: &[&str]) -> Expr {
+    use crate::parser::{ExprBox, StringInterpPart};
+    let boxed = |expr: &ExprBox| expr.with(by_name(expr, own));
+    match expr {
+        Expr::Field(object, name)
+            if matches!(&**object, Expr::Ident(object) if object == "module")
+                && !own.contains(&name.as_str()) =>
+        {
+            Expr::Ident(name.as_str().into())
+        }
+        Expr::Field(object, name) => Expr::Field(boxed(object), name.clone()),
+        Expr::Index(object, key) => Expr::Index(boxed(object), boxed(key)),
+        Expr::Binop(op, a, b) => Expr::Binop(*op, boxed(a), boxed(b)),
+        Expr::Call(callee, args) => Expr::Call(
+            match &**callee {
+                // A method, such as `toMap`, can read every member.
+                Expr::Field(object, _) if matches!(&**object, Expr::Ident(object) if object == "module") => {
+                    callee.clone()
+                }
+                _ => boxed(callee),
+            },
+            args.iter().map(|arg| by_name(arg, own)).collect(),
+        ),
+        Expr::If(condition, yes, no) => Expr::If(boxed(condition), boxed(yes), boxed(no)),
+        Expr::Unop(op, value) => Expr::Unop(*op, boxed(value)),
+        Expr::Is(value, ty) => Expr::Is(boxed(value), ty.clone()),
+        Expr::As(value, ty) => Expr::As(boxed(value), ty.clone()),
+        Expr::StringInterpolation(parts) => Expr::StringInterpolation(
+            parts
+                .iter()
+                .map(|part| match part {
+                    StringInterpPart::Expr(expr) => StringInterpPart::Expr(by_name(expr, own)),
+                    part => part.clone(),
+                })
+                .collect(),
+        ),
+        // A function, such as a method of the module.
+        Expr::Lambda(params, body) => {
+            let mut own = own.to_vec();
+            own.extend(params.iter().map(String::as_str));
+            Expr::Lambda(params.clone(), Arc::new(by_name(body, &own)))
+        }
+        expr => expr.clone(),
+    }
+}
+
 /// `output` with each `module.name` that one of its members reads replaced with
 /// the bare `name`, for finding what it reads. Any other use of `module` stays.
 fn module_reads_by_name(output: &Property) -> Property {
-    use crate::parser::{ExprBox, StringInterpPart};
-    fn by_name(expr: &Expr, own: &[&str]) -> Expr {
-        let boxed = |expr: &ExprBox| expr.with(by_name(expr, own));
-        match expr {
-            Expr::Field(object, name)
-                if matches!(&**object, Expr::Ident(object) if object == "module")
-                    && !own.contains(&name.as_str()) =>
-            {
-                Expr::Ident(name.as_str().into())
-            }
-            Expr::Field(object, name) => Expr::Field(boxed(object), name.clone()),
-            Expr::Index(object, key) => Expr::Index(boxed(object), boxed(key)),
-            Expr::Binop(op, a, b) => Expr::Binop(*op, boxed(a), boxed(b)),
-            Expr::Call(callee, args) => Expr::Call(
-                match &**callee {
-                    // A method, such as `toMap`, can read every member.
-                    Expr::Field(object, _) if matches!(&**object, Expr::Ident(object) if object == "module") => {
-                        callee.clone()
-                    }
-                    _ => boxed(callee),
-                },
-                args.iter().map(|arg| by_name(arg, own)).collect(),
-            ),
-            Expr::If(condition, yes, no) => Expr::If(boxed(condition), boxed(yes), boxed(no)),
-            Expr::Unop(op, value) => Expr::Unop(*op, boxed(value)),
-            Expr::Is(value, ty) => Expr::Is(boxed(value), ty.clone()),
-            Expr::As(value, ty) => Expr::As(boxed(value), ty.clone()),
-            Expr::StringInterpolation(parts) => Expr::StringInterpolation(
-                parts
-                    .iter()
-                    .map(|part| match part {
-                        StringInterpPart::Expr(expr) => StringInterpPart::Expr(by_name(expr, own)),
-                        part => part.clone(),
-                    })
-                    .collect(),
-            ),
-            expr => expr.clone(),
-        }
-    }
     let Some(body) = &output.body else {
         return output.clone();
     };
@@ -962,7 +971,11 @@ impl Evaluator {
             let read = (level, read);
             if !reached.contains(&read) {
                 for (level, prop) in members(&read.1, level) {
-                    let names = super::property_and_type_reference_names(prop);
+                    let prop = Property {
+                        value: prop.value.as_ref().map(|value| by_name(value, &[])),
+                        ..(**prop).clone()
+                    };
+                    let names = super::property_and_type_reference_names(&prop);
                     reads.extend(names.into_iter().map(|name| (level, name)));
                 }
                 reached.push(read);
