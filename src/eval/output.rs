@@ -867,14 +867,14 @@ impl Evaluator {
     /// How the `output` of `module`, its own or an inherited one, uses the
     /// module. One that takes members by name only meets a failed member if it
     /// reads it, directly or through another member. One that uses `module` as
-    /// a value can hold a copy that has lost the failure, and so can a function
-    /// that reads a `failed` member.
+    /// a value can hold a copy that has lost the failure, except when the
+    /// failures are `tracked` (see [`LateFailures`](super::failed::LateFailures)).
     #[cold]
     pub(super) fn output_use(
         &mut self,
         module: &Module,
         path: &Path,
-        failed: &dyn Fn(&str) -> bool,
+        tracked: bool,
     ) -> Result<OutputUse> {
         let bases = self.base_modules(module, path)?;
         // Each with the module it is in, counted from the nearest.
@@ -915,9 +915,9 @@ impl Evaluator {
         if !output.iter().any(|(_, prop)| sets_value(prop)) {
             return Ok(OutputUse::RendersModule);
         }
-        // Each with the module that reads it, and whether a function does.
-        let mut reached: Vec<(usize, bool, super::Name)> = Vec::new();
-        let mut reads: Vec<(usize, bool, super::Name)> = Vec::new();
+        // Each with the module that reads it.
+        let mut reached: Vec<(usize, super::Name)> = Vec::new();
+        let mut reads: Vec<(usize, super::Name)> = Vec::new();
         let mut uses_module = false;
         // So does a member of `output` replace the one of a farther `output`.
         let mut replaced: Vec<super::Name> = Vec::new();
@@ -965,7 +965,7 @@ impl Evaluator {
                     continue;
                 }
                 let Some(local) = locals.iter().find(|local| local.name == read) else {
-                    reads.push((level, false, read));
+                    reads.push((level, read));
                     continue;
                 };
                 if !followed.contains(&read) {
@@ -974,9 +974,8 @@ impl Evaluator {
                 }
             }
         }
-        while let Some((level, in_function, read)) = reads.pop() {
-            if (in_function && failed(&read))
-                || matches!(&*read, "module" | "this" | "outer" | "super" | "output")
+        while let Some((level, read)) = reads.pop() {
+            if matches!(&*read, "module" | "this" | "outer" | "super" | "output")
                 || *read == *super::DYNAMIC_SIBLING_REF
                 // What a class reads is not looked up here.
                 || entries.iter().any(
@@ -985,16 +984,27 @@ impl Evaluator {
             {
                 return Ok(OutputUse::HoldsModule);
             }
-            let read = (level, in_function, read);
+            let read = (level, read);
             if !reached.contains(&read) {
-                for (level, prop) in members(&read.2, level) {
-                    let prop = Property {
+                for (level, prop) in members(&read.1, level) {
+                    let is_function =
+                        prop.is_method || matches!(prop.value, Some(Expr::Lambda(..)));
+                    // The `local` of a farther module holds what that module
+                    // was, which is not a copy that can be told.
+                    let is_far_local =
+                        level > 0 && super::has_modifier(&prop.modifiers, Modifier::Local);
+                    if tracked && !is_function && !is_far_local {
+                        continue;
+                    }
+                    let by_name = Property {
                         value: prop.value.as_ref().map(|value| by_name(value, &[])),
                         ..(**prop).clone()
                     };
-                    let names = super::property_and_type_reference_names(&prop);
-                    let in_function = in_function || prop.is_method;
-                    reads.extend(names.into_iter().map(|name| (level, in_function, name)));
+                    let names = super::property_and_type_reference_names(&by_name).into_iter();
+                    let names = names.filter(|name| {
+                        !(tracked && is_function && matches!(&**name, "module" | "this"))
+                    });
+                    reads.extend(names.map(|name| (level, name)));
                 }
                 reached.push(read);
             }
@@ -1117,6 +1127,12 @@ impl Evaluator {
                 }
                 .or_else(|| scope.get(&name).filter(|_| !child_locals.contains(&name)))
             };
+            // A `local` of the base can hold a copy of the module.
+            let replaced = match (&self.late_failures, value) {
+                (Some(failures), Some(value)) if from_base => failures.replace_copies(value),
+                _ => None,
+            };
+            let value = replaced.as_ref().or(value);
             let failed = scope
                 .poison_of(&Scope::member_poison_key(&name))
                 .filter(|_| !from_base);

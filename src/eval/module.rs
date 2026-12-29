@@ -1208,8 +1208,7 @@ impl Evaluator {
             if let Some(message) = failed.get(prop.name.as_ref()) {
                 if rendered
                     && depth == 0
-                    && self.output_use(module, path, &|name| failed.contains_key(name))?
-                        != OutputUse::ReadsMembers
+                    && self.output_use(module, path, false)? != OutputUse::ReadsMembers
                 {
                     return Err(Error::eval(message.clone()));
                 }
@@ -1470,9 +1469,10 @@ impl Evaluator {
             if depth == 0 && !inherited_type_failures.is_empty() {
                 // An `output` reads the module through this binding, where the
                 // scope's record of the failure answers for the member.
+                let mut late = Vec::new();
                 let members = Arc::make_mut(&mut all_props);
                 for (name, message) in &inherited_type_failures {
-                    members.shift_remove(name);
+                    late.push((name.clone(), members.shift_remove(name), message.clone()));
                     // A `local` of the same name is a binding of its own.
                     let is_local = module.body.iter().any(|entry| {
                         matches!(entry, Entry::Property(prop) if prop.name == *name
@@ -1501,7 +1501,31 @@ impl Evaluator {
                     is_binding: true,
                 }));
                 self.failed_seen = true;
-                let binding = Value::Object(Arc::clone(&all_props), Some(Arc::new(source)));
+                let source = Some(Arc::new(source));
+                let mut namespaces = vec![self.module_type_namespace(path)];
+                for (_, base) in self.base_modules(module, path)? {
+                    namespaces.push(self.module_type_namespace(&base));
+                }
+                // Other members can hold a copy that still has the values.
+                let failures = failed::LateFailures {
+                    namespaces,
+                    members: late,
+                    module: Value::Object(Arc::clone(&all_props), source.clone()),
+                };
+                let names: Vec<Name> = scope.vars.keys().cloned().collect();
+                for name in names {
+                    let held = scope.get(&name);
+                    if let Some(value) = held.and_then(|held| failures.replace_copies(held)) {
+                        scope.set(name, value);
+                    }
+                }
+                let replaced: Vec<_> = all_props
+                    .iter()
+                    .filter_map(|(name, held)| Some((name.clone(), failures.replace_copies(held)?)))
+                    .collect();
+                Arc::make_mut(&mut all_props).extend(replaced);
+                self.late_failures = Some(Arc::new(failures));
+                let binding = Value::Object(Arc::clone(&all_props), source);
                 scope.set("this", binding.clone());
                 scope.set("module", binding);
             }
@@ -1517,9 +1541,7 @@ impl Evaluator {
                     scope.set_member_poison(&prop.name, Some(message.clone()));
                     if rendered
                         && depth == 0
-                        && self.output_use(module, path, &|name| {
-                            inherited_type_failures.contains_key(name)
-                        })? == OutputUse::HoldsModule
+                        && self.output_use(module, path, true)? == OutputUse::HoldsModule
                     {
                         return Err(Error::eval(message.clone()));
                     }

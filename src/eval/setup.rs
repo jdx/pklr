@@ -136,6 +136,7 @@ impl Evaluator {
             open_bodies: Vec::new(),
             settled_bodies: Vec::new(),
             failed_seen: false,
+            late_failures: None,
             defer_unresolved_names: false,
             unresolved_deferred: 0,
             last_unresolved: String::new(),
@@ -439,6 +440,7 @@ impl Evaluator {
         self.scope_keys.clear();
         self.layered_scopes.clear();
         self.rendered_member_failed = false;
+        self.late_failures = None;
         self.module_methods.clear();
         self.reflected_modules.clear();
         self.partly_failing_imports.clear();

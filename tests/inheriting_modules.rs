@@ -742,3 +742,43 @@ fn an_output_can_read_healthy_members_through_functions_and_other_members() {
         );
     }
 }
+
+#[test]
+fn an_output_fails_only_when_a_function_reads_the_failed_member() {
+    let base = "open module base\nport: UInt16 = 1\nn: Int = 1\nflag = true\n\
+                function branch() = if (flag) n else module.port\n\
+                hidden bare = () -> port\nhidden viaModule = () -> module.port\nhidden healthy = () -> n\n\
+                let_ = let (z = 1) module.n + z\nsafe = module?.n\nbody { a = module.n }\n\
+                function withParam(port) = port + n\nlocal held = module\nfunction viaLocal() = held.port\n";
+    let run = |members: &str, value: &str| {
+        let child = format!(
+            "amends \"base.pkl\"\nimport \"base.pkl\"\nport = 99999\nn = 5\n{members}\noutput {{ value = {value} }}\n"
+        );
+        eval(&[("base.pkl", base), ("child.pkl", &child)])
+    };
+    for (value, expected) in [
+        ("module.branch()", serde_json::json!(5)),
+        ("module.healthy.apply()", serde_json::json!(5)),
+        ("module.let_", serde_json::json!(6)),
+        ("module.safe", serde_json::json!(5)),
+        ("module.body", serde_json::json!({"a": 5})),
+        ("module.withParam(2)", serde_json::json!(7)),
+        // The imported module is another one, whose `port` is valid.
+        ("base.viaModule.apply()", serde_json::json!(1)),
+    ] {
+        assert_eq!(run("", value), Ok(expected), "{value}");
+    }
+    for (members, value) in [
+        ("flag = false", "module.branch()"),
+        ("flag = false", "List(1).map((x) -> module.branch())"),
+        ("", "module.bare.apply()"),
+        ("", "module.viaModule.apply()"),
+        ("", "module.viaLocal()"),
+    ] {
+        let error = run(members, value).unwrap_err();
+        assert!(
+            error.contains("`isBetween(0, 65535)` violated"),
+            "{value}: {error}"
+        );
+    }
+}

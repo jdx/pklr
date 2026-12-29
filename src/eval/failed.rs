@@ -800,3 +800,165 @@ pub(super) fn is_unresolved_name(message: &str) -> bool {
         .and_then(|rest| rest.strip_suffix("`."))
         .is_some_and(|name| !name.contains('`'))
 }
+
+/// Members of a module that failed a type check of the finished module. By
+/// then its functions have captured their values, and other members can hold a
+/// copy of the module that still has them.
+pub(super) struct LateFailures {
+    /// The namespaces of the module and of those it amends or extends.
+    pub(super) namespaces: Vec<String>,
+    /// Each failed member with the value that failed, if it had one.
+    pub(super) members: Vec<(Name, Option<Value>, EvalError)>,
+    /// What `module` names, which records the failures.
+    pub(super) module: Value,
+}
+
+impl LateFailures {
+    /// Whether `value` is a copy of the module that has a failed value.
+    fn is_copy(&self, value: &Value) -> bool {
+        matches!(value, Value::Object(map, None)
+        if self.members.iter().any(|(name, failed, _)| {
+            matches!((map.get(&**name), failed), (Some(held), Some(failed)) if held.same_data(failed))
+        }))
+    }
+
+    /// `value` with each copy of the module inside it replaced with the one
+    /// that records the failures, or `None` when it holds none.
+    pub(super) fn replace_copies(&self, value: &Value) -> Option<Value> {
+        self.replaced(value, &mut Default::default(), 0)
+    }
+
+    fn replaced(
+        &self,
+        value: &Value,
+        seen: &mut HashMap<usize, Option<Value>>,
+        depth: usize,
+    ) -> Option<Value> {
+        let address = match value {
+            Value::Object(map, _) => Arc::as_ptr(map) as *const () as usize,
+            Value::List(items) => items.storage_addr(),
+            _ => return None,
+        };
+        if depth > 64 {
+            return None;
+        }
+        if let Some(known) = seen.get(&address) {
+            return known.clone();
+        }
+        if self.is_copy(value) {
+            return Some(self.module.clone());
+        }
+        let result = match value {
+            Value::List(items) => {
+                let mut changed = None;
+                for (index, item) in items.iter().enumerate() {
+                    if let Some(item) = self.replaced(item, seen, depth + 1) {
+                        changed.get_or_insert_with(|| items.to_vec())[index] = item;
+                    }
+                }
+                changed.map(|changed| Value::List(ListValue::new(items.kind(), changed)))
+            }
+            // A class is known by its declaration, not by what it holds.
+            Value::Object(_, Some(source)) if source.kind == ObjectKind::Class => None,
+            Value::Object(map, source) => {
+                let mut members = None;
+                for (name, member) in map.iter() {
+                    if let Some(member) = self.replaced(member, seen, depth + 1) {
+                        members
+                            .get_or_insert_with(|| ObjectMap::clone(map))
+                            .insert(name.clone(), member);
+                    }
+                }
+                let mut elements = None;
+                for (index, item) in source
+                    .iter()
+                    .flat_map(|source| &source.elements)
+                    .enumerate()
+                {
+                    if let (Some(item), Some(source)) =
+                        (self.replaced(item, seen, depth + 1), source)
+                    {
+                        elements.get_or_insert_with(|| source.elements.clone())[index] = item;
+                    }
+                }
+                (members.is_some() || elements.is_some()).then(|| {
+                    let source = source.as_ref().map(|source| match elements {
+                        Some(elements) => {
+                            let mut source = ObjectSource::clone(source);
+                            source.elements = elements;
+                            Arc::new(source)
+                        }
+                        None => Arc::clone(source),
+                    });
+                    Value::Object(members.map_or_else(|| Arc::clone(map), Arc::new), source)
+                })
+            }
+            _ => None,
+        };
+        seen.insert(address, result.clone());
+        result
+    }
+
+    /// Makes a read of a failed member in a function of the module raise its
+    /// error, where the function has captured its value.
+    fn poison(&self, scope: &mut Scope, captured: &ScopeMap) {
+        // The module being output has no namespace of its own here, unlike one
+        // that is imported, which can hold an equal value that is valid.
+        let namespace = scope.type_namespace.as_deref();
+        let is_module = namespace.is_none_or(|own| self.namespaces.iter().any(|name| name == own))
+            && ["module", "this"]
+                .iter()
+                .any(|name| captured.get(*name).is_some_and(|held| self.is_copy(held)));
+        if !is_module {
+            return;
+        }
+        // A function inside an object can read a member of the object that has
+        // the name.
+        let object = match (captured.get("this"), captured.get("module")) {
+            (Some(Value::Object(this, _)), Some(Value::Object(module, _)))
+                if !Arc::ptr_eq(this, module) =>
+            {
+                Some(this)
+            }
+            _ => None,
+        };
+        for (name, value, message) in &self.members {
+            scope.set_member_poison(name, Some(message.clone()));
+            if object.is_some_and(|object| object.contains_key(&**name)) {
+                continue;
+            }
+            if let (Some(held), Some(value)) = (captured.get(&**name), value)
+                && held.same_data(value)
+            {
+                scope.poison(name.clone(), message.clone());
+            }
+        }
+        // It can have captured a `local` that holds a copy of the module.
+        for (name, held) in captured.iter() {
+            if !matches!(&**name, "module" | "this" | "super")
+                && let Some(value) = self.replace_copies(held)
+            {
+                scope.set(name, value);
+            }
+        }
+        if captured.contains_key("module") {
+            scope.set("module", self.module.clone());
+        }
+        if object.is_none() && captured.contains_key("this") {
+            scope.set("this", self.module.clone());
+        }
+    }
+}
+
+impl Evaluator {
+    /// [`Scope::for_call`], where the members of the module that failed late
+    /// raise their errors.
+    #[inline]
+    pub(super) fn call_scope(&self, captured: &Arc<ScopeMap>) -> Scope {
+        let mut scope = Scope::for_call(captured);
+        if let Some(failures) = &self.late_failures {
+            failures.poison(&mut scope, captured);
+        }
+        scope
+    }
+}

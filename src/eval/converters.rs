@@ -179,7 +179,7 @@ impl Evaluator {
                                 if let Some(message) = self.lambda_guard_error(captured) {
                                     return Err(Error::eval(message.to_string()));
                                 }
-                                let mut call_scope = Scope::for_call(captured);
+                                let mut call_scope = self.call_scope(captured);
                                 // Bind the object as the first parameter
                                 if let Some(param) = params.first() {
                                     call_scope.declare(param, value.clone());
