@@ -917,3 +917,22 @@ fn a_function_that_reads_a_local_does_not_report_a_failed_member_of_its_name() {
         Ok(serde_json::json!(7))
     );
 }
+
+#[test]
+fn a_base_local_equal_to_a_failed_member_stays_readable() {
+    let base = "open module base\nlocal x = \"bad\"\nhidden own = () -> x\nfunction get() = x\n";
+    let middle = "open module middle\nextends \"base.pkl\"\nx: Int = 5\nhidden member = () -> x\n";
+    let run = |value: &str| {
+        let child = format!("extends \"middle.pkl\"\nx = \"bad\"\noutput {{ value = {value} }}\n");
+        eval(&[
+            ("base.pkl", base),
+            ("middle.pkl", middle),
+            ("child.pkl", &child),
+        ])
+    };
+    for value in ["module.own.apply()", "module.get()"] {
+        assert_eq!(run(value), Ok(serde_json::json!("bad")), "{value}");
+    }
+    let error = run("module.member.apply()").unwrap_err();
+    assert!(error.contains("Expected value of type `Int`"), "{error}");
+}

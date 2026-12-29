@@ -1535,7 +1535,7 @@ impl Evaluator {
         }
 
         if depth == 0 && !late_failures.is_empty() {
-            self.record_late_failures(late_failures, module, path, &mut scope, &mut all_props)?;
+            self.record_late_failures(late_failures, module, &mut scope, &mut all_props)?;
         }
 
         // A top-level amending or extending module renders data, not the
