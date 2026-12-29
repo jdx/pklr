@@ -103,7 +103,7 @@ impl<'a> StringRenderer<'a> for Json<'a> {
 
     fn visit_float(&mut self, value: f64) -> Result<()> {
         if !value.is_finite() {
-            return Err(Error::Eval(format!(
+            return Err(Error::eval(format!(
                 "Cannot render value `{}` as JSON.",
                 java_double_to_string(value)
             )));

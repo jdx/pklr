@@ -45,7 +45,7 @@ impl<'a> Pcf<'a> {
             if !dynamic_elements
                 && !matches!(kind, Kind::Typed | Kind::Dynamic | Kind::RenderDirective)
             {
-                return Err(Error::Eval(format!(
+                return Err(Error::eval(format!(
                     "The top-level value of a Pcf document must have type `Typed` or `Dynamic`, but got type `{}`.\nValue: {}",
                     kind.pkl_class(&converted),
                     display_value(&converted)

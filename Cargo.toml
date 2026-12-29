@@ -111,6 +111,10 @@ name = "shared_members"
 required-features = ["native-io"]
 
 [[test]]
+name = "error_positions"
+required-features = ["native-io"]
+
+[[test]]
 name = "readers"
 required-features = ["native-io"]
 
