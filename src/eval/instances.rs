@@ -211,13 +211,22 @@ impl Evaluator {
     /// identity, extends.
     fn declared_base_class(&self, identity: &str) -> &'static str {
         let parent = identity.rsplit_once('.').and_then(|(namespace, name)| {
-            self.module_declarations
-                .get(namespace)?
-                .iter()
-                .filter(|declared| declared.is_class && *declared.name == *name)
-                .min_by_key(|declared| declared.nested)?
-                .parent
-                .as_deref()
+            let declarations = self.module_declarations.get(namespace)?;
+            let find = |name: &str, is_class: bool| {
+                declarations
+                    .iter()
+                    .filter(|declared| declared.is_class == is_class && *declared.name == *name)
+                    .min_by_key(|declared| declared.nested)
+            };
+            let mut parent = find(name, true)?.parent.as_deref()?;
+            // The parent can be named by aliases, of which each is followed once.
+            for _ in 0..declarations.len() {
+                match find(parent, false).and_then(|alias| alias.target.as_ref()) {
+                    Some(crate::parser::TypeExpr::Named(target)) => parent = target.as_str(),
+                    _ => break,
+                }
+            }
+            Some(parent)
         });
         let parent = parent.map(|parent| parent.rsplit('.').next().unwrap_or(parent));
         parent.and_then(reflect_base::base_class).unwrap_or("Typed")

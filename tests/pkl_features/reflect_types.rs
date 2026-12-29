@@ -317,3 +317,35 @@ fn the_class_of_an_imported_module_names_the_types_of_that_module() {
     ]);
     assert_eq!(json["r"], json!(["fromOther"]));
 }
+
+#[test]
+fn a_type_alias_that_a_module_inherits_has_its_target() {
+    let json = with_files(&[
+        ("base.pkl", "open module base\ntypealias T = Int\n"),
+        ("mid.pkl", "open module mid\nextends \"base.pkl\"\n"),
+        ("child.pkl", "extends \"mid.pkl\"\nclass C { x: T = 1 }\n"),
+        (
+            "main.pkl",
+            "import \"pkl:reflect\"\nimport \"child.pkl\"\n\
+             local t = reflect.Module(child).classes[\"C\"].properties[\"x\"].type\n\
+             alias = t.referent.name\ntarget = t.referent.referent.referent.name\n",
+        ),
+    ]);
+    assert_eq!(json, json!({"alias": "T", "target": "Int"}));
+}
+
+#[test]
+fn an_alias_parameter_stands_for_the_class_of_the_caller() {
+    let json = with_files(&[
+        (
+            "other.pkl",
+            "class T {}\ntypealias Wrap<T> = Class<T>\ntypealias Same<U> = Class<U>\n",
+        ),
+        (
+            "main.pkl",
+            "import \"other.pkl\"\nclass T {}\nwrap = T is other.Wrap<T>\n\
+             same = T is other.Same<T>\ntheirs = other.T is other.Wrap<T>\n",
+        ),
+    ]);
+    assert_eq!(json, json!({"wrap": true, "same": true, "theirs": false}));
+}

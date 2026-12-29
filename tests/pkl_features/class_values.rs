@@ -601,3 +601,17 @@ fn a_class_that_pkl_base_constructs_is_a_class_through_its_import() {
         ],
     );
 }
+
+#[test]
+fn an_instance_has_the_class_that_its_parent_names_by_an_alias() {
+    check(
+        "typealias Ann = Annotation\ntypealias Other = Ann\nclass Mark extends Other {}",
+        &[
+            (
+                "List(new Mark {}).filterIsInstance(Annotation).length",
+                json!(1),
+            ),
+            ("new Mark {} is Annotation", json!(true)),
+        ],
+    );
+}

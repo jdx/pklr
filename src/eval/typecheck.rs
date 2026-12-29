@@ -2079,11 +2079,6 @@ pub(super) fn alias_parameter_scope(
     use crate::parser::TypeExpr;
     let mut inner = declaring.child();
     for (param, arg) in params.iter().zip(args) {
-        // An argument that is the parameter's own name stands for
-        // itself in the scope it was written in.
-        if matches!(arg, TypeExpr::Named(arg) if arg == param) {
-            continue;
-        }
         // An argument naming another parameter's name means what it
         // means where it was written, not the parameter.
         let written = match arg {
@@ -2104,6 +2099,11 @@ pub(super) fn alias_parameter_scope(
             let own_name = format!("\0argument:{name}");
             inner.set(own_name.as_str(), class.clone());
             inner.set_type_alias(*param, TypeExpr::Named(own_name));
+            continue;
+        }
+        // An argument that is the parameter's own name stands for
+        // itself in the scope it was written in.
+        if matches!(arg, TypeExpr::Named(arg) if arg == param) {
             continue;
         }
         inner.set_type_alias(*param, written.clone());

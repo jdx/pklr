@@ -1548,6 +1548,35 @@ impl Evaluator {
         Ok((mirror_of(self, signature.return_type.as_ref())?, parameters))
     }
 
+    /// The module that declares the type alias `name` of the module `namespace`:
+    /// that one, or the nearest one it amends or extends that does.
+    fn alias_module(&mut self, namespace: String, name: &str) -> String {
+        let declares = |this: &Self, namespace: &str| {
+            this.module_declarations
+                .get(namespace)
+                .is_some_and(|all| find_declaration(all, name, false).is_some())
+        };
+        if declares(self, &namespace) {
+            return namespace;
+        }
+        let inheriting: Vec<PathBuf> = self.inherited_bases.keys().cloned().collect();
+        let mut next = inheriting
+            .into_iter()
+            .find(|path| self.module_type_namespace(path) == namespace);
+        let mut seen: Vec<PathBuf> = Vec::new();
+        while let Some(path) = next.filter(|path| !seen.contains(path)) {
+            next = self.inherited_bases.get(&path).cloned();
+            seen.push(path);
+            if let Some(base) = &next {
+                let base = self.module_type_namespace(base);
+                if declares(self, &base) {
+                    return base;
+                }
+            }
+        }
+        namespace
+    }
+
     fn reflect_type_alias(
         &mut self,
         alias: &Value,
@@ -1594,6 +1623,7 @@ impl Evaluator {
         if let Some(mirror) = library.and_then(|library| self.library_alias(library, name, depth)) {
             return mirror;
         }
+        let namespace = namespace.map(|namespace| self.alias_module(namespace, name));
         let key = format!("{}.{name}", namespace.as_deref().unwrap_or_default());
         if seen.contains(&key) {
             return Ok(mirror("UnknownType", ObjectMap::default()));
