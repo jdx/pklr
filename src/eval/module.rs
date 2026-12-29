@@ -1105,6 +1105,7 @@ impl Evaluator {
         );
         scope.set("this", snapshot.clone());
         scope.set("module", snapshot);
+        self.keep_module_copy(depth, &all_props);
 
         let ModuleMembers {
             class_names,
@@ -1133,6 +1134,7 @@ impl Evaluator {
         // failed property that would be rendered fails the module.
         let mut out = base_obj;
         let mut poisoned_members = IndexMap::new();
+        let mut late_failures: IndexMap<Name, PoisonedMember> = IndexMap::new();
         for entry in body.iter() {
             // A typealias to a class is a module member too, so an importer
             // can write `new Alias.Name {}`.
@@ -1214,20 +1216,22 @@ impl Evaluator {
             if let Some(message) = failed.get(prop.name.as_ref()) {
                 if rendered
                     && depth == 0
-                    && self.output_use(module, path, false)? != OutputUse::ReadsMembers
+                    && matches!(
+                        self.output_use(module, path)?,
+                        OutputUse::RendersModule | OutputUse::HoldsModule
+                    )
                 {
                     return Err(Error::eval(message.clone()));
                 }
                 self.rendered_member_failed |= rendered;
                 // `module` can still hold the value this one replaced.
                 scope.set_member_poison(&prop.name, Some(message.clone()));
-                poisoned_members.insert(
-                    prop.name.clone(),
-                    PoisonedMember {
-                        message: message.clone(),
-                        rendered,
-                    },
-                );
+                let member = PoisonedMember {
+                    message: message.clone(),
+                    rendered,
+                };
+                late_failures.insert(prop.name.clone(), member.clone());
+                poisoned_members.insert(prop.name.clone(), member);
                 continue;
             }
             if let Some(value) = evaluated.remove(prop.name.as_ref())
@@ -1472,69 +1476,6 @@ impl Evaluator {
                     depth,
                 )?;
             }
-            if depth == 0 && !inherited_type_failures.is_empty() {
-                // An `output` reads the module through this binding, where the
-                // scope's record of the failure answers for the member.
-                let mut late = Vec::new();
-                let members = Arc::make_mut(&mut all_props);
-                for (name, message) in &inherited_type_failures {
-                    late.push((name.clone(), members.shift_remove(name), message.clone()));
-                    // A `local` of the same name is a binding of its own.
-                    let is_local = module.body.iter().any(|entry| {
-                        matches!(entry, Entry::Property(prop) if prop.name == *name
-                            && has_modifier(&prop.modifiers, Modifier::Local))
-                    });
-                    if !is_local {
-                        scope.poison(name.clone(), message.clone());
-                    }
-                }
-                // Rendering the binding, or reading all of it, reports them.
-                let failed = inherited_type_failures.iter().map(|(name, message)| {
-                    let member = PoisonedMember {
-                        message: message.clone(),
-                        rendered: !hidden_members.contains(name),
-                    };
-                    (name.clone(), member)
-                });
-                let mut source = match self.module_with_class(&all_props, &scope) {
-                    Value::Object(_, Some(source)) => ObjectSource::clone(&source),
-                    _ => ObjectSource::clone(&module_source(None)),
-                };
-                source.poisoned_members = Some(Arc::new(failed.collect()));
-                // It is still what `module` names here.
-                source.hidden_members = Some(Arc::new(HiddenMembers {
-                    names: hidden_members.clone(),
-                    is_binding: true,
-                }));
-                self.failed_seen = true;
-                let source = Some(Arc::new(source));
-                let mut namespaces = vec![self.module_type_namespace(path)];
-                for (_, base) in self.base_modules(module, path)? {
-                    namespaces.push(self.module_type_namespace(&base));
-                }
-                // Other members can hold a copy that still has the values.
-                let failures = failed::LateFailures {
-                    namespaces,
-                    members: late,
-                    module: Value::Object(Arc::clone(&all_props), source.clone()),
-                };
-                let names: Vec<Name> = scope.vars.keys().cloned().collect();
-                for name in names {
-                    let held = scope.get(&name);
-                    if let Some(value) = held.and_then(|held| failures.replace_copies(held)) {
-                        scope.set(name, value);
-                    }
-                }
-                let replaced: Vec<_> = all_props
-                    .iter()
-                    .filter_map(|(name, held)| Some((name.clone(), failures.replace_copies(held)?)))
-                    .collect();
-                Arc::make_mut(&mut all_props).extend(replaced);
-                self.late_failures = Some(Arc::new(failures));
-                let binding = Value::Object(Arc::clone(&all_props), source);
-                scope.set("this", binding.clone());
-                scope.set("module", binding);
-            }
             for prop in effective_properties {
                 if let Some(message) = inherited_type_failures.get(prop.name.as_ref()) {
                     let rendered = !hidden_members.contains(&prop.name)
@@ -1547,18 +1488,17 @@ impl Evaluator {
                     scope.set_member_poison(&prop.name, Some(message.clone()));
                     if rendered
                         && depth == 0
-                        && self.output_use(module, path, true)? == OutputUse::HoldsModule
+                        && self.output_use(module, path)? == OutputUse::HoldsModule
                     {
                         return Err(Error::eval(message.clone()));
                     }
                     self.rendered_member_failed |= rendered;
-                    poisoned_members.insert(
-                        prop.name.clone(),
-                        PoisonedMember {
-                            message: message.clone(),
-                            rendered,
-                        },
-                    );
+                    let member = PoisonedMember {
+                        message: message.clone(),
+                        rendered,
+                    };
+                    late_failures.insert(prop.name.clone(), member.clone());
+                    poisoned_members.insert(prop.name.clone(), member);
                 }
             }
 
@@ -1598,6 +1538,16 @@ impl Evaluator {
                     },
                 );
             }
+        }
+
+        if depth == 0 && !late_failures.is_empty() {
+            let is_local = |name: &str| {
+                body.iter().any(|entry| {
+                    matches!(entry, Entry::Property(prop) if &*prop.name == name
+                        && has_modifier(&prop.modifiers, Modifier::Local))
+                })
+            };
+            self.record_late_failures(late_failures, is_local, &mut scope, &mut all_props)?;
         }
 
         // A top-level amending or extending module renders data, not the
@@ -2524,6 +2474,7 @@ impl Evaluator {
                         let snapshot = module_snapshot(scope, all_props);
                         scope.set("this", snapshot.clone());
                         scope.set("module", snapshot);
+                        self.keep_module_copy(depth, all_props);
                     }
                     Ok(None) => {}
                     Err(Error::Eval(message))
@@ -2615,6 +2566,7 @@ impl Evaluator {
                         let snapshot = module_snapshot(scope, all_props);
                         scope.set("this", snapshot.clone());
                         scope.set("module", snapshot);
+                        self.keep_module_copy(depth, all_props);
                     }
                     Ok(None) => {}
                     Err(Error::Eval(message))
@@ -2836,6 +2788,7 @@ impl Evaluator {
                                     let snapshot = module_snapshot(scope, all_props);
                                     scope.set("this", snapshot.clone());
                                     scope.set("module", snapshot);
+                                    self.keep_module_copy(depth, all_props);
                                 }
                             }
                             Err(Error::Eval(message)) => {
@@ -2957,6 +2910,7 @@ impl Evaluator {
                             let snapshot = module_snapshot(scope, all_props);
                             scope.set("this", snapshot.clone());
                             scope.set("module", snapshot);
+                            self.keep_module_copy(depth, all_props);
                             property_result = self.eval_property_with(prop, scope, depth, true);
                         }
                         let val = match property_result {
@@ -3005,6 +2959,7 @@ impl Evaluator {
                             let snapshot = module_snapshot(scope, all_props);
                             scope.set("this", snapshot.clone());
                             scope.set("module", snapshot);
+                            self.keep_module_copy(depth, all_props);
                             evaluated.insert(&prop.name, v);
                         } else if prop.value.is_none()
                             && prop.body.is_none()
@@ -4101,7 +4056,7 @@ fn module_snapshot(scope: &Scope, members: &Arc<ObjectMap>) -> Value {
     Value::Object(Arc::clone(members), source)
 }
 
-fn module_source(type_identity: Option<String>) -> Arc<ObjectSource> {
+pub(super) fn module_source(type_identity: Option<String>) -> Arc<ObjectSource> {
     Arc::new(ObjectSource {
         entries: Vec::new().into(),
         captured: SourceScope::default(),

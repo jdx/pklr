@@ -143,9 +143,11 @@ pub struct Evaluator {
     /// Whether any [`Value::Failed`] member was made, so reads that look for
     /// failed members can be skipped until one exists.
     failed_seen: bool,
-    /// The members of the module being output that failed a type check after
-    /// functions and other members had read them.
+    /// The members of the module being output that failed, once it is
+    /// evaluated.
     late_failures: Option<Arc<failed::LateFailures>>,
+    /// What `module` named at each step of evaluating the module being output.
+    module_copies: Vec<std::sync::Weak<ObjectMap>>,
     /// Set for the last retry of a body's failed properties: a bare name
     /// that still does not resolve then becomes a failed member.
     defer_unresolved_names: bool,

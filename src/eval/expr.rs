@@ -174,6 +174,9 @@ impl Evaluator {
                 if names.contains(WRITES_A_BODY) {
                     scope.capture_declared(&mut captured);
                 }
+                if !self.module_copies.is_empty() {
+                    scope.capture_inner_bindings(&mut captured);
+                }
                 // The captured `this` lacks its failed members, whose errors
                 // the scope holds.
                 // A function element reaches the listing again when called,

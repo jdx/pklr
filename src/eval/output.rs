@@ -713,7 +713,7 @@ impl Evaluator {
             let base_scope;
             let scope = match base {
                 Some(base) => {
-                    base_scope = self.base_module_scope(module, scope, base, prop);
+                    base_scope = self.base_module_scope(module, scope, base, prop)?;
                     &base_scope
                 }
                 None => scope,
@@ -870,15 +870,9 @@ impl Evaluator {
     /// How the `output` of `module`, its own or an inherited one, uses the
     /// module. One that takes members by name only meets a failed member if it
     /// reads it, directly or through another member. One that uses `module` as
-    /// a value can hold a copy that has lost the failure, except when the
-    /// failures are `tracked` (see [`LateFailures`](super::failed::LateFailures)).
+    /// a value can hold one that is not known as a copy of it.
     #[cold]
-    pub(super) fn output_use(
-        &mut self,
-        module: &Module,
-        path: &Path,
-        tracked: bool,
-    ) -> Result<OutputUse> {
+    pub(super) fn output_use(&mut self, module: &Module, path: &Path) -> Result<OutputUse> {
         let bases = self.base_modules(module, path)?;
         // Each with the module it is in, counted from the nearest.
         let entries: Vec<(usize, &Entry)> = std::iter::once(module)
@@ -1002,7 +996,7 @@ impl Evaluator {
                     // was, which is not a copy that can be told.
                     let is_far_local =
                         level > 0 && super::has_modifier(&prop.modifiers, Modifier::Local);
-                    if tracked && !is_function && !is_far_local {
+                    if !is_function && !is_far_local {
                         continue;
                     }
                     let by_name = Property {
@@ -1010,9 +1004,8 @@ impl Evaluator {
                         ..(**prop).clone()
                     };
                     let names = super::property_and_type_reference_names(&by_name).into_iter();
-                    let names = names.filter(|name| {
-                        !(tracked && is_function && matches!(&**name, "module" | "this"))
-                    });
+                    let names =
+                        names.filter(|name| !(is_function && matches!(&**name, "module" | "this")));
                     reads.extend(names.map(|name| (level, name)));
                 }
                 reached.push(read);
@@ -1060,7 +1053,7 @@ impl Evaluator {
         scope: &Scope,
         base: &BaseModule,
         output: &Property,
-    ) -> Scope {
+    ) -> Result<Scope> {
         let mut base_scope = Scope {
             type_namespace: scope.type_namespace.clone(),
             ..Scope::default()
@@ -1138,7 +1131,7 @@ impl Evaluator {
             };
             // A `local` of the base can hold a copy of the module.
             let replaced = match (&self.late_failures, value) {
-                (Some(failures), Some(value)) if from_base => failures.replace_copies(value),
+                (Some(failures), Some(value)) if from_base => failures.replace_copies(value)?,
                 _ => None,
             };
             let value = replaced.as_ref().or(value);
@@ -1184,7 +1177,7 @@ impl Evaluator {
                 base_scope.set_module_identity(name, identity.clone());
             }
         }
-        base_scope
+        Ok(base_scope)
     }
 
     /// A member of the module's evaluated `output`.
