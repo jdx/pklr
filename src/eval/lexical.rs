@@ -54,7 +54,8 @@ pub(super) fn resolve_inherited_names(
 ) -> Option<Module> {
     let own = lexical_names(module);
     let is_own = |name: &str, is_method: bool| {
-        own.iter().any(|own| own == name)
+        // A call looks for methods only, whatever else has the name.
+        (!is_method && own.iter().any(|own| own == name))
             || module.body.iter().any(|entry| {
                 matches!(entry, Entry::Property(prop)
                     if prop.is_method == is_method && method_name(&prop.name) == name)
