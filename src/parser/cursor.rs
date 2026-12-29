@@ -4,6 +4,24 @@ use super::*;
 
 impl<'a> Parser<'a> {
     pub(super) fn new(tokens: &'a [Token], source: &'a str, name: &'a str) -> Self {
+        // Tokens can be parsed without the source they came from.
+        let text = (!source.is_empty()).then(|| {
+            std::sync::Arc::new(SourceText {
+                name: name.to_string(),
+                text: source.to_string(),
+            })
+        });
+        Self::for_text(tokens, source, name, text)
+    }
+
+    /// A parser for `tokens` of the module `text`, which holds `source` and
+    /// `name`.
+    pub(super) fn for_text(
+        tokens: &'a [Token],
+        source: &'a str,
+        name: &'a str,
+        text: Option<std::sync::Arc<SourceText>>,
+    ) -> Self {
         let first = tokens.first();
         let mut p = Self {
             tokens,
@@ -11,6 +29,7 @@ impl<'a> Parser<'a> {
             enclosing: Vec::new(),
             source,
             name,
+            text,
             embedded: false,
             pos: 0,
             import_exprs: Vec::new(),
@@ -84,6 +103,22 @@ impl<'a> Parser<'a> {
             self.skip_semicolons();
         }
         tok
+    }
+
+    /// The position of the byte `offset`, if the source is known.
+    pub(super) fn at(&self, offset: usize) -> At {
+        match (&self.text, u32::try_from(offset)) {
+            (Some(source), Ok(offset)) => At::new(SourceLocation {
+                source: std::sync::Arc::clone(source),
+                offset,
+            }),
+            _ => At::default(),
+        }
+    }
+
+    /// The position of the current token.
+    pub(super) fn here(&self) -> At {
+        self.at(self.peek_tok().offset)
     }
 
     pub(super) fn at_eof(&self) -> bool {

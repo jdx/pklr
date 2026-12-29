@@ -1,0 +1,297 @@
+//! Where evaluation errors say they were raised.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Evaluate `files` (name and source), the first being the entry module, and
+/// return the message of its error, the file it names and its line and column.
+fn failure(files: &[(&str, &str)]) -> (String, Option<(String, usize, usize)>) {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "pklr_error_positions_{}_{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, source) in files {
+        std::fs::write(dir.join(name), source).unwrap();
+    }
+    let result = pklr::eval_to_json(&dir.join(files[0].0));
+    std::fs::remove_dir_all(&dir).unwrap();
+    let error = result.unwrap_err();
+    let pklr::Error::Eval(failure) = &error else {
+        panic!("not an evaluation error: {error:?}");
+    };
+    assert_eq!(error.source_name(), failure.source_name());
+    assert_eq!(error.source_offset(), failure.source_offset());
+    let place = failure.line_column().map(|(line, column)| {
+        let name = Path::new(failure.source_name().unwrap()).file_name();
+        (name.unwrap().to_str().unwrap().to_string(), line, column)
+    });
+    (failure.message().to_string(), place)
+}
+
+#[track_caller]
+fn fails_at(source: &str, message: &str, line: usize, column: usize) {
+    let (text, place) = failure(&[("main.pkl", source)]);
+    assert!(text.contains(message), "{text}");
+    assert_eq!(
+        place,
+        Some(("main.pkl".to_string(), line, column)),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_missing_property_is_located_where_it_is_read() {
+    let source = "class Upstream {\n  url: String\n}\n\nupstream: Upstream = new { url = \"http://localhost:9000\" }\n\ntarget = upstream.uri\n";
+    fails_at(source, "Cannot find property `uri`", 7, 10);
+}
+
+#[test]
+fn the_innermost_expression_is_located() {
+    fails_at(
+        "a = 1\nb = List(\n  1,\n  2 + \"x\".missing\n)\n",
+        "cannot access field 'missing'",
+        4,
+        7,
+    );
+    fails_at(
+        "a =\n  unknownName\n",
+        "Cannot find property `unknownName`",
+        2,
+        3,
+    );
+    fails_at("a = \"\\(1 + unknownName)\"\n", "unknownName", 1, 12);
+    fails_at("a = -\"x\"\n", "Operator `-`", 1, 5);
+    fails_at("a = List(1)[4]\n", "", 1, 5);
+    fails_at("a = null!!\n", "null", 1, 5);
+}
+
+#[test]
+fn columns_count_characters() {
+    fails_at("a = \"é\" + unknownName\n", "unknownName", 1, 11);
+}
+
+#[test]
+fn throw_and_refused_reads_are_located() {
+    fails_at("a {\n  b = throw(\n    \"boom\")\n}\n", "boom", 2, 7);
+    fails_at("a = 1\nb = read(\"nope:x\")\n", "nope:x", 2, 5);
+}
+
+#[test]
+fn a_violated_constraint_is_located_where_it_is_written() {
+    fails_at(
+        "port: Int(isPositive, this < 10) = 80\n",
+        "Type constraint `this < 10` violated",
+        1,
+        23,
+    );
+    fails_at(
+        "typealias Port = Int(this > 0)\n\nclass Server {\n  port: Port\n}\n\ns: Server = new { port = -1 }\n",
+        "Type constraint `this > 0` violated",
+        1,
+        22,
+    );
+}
+
+#[test]
+fn a_value_of_the_wrong_type_is_located_at_its_property() {
+    fails_at(
+        "a = 1\nlocal b = 2\nc: String = b\n",
+        "Expected value of type `String`",
+        3,
+        1,
+    );
+    fails_at(
+        "class C {\n  n: Int\n}\nc: C = new {\n  n = \"x\"\n}\n",
+        "Expected value of type `Int`",
+        5,
+        3,
+    );
+}
+
+#[test]
+fn a_property_without_a_value_is_located_where_it_is_declared() {
+    fails_at("a = 1\nb: String\n", "its value is undefined", 2, 1);
+}
+
+#[test]
+fn a_failure_in_a_function_is_located_in_the_function() {
+    fails_at(
+        "function f(x) =\n  x.missing\n\na = f(\"s\")\n",
+        "cannot access field 'missing'",
+        2,
+        3,
+    );
+}
+
+#[test]
+fn a_deferred_failure_keeps_its_place() {
+    let listing = "l: Listing<Int> = new {\n  1\n  throw(\"late\")\n}\n\nn = l.length\nm = l[1]\n";
+    fails_at(listing, "late", 3, 3);
+    let mapping = "m = new Mapping {\n  [\"a\"] = 1\n  [\"b\"] = throw(\"late\")\n}\n";
+    fails_at(mapping, "late", 3, 11);
+    fails_at("local a = throw(\"late\")\nb = 1\nc = a\n", "late", 1, 11);
+    let captured = "local a = throw(\"late\")\nlocal f = (x) -> x + a\nc = f.apply(1)\n";
+    fails_at(captured, "late", 1, 11);
+}
+
+#[test]
+fn equal_messages_are_told_apart() {
+    // `catch` takes the first of two failures with one message.
+    let source = "import \"pkl:test\"\na = test.catch(() -> \"x\".missing)\nb = \"x\".missing\n";
+    fails_at(source, "missing", 3, 5);
+}
+
+#[test]
+fn a_value_an_inherited_type_rejects_is_located_at_the_value() {
+    fails_at(
+        "open class A {\n  n: Int = 1\n}\nclass B extends A {}\nb = new B {\n  n = \"x\"\n}\n",
+        "Expected value of type `Int`",
+        6,
+        3,
+    );
+}
+
+#[test]
+fn a_failure_names_the_module_it_is_in() {
+    let (message, place) = failure(&[
+        ("main.pkl", "import \"lib.pkl\"\n\na = lib.f(\"s\")\n"),
+        ("lib.pkl", "x = 1\n\nfunction f(s) = s.missing\n"),
+    ]);
+    assert!(message.contains("missing"), "{message}");
+    assert_eq!(place, Some(("lib.pkl".into(), 3, 17)));
+
+    let (message, place) = failure(&[
+        ("main.pkl", "amends \"base.pkl\"\n\nport = \"x\"\n"),
+        ("base.pkl", "module base\n\nport: Int = 1\n"),
+    ]);
+    assert!(
+        message.contains("Expected value of type `Int`"),
+        "{message}"
+    );
+    assert_eq!(place, Some(("main.pkl".into(), 3, 1)));
+}
+
+#[test]
+fn an_error_a_host_makes_has_no_place() {
+    let error = pklr::Error::eval("refused");
+    assert_eq!(error.to_string(), "Eval error: refused");
+    assert_eq!(error.source_name(), None);
+    assert_eq!(error.source_offset(), None);
+}
+
+#[cfg(feature = "miette-diagnostics")]
+#[test]
+fn a_diagnostic_shows_the_source() {
+    use miette::Diagnostic;
+
+    let mut evaluator = pklr::EvaluatorBuilder::new().build();
+    let error = evaluator
+        .eval_source("a = 1\nb = \"x\".missing\n", Path::new("main.pkl"))
+        .unwrap_err();
+    let label = error.labels().unwrap().next().unwrap();
+    assert_eq!(label.offset(), 10);
+    let contents = error
+        .source_code()
+        .unwrap()
+        .read_span(label.inner(), 1, 1)
+        .unwrap();
+    let shown = std::str::from_utf8(contents.data()).unwrap();
+    assert!(shown.contains("b = \"x\".missing"), "{shown:?}");
+    assert_eq!(contents.name(), Some("main.pkl"));
+}
+
+#[test]
+fn a_mistyped_member_of_a_collection_is_located_at_the_collection() {
+    fails_at(
+        "names: Listing<String> = new {\n  \"a\"\n  1\n}\n",
+        "Expected value of type `String`",
+        1,
+        1,
+    );
+    fails_at(
+        "ports: Mapping<String, Int> = new {\n  [\"a\"] = \"b\"\n}\n",
+        "Expected value of type `Int`",
+        1,
+        1,
+    );
+}
+
+#[test]
+fn a_name_that_a_constraint_cannot_resolve_is_located() {
+    fails_at(
+        "typealias Port = Int(missingName)\n\nport: Port = 1\n",
+        "missingName",
+        1,
+        22,
+    );
+}
+
+#[test]
+fn a_constraint_of_the_standard_library_is_located_at_the_property() {
+    fails_at("a = 1\nport: UInt8 = 300\n", "isBetween(0, 255)", 2, 1);
+}
+
+#[test]
+fn an_import_that_fails_is_located() {
+    fails_at(
+        "\nimport* \"{a{b}}.pkl\" as globbed\n\na = globbed\n",
+        "Invalid glob pattern",
+        2,
+        1,
+    );
+}
+
+#[test]
+fn a_class_that_cannot_be_extended_is_located() {
+    fails_at(
+        "class Base {}\n\nclass Derived extends Base {}\n\na = new Derived {}\n",
+        "Cannot extend non-open class",
+        3,
+        7,
+    );
+}
+
+#[test]
+fn an_undeclared_property_is_located_where_it_is_assigned() {
+    let base = ("base.pkl", "open module base\n\na = 1\n");
+    let (text, place) = failure(&[("main.pkl", "amends \"base.pkl\"\n\na = 2\nb = 3\n"), base]);
+    assert!(text.contains("Cannot find property `b`"), "{text}");
+    assert_eq!(place, Some(("main.pkl".to_string(), 4, 1)));
+    fails_at(
+        "class Server {\n  port = 1\n}\n\nserver = new Server {\n  prot = 2\n}\n",
+        "prot",
+        6,
+        3,
+    );
+}
+
+#[test]
+fn a_fixed_property_is_located_where_it_is_assigned() {
+    let base = ("base.pkl", "open module base\n\nfixed a = 1\n");
+    let (text, place) = failure(&[("main.pkl", "amends \"base.pkl\"\n\na = 2\n"), base]);
+    assert!(text.contains("fixed property `a`"), "{text}");
+    assert_eq!(place, Some(("main.pkl".to_string(), 3, 1)));
+}
+
+#[test]
+fn an_annotation_that_is_no_annotation_class_is_located() {
+    fails_at(
+        "class NotOne {}\n\n@NotOne\na = 1\n",
+        "Expected an annotation class",
+        3,
+        2,
+    );
+}
+
+#[test]
+fn a_generator_that_cannot_iterate_is_located() {
+    fails_at(
+        "a = new Listing {\n  for (x in true) {\n    x\n  }\n}\n",
+        "Cannot iterate over",
+        2,
+        13,
+    );
+}

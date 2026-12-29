@@ -57,7 +57,7 @@ pub(crate) fn parse_triple_dot_path(uri: &str) -> Result<Option<&str>> {
     }
     match rest.strip_prefix('/') {
         Some(path) if !path.is_empty() => Ok(Some(path)),
-        _ => Err(Error::Eval(format!(
+        _ => Err(Error::eval(format!(
             "Module URI `{uri}` has invalid syntax: expected `...` or `.../path/to/my_module.pkl`"
         ))),
     }

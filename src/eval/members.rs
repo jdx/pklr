@@ -57,7 +57,7 @@ impl Evaluator {
                 "isNotEmpty" => Ok(Value::Bool(length != 0)),
                 "first" | "last" => {
                     if length == 0 {
-                        return Err(Error::Eval(format!("{field} called on an empty Listing")));
+                        return Err(Error::eval(format!("{field} called on an empty Listing")));
                     }
                     let target = if field == "first" { 0 } else { length - 1 };
                     let mut value = items.get(target).cloned();
@@ -75,14 +75,14 @@ impl Evaluator {
                         )?;
                     }
                     value.ok_or_else(|| {
-                        Error::Eval(format!("listing index {target} is out of bounds"))
+                        Error::eval(format!("listing index {target} is out of bounds"))
                     })
                 }
                 "default" if items.kind() == ListKind::Listing => Ok(items
                     .layers()
                     .and_then(|layers| layers.default.clone())
                     .unwrap_or_else(|| implicit_listing_default(items.elem_class()))),
-                _ => Err(Error::Eval(format!("field not found: {field}"))),
+                _ => Err(Error::eval(format!("field not found: {field}"))),
             };
         }
         let Some(Value::Object(map, source)) = scope.get("super") else {
@@ -90,7 +90,7 @@ impl Evaluator {
         };
         if let Some(source) = source {
             if let Some(message) = poisoned_member_error(Some(source.as_ref()), field) {
-                return Err(Error::Eval(message));
+                return Err(Error::eval(message));
             }
             let entry = source
                 .entries
@@ -245,7 +245,7 @@ impl Evaluator {
         {
             return Ok(Value::Object(Arc::default(), None));
         }
-        Err(Error::Eval(format!("field not found: {field}")))
+        Err(Error::eval(format!("field not found: {field}")))
     }
 
     /// Enumerate receiver members without evaluating their values. Mapping
@@ -290,7 +290,9 @@ impl Evaluator {
                         &scope.header_for(&generator.collection),
                         depth + 1,
                     )?;
-                    for (key, value) in collection_to_items(collection)? {
+                    for (key, value) in
+                        collection_to_items(collection).located(generator.at.location())?
+                    {
                         let mut iter = scope.child();
                         iter.set(&generator.val_var, value.clone());
                         if let Some(name) = &generator.key_var {
@@ -361,7 +363,9 @@ impl Evaluator {
                         &scope.header_for(&generator.collection),
                         depth + 1,
                     )?;
-                    for (key, value) in collection_to_items(collection)? {
+                    for (key, value) in
+                        collection_to_items(collection).located(generator.at.location())?
+                    {
                         let mut iter = scope.child();
                         iter.set(&generator.val_var, value.clone());
                         if let Some(name) = &generator.key_var {
@@ -422,7 +426,7 @@ impl Evaluator {
 #[cfg(not(feature = "native-io"))]
 /// The error of the first failed member rendering `value` would output: a
 /// failed property of a module object it contains.
-pub(super) fn rendered_member_failure(value: &Value) -> Option<&str> {
+pub(super) fn rendered_member_failure(value: &Value) -> Option<&EvalError> {
     rendered_member_failure_in(value, &mut HashSet::default())
 }
 
@@ -430,7 +434,10 @@ pub(super) fn rendered_member_failure(value: &Value) -> Option<&str> {
 /// A module's value can hold amended copies of itself (`(this) { ... }`), so
 /// its members share sub-objects and the same one is reachable many ways:
 /// each shared object is searched once, or the walk is exponential.
-fn rendered_member_failure_in<'a>(value: &'a Value, seen: &mut HashSet<usize>) -> Option<&'a str> {
+fn rendered_member_failure_in<'a>(
+    value: &'a Value,
+    seen: &mut HashSet<usize>,
+) -> Option<&'a EvalError> {
     match value {
         Value::Object(map, source) => {
             if !seen.insert(Arc::as_ptr(map) as *const () as usize) {
@@ -440,7 +447,7 @@ fn rendered_member_failure_in<'a>(value: &'a Value, seen: &mut HashSet<usize>) -
                 .as_ref()
                 .and_then(|source| source.poisoned_members.as_ref())
                 .and_then(|members| members.values().find(|member| member.rendered))
-                .map(|member| member.message.as_str())
+                .map(|member| &member.message)
                 .or_else(|| {
                     map.values()
                         .find_map(|member| rendered_member_failure_in(member, seen))
@@ -454,7 +461,7 @@ fn rendered_member_failure_in<'a>(value: &'a Value, seen: &mut HashSet<usize>) -
                 .iter()
                 .find_map(|item| rendered_member_failure_in(item, seen))
         }
-        Value::Failed(message) => Some(&**message),
+        Value::Failed(message) => Some(message),
         _ => None,
     }
 }
@@ -481,13 +488,16 @@ pub(super) fn raise_failed_members(object: &Value, names: &[&str]) -> Result<()>
         .iter()
         .find_map(|name| poisoned_member_error(source.as_deref(), name))
     {
-        Some(message) => Err(Error::Eval(message)),
+        Some(message) => Err(Error::eval(message)),
         None => Ok(()),
     }
 }
 
 /// Return a deferred member error when that exact member is read.
-pub(super) fn poisoned_member_error(source: Option<&ObjectSource>, field: &str) -> Option<String> {
+pub(super) fn poisoned_member_error(
+    source: Option<&ObjectSource>,
+    field: &str,
+) -> Option<EvalError> {
     source
         .and_then(|source| source.poisoned_members.as_ref())
         .and_then(|members| members.get(field))
@@ -508,13 +518,15 @@ pub(super) fn property_reads_module_super(prop: &Property) -> bool {
 pub(super) fn immutable_copied_member_error<'a>(
     names: impl IntoIterator<Item = &'a Arc<str>>,
     inherited: &ObjectSource,
-) -> Option<String> {
+) -> Option<EvalError> {
     names.into_iter().find_map(|name| {
         inherited.entries.iter().find_map(|entry| match entry {
             Entry::Property(prop) if *prop.name == **name => immutable_member_error(
                 &Property {
                     value: Some(Expr::Null),
                     modifiers: Vec::new(),
+                    // Copied, so written nowhere.
+                    at: Default::default(),
                     ..prop.as_ref().clone()
                 },
                 prop,

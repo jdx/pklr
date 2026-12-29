@@ -73,6 +73,21 @@ impl Evaluator {
         depth: usize,
         require_union_default: bool,
     ) -> Result<Option<Value>> {
+        let outer = std::mem::replace(&mut self.checked_at, prop.at.clone());
+        let result = self
+            .eval_property_checked(prop, scope, depth, require_union_default)
+            .located(prop.at.location());
+        self.checked_at = outer;
+        result
+    }
+
+    fn eval_property_checked(
+        &mut self,
+        prop: &Property,
+        scope: &Scope,
+        depth: usize,
+        require_union_default: bool,
+    ) -> Result<Option<Value>> {
         let result = self.eval_property_unchecked(prop, scope, depth, require_union_default)?;
         // What a body builds from the `null` a parent set must still be of the
         // declared type.
@@ -94,7 +109,8 @@ impl Evaluator {
             && super::failed::type_holds_lazy(ty)
             && super::failed::names_only_builtins(ty)
             && type_is_runtime_checkable(ty, scope)
-            && let Ok(coerced) = self.coerce_lazy(value.clone(), ty, scope, depth)
+            && let Ok(coerced) =
+                self.coerce_lazy_at(value.clone(), ty, scope, depth, prop.at.location())
         {
             self.last_coerced = Some((coerced.clone(), ty as *const _ as usize));
             return Ok(Some(coerced));
@@ -172,7 +188,7 @@ impl Evaluator {
                 && let Expr::Ident(name) = expr
                 && let Some(message) = self.other_module_error(name, scope)
             {
-                return Err(Error::Eval(message));
+                return Err(Error::eval(message));
             }
             apply_mapping_type_annotation(&mut value, prop.type_ann.as_ref(), scope);
             // The members of a declared `Listing` or `Mapping` are checked as
@@ -182,7 +198,8 @@ impl Evaluator {
                 && !super::failed::is_empty_collection(&value)
                 && super::failed::type_holds_lazy(ty)
                 && type_is_runtime_checkable(ty, scope)
-                && let Ok(coerced) = self.coerce_lazy(value.clone(), ty, scope, depth)
+                && let Ok(coerced) =
+                    self.coerce_lazy_at(value.clone(), ty, scope, depth, prop.at.location())
             {
                 self.last_coerced = Some((coerced.clone(), ty as *const _ as usize));
                 value = coerced;
@@ -302,13 +319,13 @@ impl Evaluator {
                 let state = recorded.unwrap_or_else(|| self.union_amend_state(ty, scope));
                 match state {
                     UnionAmendState::NoDefault if amendment_base.is_none() => {
-                        return Err(Error::Eval(format!(
+                        return Err(Error::eval(format!(
                             "Tried to read property `{}` but its value is undefined.",
                             prop.name
                         )));
                     }
                     UnionAmendState::NullDefault(union) if empty => {
-                        return Err(Error::Eval(format!(
+                        return Err(Error::eval(format!(
                             "Expected value of type `{union}`, but got type `Dynamic`."
                         )));
                     }
@@ -329,7 +346,7 @@ impl Evaluator {
                 } else {
                     "Set"
                 };
-                return Err(Error::Eval(format!(
+                return Err(Error::eval(format!(
                     "Cannot instantiate, or amend an instance of, external class `{class}`."
                 )));
             }
@@ -518,7 +535,7 @@ impl Evaluator {
         }
         if let Some(ty) = &prop.type_ann {
             if let Some(message) = type_default_error(ty, scope) {
-                return Err(Error::Eval(message));
+                return Err(Error::eval(message));
             }
             // An abstract class, say, has no default for a property to hold,
             // though a body may still amend what it declares.
@@ -568,7 +585,7 @@ impl Evaluator {
                 && default.is_none()
                 && matches!(ty, crate::parser::TypeExpr::Union(variants) if !variants.iter().any(is_default_type))
             {
-                return Err(Error::Eval(format!(
+                return Err(Error::eval(format!(
                     "union property '{}' has no selected default",
                     prop.name
                 )));
@@ -755,7 +772,7 @@ impl Evaluator {
         // A property may depend on one of those locals. This is deliberately
         // narrower than a general object retry: only value properties that
         // failed while a local was pending are revisited.
-        let failed_properties: Vec<(usize, String)> = Vec::new();
+        let failed_properties: Vec<(usize, EvalError)> = Vec::new();
         // Generators and other output entries can also read one of those
         // deferred properties. Keep the whole entry for the same retry phase
         // instead of treating the temporary poison as its final error.
@@ -886,7 +903,8 @@ impl Evaluator {
                     st.shadow = pending.peek().is_some().then(|| {
                         let mut poisoned = (*st.child_scope.poisoned).clone();
                         for name in pending {
-                            poisoned.insert(name.clone(), format!("undefined variable: {name}"));
+                            poisoned
+                                .insert(name.clone(), format!("undefined variable: {name}").into());
                         }
                         Arc::new(poisoned)
                     });
@@ -1124,7 +1142,7 @@ impl Evaluator {
                     .iter()
                     .filter(|name| !st.bound_members.contains(*name))
                 {
-                    active_scope.poison(name.clone(), format!("undefined variable: {name}"));
+                    active_scope.poison(name.clone(), format!("undefined variable: {name}").into());
                 }
             }
             match entry {
@@ -1155,7 +1173,7 @@ impl Evaluator {
                             })
                     } else {
                         match const_message {
-                            Some(message) => Err(Error::Eval(message)),
+                            Some(message) => Err(Error::eval(message)),
                             None => {
                                 let mixin = prop
                                     .type_ann
@@ -1301,9 +1319,10 @@ impl Evaluator {
                 };
                 if let Some(message) = const_local_reads_non_const(prop, &st.non_const_members) {
                     if cx.binds_declared(&prop.name) {
-                        st.child_scope.declare_poisoned(prop.name.clone(), message);
+                        st.child_scope
+                            .declare_poisoned(prop.name.clone(), message.into());
                     } else {
-                        st.child_scope.poison(prop.name.clone(), message);
+                        st.child_scope.poison(prop.name.clone(), message.into());
                     }
                     st.failed_locals.swap_remove(retry_index);
                     continue;
@@ -1320,7 +1339,7 @@ impl Evaluator {
                     .iter()
                     .filter(|name| !st.bound_members.contains(*name))
                 {
-                    active_scope.poison(name.clone(), format!("undefined variable: {name}"));
+                    active_scope.poison(name.clone(), format!("undefined variable: {name}").into());
                 }
                 let result = self.eval_expr(expr, &active_scope, cx.depth);
                 drop(active_scope);
@@ -1450,6 +1469,18 @@ impl Evaluator {
         entry_index: usize,
         entry: &'a Entry,
     ) -> Result<()> {
+        self.eval_body_entry(cx, st, entry_index, entry)
+            .located(entry.location())
+    }
+
+    #[inline]
+    fn eval_body_entry<'a>(
+        &mut self,
+        cx: &BodyContext<'a, '_>,
+        st: &mut BodyState<'a>,
+        entry_index: usize,
+        entry: &'a Entry,
+    ) -> Result<()> {
         match entry {
             Entry::Property(prop) => {
                 self.eval_property_entry(cx, st, entry_index, prop)?;
@@ -1476,7 +1507,7 @@ impl Evaluator {
                         && let Some((_, member)) =
                             super::members::rendered_poisoned_members(source.as_deref()).next()
                     {
-                        return Err(Error::Eval(member.message.clone()));
+                        return Err(Error::eval(member.message.clone()));
                     }
                     self.raise_failed_spread(&val)?;
                 }
@@ -1486,7 +1517,7 @@ impl Evaluator {
                             && let Some(message) =
                                 immutable_copied_member_error(m.keys(), inherited)
                         {
-                            return Err(Error::Eval(message));
+                            return Err(Error::eval(message));
                         }
                         drop(active_scope);
                         check_spread_duplicates(cx, entry_index, &m)?;
@@ -1505,7 +1536,7 @@ impl Evaluator {
                                 })
                             })
                         {
-                            return Err(Error::Eval(format!(
+                            return Err(Error::eval(format!(
                                 "Cannot find property `{key}` in object of type `{class}`."
                             )));
                         }
@@ -1548,7 +1579,7 @@ impl Evaluator {
                     &active_scope.header_for(&fgen.collection),
                     cx.depth,
                 )?;
-                let items = collection_to_items(collection)?;
+                let items = collection_to_items(collection).located(fgen.at.location())?;
                 let resume = std::mem::take(&mut st.resume_from);
                 for (iteration, (k, v)) in items.into_iter().enumerate().skip(resume) {
                     // Where the loop stands if this iteration fails.
@@ -1761,7 +1792,7 @@ impl Evaluator {
                     .and_then(|members| members.failure(&prop.name))
             {
                 let message = message.to_string();
-                self.defer_class_member(cx, st, prop, message);
+                self.defer_class_member(cx, st, prop, message.into());
                 return Ok(());
             }
         }
@@ -1805,7 +1836,7 @@ impl Evaluator {
         // property is retried before the failed member is accepted.
         let evaluated = match evaluated {
             Ok(_) if retryable && self.unresolved_deferred != deferred_before => {
-                Err(Error::Eval(self.last_unresolved.clone()))
+                Err(Error::eval(self.last_unresolved.clone()))
             }
             other => other,
         };
@@ -2006,7 +2037,7 @@ impl Evaluator {
                     Some(Value::String(s)) => format!("{s:?}"),
                     Some(key) => value_to_display(key),
                 };
-                return Err(Error::Eval(format!(
+                return Err(Error::eval(format!(
                     "Duplicate definition of member `{key}`."
                 )));
             }
@@ -2044,7 +2075,7 @@ impl Evaluator {
             if matches!(existing, Value::List(_))
                 && let Some(name) = find_listing_body_property(body)
             {
-                return Err(Error::Eval(format!(
+                return Err(Error::eval(format!(
                     "cannot amend listing entry '{key_str}' with property '{name}': \
                          object of type Listing cannot have a property (other than default)"
                 )));
@@ -2074,7 +2105,7 @@ impl Evaluator {
         }
         // Amending an inherited entry that failed raises its error.
         let val = if let Some(Value::Failed(message)) = &inherited {
-            Err(Error::Eval(message.to_string()))
+            Err(Error::eval(message.clone()))
         } else if let Some(Value::Object(template_map, Some(src))) = &cx.default_template
             && let Expr::ObjectBody(body) = val_expr
         {
@@ -2168,7 +2199,7 @@ impl Evaluator {
         let defined = with_failed_names(m, source.as_deref());
         if let Some(inherited) = cx.inherited_source {
             if let Some(message) = immutable_copied_member_error(defined.keys(), inherited) {
-                return Err(Error::Eval(message));
+                return Err(Error::eval(message));
             }
             // A generator's properties are the amended instance's own, so a
             // closed class refuses one it does not declare.
@@ -2275,7 +2306,7 @@ impl Evaluator {
                     if !self.defer_unresolved_names
                         && self.unresolved_deferred != deferred_before =>
                 {
-                    Err(Error::Eval(self.last_unresolved.clone()))
+                    Err(Error::eval(self.last_unresolved.clone()))
                 }
                 other => other,
             };
@@ -2343,7 +2374,7 @@ impl Evaluator {
                         // An instance's member that read it keeps the error.
                         if !template && let Entry::Property(prop) = &cx.entries[entry_index] {
                             let message = undefined_property_message(&sibling);
-                            self.defer_class_member(cx, st, prop, message);
+                            self.defer_class_member(cx, st, prop, message.into());
                         }
                     }
                 }
@@ -2362,7 +2393,7 @@ impl Evaluator {
                 if st.failed_properties.is_empty() {
                     break;
                 }
-                return Err(Error::Eval(st.failed_properties[0].1.clone()));
+                return Err(Error::eval(st.failed_properties[0].1.clone()));
             }
         }
         Ok(())
@@ -2408,8 +2439,8 @@ impl Evaluator {
                         .is_some_and(|ty| type_lacks_default(ty, &st.child_scope))
             })
             .map(|prop| {
-                let message = undefined_property_message(&prop.name);
-                ((*prop.name).into(), Value::String(message.into()))
+                let message = undefined_property(prop);
+                ((*prop.name).into(), Value::Failed(message))
             })
             .collect();
         // Only a body that names `this` can read through it, and keeping the
@@ -2467,7 +2498,7 @@ impl Evaluator {
         cx: &BodyContext,
         st: &mut BodyState,
         prop: &Property,
-        message: String,
+        message: EvalError,
     ) {
         if cx.binds_declared(&prop.name) {
             st.child_scope
@@ -2565,7 +2596,7 @@ impl Evaluator {
                     st.retries_done = true;
                     continue;
                 }
-                return Err(Error::Eval(failed_entries[0].message.clone()));
+                return Err(Error::eval(failed_entries[0].message.clone()));
             }
         }
         Ok(())
@@ -2793,7 +2824,7 @@ struct BodyState<'a> {
     /// this body not yet bound.
     failed_locals: Vec<usize>,
     /// Value properties that failed while a local was pending.
-    failed_properties: Vec<(usize, String)>,
+    failed_properties: Vec<(usize, EvalError)>,
     /// Members that failed to evaluate, with their errors. They stay out of
     /// the object and raise them when read or rendered.
     deferred_members: IndexMap<Name, PoisonedMember>,
@@ -2815,7 +2846,7 @@ struct BodyState<'a> {
     /// The poisoned names an element, spread or generator evaluates with: its
     /// own scope's, and the members of the body not bound yet, which shadow
     /// the enclosing bindings of the same name.
-    shadow: Option<Arc<FxIndexMap<Name, String>>>,
+    shadow: Option<Arc<FxIndexMap<Name, EvalError>>>,
     /// The iteration of the `for` generator that is evaluating, set as each
     /// begins, so one that fails can be resumed there.
     failed_iteration: usize,
@@ -3226,12 +3257,12 @@ pub(super) fn check_member_kinds(
     } else {
         entries.iter().any(is_elem)
     } {
-        return Err(Error::Eval(format!(
+        return Err(Error::eval(format!(
             "Object of type `{type_display}` cannot have an element."
         )));
     }
     if typed && body_has(entries, &|entry| matches!(entry, Entry::DynProperty(..))) {
-        return Err(Error::Eval(format!(
+        return Err(Error::eval(format!(
             "Object of type `{entry_display}` cannot have an entry."
         )));
     }
@@ -3267,7 +3298,7 @@ pub(super) struct ReceiverMembers<'a> {
 impl ReceiverMembers<'_> {
     /// The failure of `name`, when it is a member that failed rather than one
     /// holding a value.
-    fn failure(&self, name: &str) -> Option<&str> {
+    fn failure(&self, name: &str) -> Option<&EvalError> {
         if self.own.contains_key(name) {
             return None;
         }
@@ -3284,10 +3315,7 @@ impl ReceiverMembers<'_> {
         failures.retain(|name, _| !self.own.contains_key(name));
         for (name, member) in self.failed {
             if !self.own.contains_key(&**name) {
-                failures.insert(
-                    Arc::from(&**name),
-                    Value::String(member.message.as_str().into()),
-                );
+                failures.insert(Arc::from(&**name), Value::Failed(member.message.clone()));
             }
         }
         failures
@@ -3308,7 +3336,7 @@ fn entry_is_member(entry: &Entry) -> bool {
 }
 
 /// `scope` with the poisoned names an entry evaluates with, if it has any.
-fn shadowed(mut scope: Scope, shadow: &Option<Arc<FxIndexMap<Name, String>>>) -> Scope {
+fn shadowed(mut scope: Scope, shadow: &Option<Arc<FxIndexMap<Name, EvalError>>>) -> Scope {
     if let Some(poisoned) = shadow {
         scope.poisoned = Arc::clone(poisoned);
     }
@@ -3344,9 +3372,9 @@ fn check_spread_duplicates(
         return Err(Error::Eval(if index < spread_index {
             format!(
                 "Cannot spread object because the enclosing object already has a declaration of {what} `{shown}`."
-            )
+            ).into()
         } else {
-            format!("Duplicate definition of member `{shown}`.")
+            format!("Duplicate definition of member `{shown}`.").into()
         }));
     }
     Ok(())
@@ -3370,7 +3398,7 @@ fn check_generated_duplicates(
             && generated.contains_key(&*prop.name)
             && entry_layer(cx.entry_scopes, index) == layer
         {
-            return Err(Error::Eval(format!(
+            return Err(Error::eval(format!(
                 "Duplicate definition of member `{}`.",
                 prop.name
             )));
@@ -3406,7 +3434,7 @@ fn poison_stale_members(
                     && reads.contains(name)
                     && body_has(cx.entries, &defined)
                 {
-                    active_scope.poison(name.clone(), format!("undefined variable: {name}"));
+                    active_scope.poison(name.clone(), format!("undefined variable: {name}").into());
                 }
             }
         }
@@ -3429,7 +3457,7 @@ fn poison_stale_members(
     }
     for name in &cx.stale_members {
         if *name != prop.name && !st.bound_members.contains(name) && expr_mentions(value, name) {
-            active_scope.poison(name.clone(), format!("undefined variable: {name}"));
+            active_scope.poison(name.clone(), format!("undefined variable: {name}").into());
         }
     }
 }
@@ -3457,7 +3485,7 @@ fn poison_pending_reads(
     }
     for name in &cx.pending_members {
         if *name != prop.name && !st.bound_members.contains(name) && refs.contains(name) {
-            active_scope.poison(name.clone(), format!("undefined variable: {name}"));
+            active_scope.poison(name.clone(), format!("undefined variable: {name}").into());
         }
     }
 }
@@ -3568,7 +3596,7 @@ fn drop_hidden_generated_members(map: &mut ObjectMap, generated: &ObjectMap, bas
 /// elements and members belong.
 struct FailedEntry {
     index: usize,
-    message: String,
+    message: EvalError,
     element: usize,
     member: usize,
     done: bool,

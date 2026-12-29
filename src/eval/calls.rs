@@ -30,7 +30,10 @@ impl Evaluator {
         } else {
             "this"
         };
-        let call = Expr::Field(Box::new(Expr::Ident(receiver.into())), "getClass".into());
+        let call = Expr::Field(
+            ExprBox::new(Expr::Ident(receiver.into())),
+            "getClass".into(),
+        );
         self.eval_call(&call, &[], scope, depth)
     }
 
@@ -94,7 +97,7 @@ impl Evaluator {
             let step = match self.eval_expr(step_expr, scope, depth + 1)? {
                 Value::Int(n) => n,
                 other => {
-                    return Err(Error::Eval(format!(
+                    return Err(Error::eval(format!(
                         "IntSeq.step() expects an Int, got {}",
                         value_type_name(&other)
                     )));
@@ -239,7 +242,7 @@ impl Evaluator {
         if let Expr::Ident(name) = func_expr {
             let key = crate::parser::method_key(name);
             if scope.get(&key).is_some() {
-                return self.eval_call(&Expr::Ident(key), args, scope, depth);
+                return self.eval_call(&Expr::Ident(key.into()), args, scope, depth);
             }
         }
 
@@ -396,14 +399,14 @@ impl Evaluator {
                 evaled_args.push(self.eval_expr(a, scope, depth + 1)?);
             }
             if params.len() != evaled_args.len() {
-                return Err(Error::Eval(format!(
+                return Err(Error::eval(format!(
                     "Expected {} function arguments but got {}.",
                     params.len(),
                     evaled_args.len()
                 )));
             }
             if let Some(message) = self.lambda_guard_error(&captured) {
-                return Err(Error::Eval(message.to_string()));
+                return Err(Error::eval(message.to_string()));
             }
             for (param, arg) in params.iter().zip(evaled_args) {
                 call_scope.declare(param, arg);
@@ -453,14 +456,14 @@ impl Evaluator {
                 map.get(crate::parser::method_key(method).as_str())
         {
             if params.len() != evaled_args.len() {
-                return Err(Error::Eval(format!(
+                return Err(Error::eval(format!(
                     "Expected {} function arguments but got {}.",
                     params.len(),
                     evaled_args.len()
                 )));
             }
             if let Some(message) = self.lambda_guard_error(captured) {
-                return Err(Error::Eval(message.to_string()));
+                return Err(Error::eval(message.to_string()));
             }
             let mut call_scope = Scope::for_call(captured);
             // Layer in all instance properties, including lambdas, so local
@@ -514,7 +517,7 @@ impl Evaluator {
             if let Some(message) = poisoned_member_error(source.as_deref(), name) {
                 return match method {
                     "hasProperty" => Ok(Some(Value::Bool(true))),
-                    _ => Err(Error::Eval(message)),
+                    _ => Err(Error::eval(message)),
                 };
             }
             let found = map.get(&**name).cloned().or_else(hidden);
@@ -527,7 +530,7 @@ impl Evaluator {
                         .as_ref()
                         .and_then(|s| s.type_name.as_deref())
                         .unwrap_or("Dynamic");
-                    Err(Error::Eval(format!(
+                    Err(Error::eval(format!(
                         "Cannot find property `{name}` in object of type `{class}`."
                     )))
                 }
@@ -609,11 +612,11 @@ impl Evaluator {
             (Value::String(s), "toInt") => s
                 .parse::<i64>()
                 .map(|n| Some(Value::Int(n)))
-                .map_err(|_| Error::Eval(format!("cannot convert '{s}' to Int"))),
+                .map_err(|_| Error::eval(format!("cannot convert '{s}' to Int"))),
             (Value::String(s), "toBoolean") => match s.to_ascii_lowercase().as_str() {
                 "true" => Ok(Some(Value::Bool(true))),
                 "false" => Ok(Some(Value::Bool(false))),
-                _ => Err(Error::Eval(format!("cannot convert '{s}' to Boolean"))),
+                _ => Err(Error::eval(format!("cannot convert '{s}' to Boolean"))),
             },
 
             // List methods
@@ -760,7 +763,7 @@ impl Evaluator {
                 if items.kind() == ListKind::Listing && args.len() == 1 =>
             {
                 let Value::Int(index) = &args[0] else {
-                    return Err(Error::Eval(format!(
+                    return Err(Error::eval(format!(
                         "Expected value of type `Int`, but got type `{}`.",
                         value_type_name(&args[0])
                     )));
@@ -801,7 +804,7 @@ impl Evaluator {
                 }
                 let Some(default) = self.find_default_template(&source.entries, &scope, depth)?
                 else {
-                    return Err(Error::Eval(format!(
+                    return Err(Error::eval(format!(
                         "Tried to read missing entry with key `{}` of `Mapping`, which has no default.",
                         value_to_display(&args[0])
                     )));
@@ -818,7 +821,7 @@ impl Evaluator {
             (Value::Object(map, source), "toMap") => {
                 // A `Map` holds every member, so converting reads them all.
                 if let Some(member) = rendered_poisoned_members(source.as_deref()).next() {
-                    return Err(Error::Eval(member.1.message.clone()));
+                    return Err(Error::eval(member.1.message.clone()));
                 }
                 Ok(Some(Value::Object(
                     reference_safe_members(map, source.as_deref()),
@@ -845,7 +848,7 @@ impl Evaluator {
             (Value::Object(map, None), name @ ("every" | "any")) => {
                 let lambda = args
                     .first()
-                    .ok_or_else(|| Error::Eval(format!("{name} requires a function")))?;
+                    .ok_or_else(|| Error::eval(format!("{name} requires a function")))?;
                 let wanted = name == "any";
                 for (k, v) in without_methods(map.clone()).iter() {
                     let key = self.entry_key_value(k);
@@ -885,7 +888,7 @@ impl Evaluator {
                 if let Some(message) = poisoned_member_error(Some(source.as_ref()), wanted) {
                     return match name {
                         "hasProperty" => Ok(Some(Value::Bool(true))),
-                        _ => Err(Error::Eval(message)),
+                        _ => Err(Error::eval(message)),
                     };
                 }
                 let evaluated = source.evaluated_properties.iter().any(|p| &**p == wanted);
@@ -905,7 +908,7 @@ impl Evaluator {
                     _ => found.ok_or_else(|| {
                         let class =
                             super::types::object_class_name(Some(source), Some(&self.module_names));
-                        Error::Eval(format!(
+                        Error::eval(format!(
                             "Cannot find property `{wanted}` in object of type `{class}`."
                         ))
                     })?,
@@ -960,14 +963,14 @@ impl Evaluator {
             // Lambda.apply()
             (Value::Lambda(params, body, captured), "apply") => {
                 if params.len() != args.len() {
-                    return Err(Error::Eval(format!(
+                    return Err(Error::eval(format!(
                         "Expected {} function arguments but got {}.",
                         params.len(),
                         args.len()
                     )));
                 }
                 if let Some(message) = self.lambda_guard_error(captured) {
-                    return Err(Error::Eval(message.to_string()));
+                    return Err(Error::eval(message.to_string()));
                 }
                 let mut call_scope = Scope::for_call(captured);
                 for (param, arg) in params.iter().zip(args.iter()) {
@@ -1011,14 +1014,14 @@ impl Evaluator {
             return Err(Error::Eval("expected a function".into()));
         };
         if params.len() != args.len() {
-            return Err(Error::Eval(format!(
+            return Err(Error::eval(format!(
                 "Expected {} function arguments but got {}.",
                 params.len(),
                 args.len()
             )));
         }
         if let Some(message) = self.lambda_guard_error(captured) {
-            return Err(Error::Eval(message.to_string()));
+            return Err(Error::eval(message.to_string()));
         }
         let mut call_scope = Scope::for_call(captured);
         if let Some(Value::Object(this_map, _)) = caller.get("this") {
@@ -1098,7 +1101,7 @@ impl Evaluator {
                         let Some(Value::String(module)) = scope.get(SUPER_MODULE_NAME) else {
                             return Ok(None);
                         };
-                        return Err(Error::Eval(format!(
+                        return Err(Error::eval(format!(
                             "Cannot find method `{}` in module `{module}`.",
                             crate::parser::method_name(method)
                         )));
@@ -1131,14 +1134,14 @@ impl Evaluator {
             return Err(Error::Eval("expected a function".into()));
         };
         if params.len() != args.len() {
-            return Err(Error::Eval(format!(
+            return Err(Error::eval(format!(
                 "Expected {} function arguments but got {}.",
                 params.len(),
                 args.len()
             )));
         }
         if let Some(message) = self.lambda_guard_error(captured) {
-            return Err(Error::Eval(message.to_string()));
+            return Err(Error::eval(message.to_string()));
         }
         let mut call_scope = Scope::for_call(captured);
         if let Some(this @ Value::Object(this_map, _)) = caller.get("this") {
@@ -1171,19 +1174,19 @@ impl Evaluator {
         depth: usize,
     ) -> Result<Value> {
         let [arg] = args else {
-            return Err(Error::Eval(format!(
+            return Err(Error::eval(format!(
                 "Expected 1 function arguments but got {}.",
                 args.len()
             )));
         };
         let Value::List(items) = arg else {
-            return Err(Error::Eval(format!(
+            return Err(Error::eval(format!(
                 "Expected value of type `List`, but got type `{}`.",
                 pkl_class_name(arg)
             )));
         };
         if items.kind() != ListKind::List {
-            return Err(Error::Eval(format!(
+            return Err(Error::eval(format!(
                 "Expected value of type `List`, but got type `{}`.",
                 pkl_class_name(arg)
             )));
@@ -1199,14 +1202,14 @@ impl Evaluator {
     ) -> Result<Value> {
         if let Value::Lambda(params, body, captured) = lambda {
             if params.len() != args.len() {
-                return Err(Error::Eval(format!(
+                return Err(Error::eval(format!(
                     "Expected {} function arguments but got {}.",
                     params.len(),
                     args.len()
                 )));
             }
             if let Some(message) = self.lambda_guard_error(captured) {
-                return Err(Error::Eval(message.to_string()));
+                return Err(Error::eval(message.to_string()));
             }
             let mut scope = Scope::for_call(captured);
             for (param, arg) in params.iter().zip(args.iter()) {
@@ -1247,11 +1250,11 @@ pub(super) fn module_method_reference(name: &str, params: &[String]) -> Value {
 pub(super) fn builtin_function(builtin: &str, params: &[&str]) -> Value {
     let args = params
         .iter()
-        .map(|param| Expr::Ident(param.to_string()))
+        .map(|param| Expr::Ident(param.to_string().into()))
         .collect();
     Value::Lambda(
         params.iter().map(|param| param.to_string()).collect(),
-        Arc::new(Expr::Call(Box::new(Expr::Ident(builtin.into())), args)),
+        Arc::new(Expr::Call(ExprBox::new(Expr::Ident(builtin.into())), args)),
         Arc::default(),
     )
 }
@@ -1287,9 +1290,9 @@ fn caught_error_text(error: Error) -> String {
         {
             message
                 .split_once("\n\n")
-                .map_or(message.clone(), |(first, _)| first.to_string())
+                .map_or(message.to_string(), |(first, _)| first.to_string())
         }
-        Error::Eval(message) => message,
+        Error::Eval(message) => message.to_string(),
         error => error.to_string(),
     };
     // pkl renders a caught error without its source frame, so the value
@@ -1356,11 +1359,11 @@ fn dynamic_elements_method(
         }
         "getProperty" => {
             let name = require_str_arg(args, 0, method)?;
-            Err(Error::Eval(format!(
+            Err(Error::eval(format!(
                 "Cannot find property `{name}` in object of type `Dynamic`."
             )))
         }
-        _ => Err(Error::Eval(format!(
+        _ => Err(Error::eval(format!(
             "Cannot find method `{method}` in class `Dynamic`."
         ))),
     }
@@ -1444,7 +1447,7 @@ impl Evaluator {
             Value::List(items) if matches!(items.kind(), ListKind::Dynamic | ListKind::Listing) => {
                 Ok(Value::Null)
             }
-            other => Err(Error::Eval(format!(
+            other => Err(Error::eval(format!(
                 "Expected value of type `Object | Function<Object>`, but got type `{}`.\nValue: {}",
                 pkl_class_name(&other),
                 render::display_value(&other)
@@ -1481,7 +1484,7 @@ impl Evaluator {
             scope.module_identity(receiver)
         };
         if let Some(identity) = module {
-            return Error::Eval(format!(
+            return Error::eval(format!(
                 "Cannot find method `{method}` in module `{}`.",
                 module_name_of(identity, &self.module_names)
             ));
@@ -1500,7 +1503,7 @@ impl Evaluator {
             Value::Object(_, None) if receiver == "this" => "Dynamic".to_string(),
             obj => pkl_class_name(obj),
         };
-        Error::Eval(format!("Cannot find method `{method}` in class `{class}`."))
+        Error::eval(format!("Cannot find method `{method}` in class `{class}`."))
     }
 }
 
@@ -1509,11 +1512,11 @@ impl Evaluator {
 #[cold]
 #[inline(never)]
 fn missing_bare_method_error(name: &str, scope: &Scope) -> Error {
-    Error::Eval(
+    Error::eval(
         scope
             .poison_of(&crate::parser::method_key(name))
             .cloned()
-            .unwrap_or_else(|| format!("Cannot find method `{name}`.")),
+            .unwrap_or_else(|| format!("Cannot find method `{name}`.").into()),
     )
 }
 
@@ -1521,7 +1524,7 @@ fn missing_bare_method_error(name: &str, scope: &Scope) -> Error {
 #[cold]
 #[inline(never)]
 fn class_method_error(method: &str) -> Error {
-    Error::Eval(format!("Cannot find method `{method}` in class `Class`."))
+    Error::eval(format!("Cannot find method `{method}` in class `Class`."))
 }
 
 /// Whether `method` is one a `Class` value does not have: a `Class` has the
@@ -1553,7 +1556,7 @@ impl Evaluator {
             match self.eval_expr(arg, scope, depth + 1)? {
                 value @ Value::Int(0..=255) => bytes.push(value),
                 Value::Int(n) => {
-                    return Err(Error::Eval(format!(
+                    return Err(Error::eval(format!(
                         "Type constraint `isBetween(0, 255)` violated.\nValue: {n}"
                     )));
                 }

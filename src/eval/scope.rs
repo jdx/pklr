@@ -137,7 +137,7 @@ pub(crate) struct Scope {
     pub(super) vars: Arc<FxIndexMap<Name, Value>>,
     pub(super) type_aliases: Arc<TypeAliasMap>,
     pub(super) module_identities: Arc<FxIndexMap<Name, String>>,
-    pub(super) poisoned: Arc<FxIndexMap<Name, String>>,
+    pub(super) poisoned: Arc<FxIndexMap<Name, EvalError>>,
     /// Names in `vars` or `poisoned` declared by an entry written in the body
     /// that owns this scope, as opposed to members an object inherits from its
     /// class or parent. Pkl resolves a name in lexically enclosing bodies
@@ -193,6 +193,7 @@ struct EmptyMaps {
     vars: Arc<ScopeMap>,
     type_aliases: Arc<TypeAliasMap>,
     strings: Arc<FxIndexMap<Name, String>>,
+    failures: Arc<FxIndexMap<Name, EvalError>>,
     declared: Arc<FxHashSet<Name>>,
     this_aliases: Arc<FxHashSet<Name>>,
 }
@@ -237,7 +238,7 @@ impl Default for Scope {
             vars: Arc::clone(&empty.vars),
             type_aliases: Arc::clone(&empty.type_aliases),
             module_identities: Arc::clone(&empty.strings),
-            poisoned: Arc::clone(&empty.strings),
+            poisoned: Arc::clone(&empty.failures),
             declared: Arc::clone(&empty.declared),
             this_aliases: Arc::clone(&empty.this_aliases),
             type_namespace: None,
@@ -592,7 +593,7 @@ impl Scope {
     }
 
     /// Poison a local declared in the body that owns this scope.
-    pub(super) fn declare_poisoned(&mut self, name: impl Into<Name>, message: String) {
+    pub(super) fn declare_poisoned(&mut self, name: impl Into<Name>, message: EvalError) {
         let name = name.into();
         if !self.declared.contains(&*name) {
             Arc::make_mut(&mut self.declared).insert(name.clone());
@@ -680,7 +681,7 @@ impl Scope {
     }
 
     /// Record (`Some`) or clear (`None`) the error of module member `name`.
-    pub(super) fn set_member_poison(&mut self, name: &str, message: Option<String>) {
+    pub(super) fn set_member_poison(&mut self, name: &str, message: Option<EvalError>) {
         let key = Self::member_poison_key(name);
         match message {
             Some(message) => self.poison(key, message),
@@ -692,20 +693,20 @@ impl Scope {
     }
 
     /// Poison `name`, dropping any value this level holds for it.
-    pub(super) fn fail(&mut self, name: Name, message: String) {
+    pub(super) fn fail(&mut self, name: Name, message: EvalError) {
         if self.vars.contains_key(&*name) {
             Arc::make_mut(&mut self.vars).shift_remove(&*name);
         }
         self.poison(name, message);
     }
 
-    pub(super) fn poison(&mut self, name: impl Into<Name>, message: String) {
+    pub(super) fn poison(&mut self, name: impl Into<Name>, message: EvalError) {
         Arc::make_mut(&mut self.poisoned).insert(name.into(), message);
     }
 
     /// The poisoned bindings of this scope and its enclosing ones: names
     /// declared by a body that have no value yet.
-    pub(super) fn poisoned_bindings(&self) -> Vec<(&Name, &String)> {
+    pub(super) fn poisoned_bindings(&self) -> Vec<(&Name, &EvalError)> {
         let mut found = Vec::new();
         let mut level = Some(self);
         while let Some(scope) = level {
@@ -715,7 +716,7 @@ impl Scope {
         found
     }
 
-    pub(super) fn poison_of(&self, name: &str) -> Option<&String> {
+    pub(super) fn poison_of(&self, name: &str) -> Option<&EvalError> {
         self.poisoned.get(name).or_else(|| {
             self.parent
                 .as_ref()
@@ -725,10 +726,10 @@ impl Scope {
 
     /// The failure this level records for `this.name`: of a member no body
     /// supplies, or of one that had failed when a lambda captured `this`.
-    fn recorded_this_failure(&self, name: &str) -> Option<&str> {
+    fn recorded_this_failure(&self, name: &str) -> Option<&EvalError> {
         match self.vars.get(THIS_FAILURES)? {
             Value::Object(failures, _) => match failures.get(name)? {
-                Value::String(message) => Some(message),
+                Value::Failed(message) => Some(message),
                 _ => None,
             },
             _ => None,
@@ -746,7 +747,7 @@ impl Scope {
     /// The error of member `name` of the object `this` names here: a failure
     /// recorded no further out than the body that binds `this`. A failed `local`
     /// is poisoned too, but is no member.
-    pub(super) fn this_failure(&self, name: &str) -> Option<&str> {
+    pub(super) fn this_failure(&self, name: &str) -> Option<&EvalError> {
         self.recorded_this_failure(name).or_else(|| {
             if self.vars.contains_key("this") {
                 None
@@ -757,12 +758,12 @@ impl Scope {
     }
 
     /// Record that reading member `name` of `this` raises `message`.
-    pub(super) fn record_this_failure(&mut self, name: &str, message: &str) {
+    pub(super) fn record_this_failure(&mut self, name: &str, message: &EvalError) {
         let mut failures = match self.vars.get(THIS_FAILURES) {
             Some(Value::Object(failures, _)) => (**failures).clone(),
             _ => ObjectMap::default(),
         };
-        failures.insert(name.into(), Value::String(message.into()));
+        failures.insert(name.into(), Value::Failed(message.clone()));
         self.set_this_failures(failures);
     }
 
@@ -884,7 +885,7 @@ impl Scope {
 
     /// The poisoned names of this scope and its parents that no nearer
     /// binding replaces.
-    pub(super) fn flatten_poisoned(&self) -> Vec<(Name, String)> {
+    pub(super) fn flatten_poisoned(&self) -> Vec<(Name, EvalError)> {
         let mut poisoned = match &self.parent {
             Some(parent) => parent.flatten_poisoned(),
             None => Vec::new(),
@@ -1163,7 +1164,7 @@ pub(super) fn missing_member_error(
     obj_expr: &Expr,
     name: &str,
     scope: &Scope,
-) -> Option<String> {
+) -> Option<EvalError> {
     if let Some(member) = source
         .as_ref()
         .and_then(|source| source.poisoned_members.as_ref()?.get(name))
@@ -1182,7 +1183,7 @@ pub(super) fn missing_member_error(
 /// binding itself, or a member of a module object that failed to evaluate
 /// (`dep.C` where `dep`'s class `C` could not be built). `None` when the name
 /// resolves or is simply absent.
-pub(super) fn poisoned_member(scope: &Scope, name: &str) -> Option<String> {
+pub(super) fn poisoned_member(scope: &Scope, name: &str) -> Option<EvalError> {
     let mut parts = name.split('.');
     let root = parts.next()?;
     let Some(mut value) = scope.get(root) else {

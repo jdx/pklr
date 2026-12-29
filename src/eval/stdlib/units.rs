@@ -12,7 +12,7 @@ fn unit_mismatch<'a>(symbols: impl Iterator<Item = &'a str>, actual: &Value) -> 
         .collect::<Vec<_>>()
         .join("|");
     match actual {
-        Value::String(_) => Error::Eval(format!(
+        Value::String(_) => Error::eval(format!(
             "Expected value of type `{expected}`, but got `{}`.",
             render_value(actual)
         )),
@@ -51,7 +51,7 @@ fn number_value(value: f64) -> Value {
 fn iso_string(duration: &Duration) -> Result<String> {
     let total_seconds = duration.value * (duration.unit.nanos() / 1e9);
     if !total_seconds.is_finite() {
-        return Err(Error::Eval(format!(
+        return Err(Error::eval(format!(
             "Cannot convert duration `{}` to ISO 8601 duration.",
             render_value(&Value::Duration(*duration))
         )));

@@ -765,7 +765,7 @@ impl Evaluator {
                 let width = a.int(0)?;
                 let fill = a.string(1)?;
                 if fill.chars().count() != 1 {
-                    return Err(Error::Eval(format!(
+                    return Err(Error::eval(format!(
                         "Type constraint `length == 1` violated.\nValue: {}",
                         render_value(a.value(1)?)
                     )));
@@ -777,7 +777,7 @@ impl Evaluator {
                     // pkl builds the result in a buffer of `width` UTF-16
                     // code units, which must fit in an Int32.
                     if width > i64::from(i32::MAX) {
-                        return Err(Error::Eval(format!(
+                        return Err(Error::eval(format!(
                             "Int value `{}` is too large (only Int32 supported here).",
                             super::render::group_digits(width)
                         )));

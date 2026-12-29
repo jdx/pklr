@@ -127,6 +127,7 @@ impl Evaluator {
             import_cache: HashMap::default(),
             imports_in_flight: HashSet::default(),
             type_violation: None,
+            checked_at: Default::default(),
             constraint_nesting: 0,
             deferred_const: HashMap::default(),
             leaked_this: None,

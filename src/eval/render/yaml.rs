@@ -59,7 +59,7 @@ impl<'a> Yaml<'a> {
 
     fn visit_stream(&mut self, value: &Value) -> Result<()> {
         let Value::List(items) = value else {
-            return Err(Error::Eval(format!(
+            return Err(Error::eval(format!(
                 "The top-level value of a YAML stream must have type `Listing`, `List`, or `Set`, but got type `{}`.",
                 kind_of(value).pkl_class(value)
             )));
@@ -624,7 +624,7 @@ impl<'a> StringRenderer<'a> for Yaml<'a> {
                 self.out.push_str(&text);
             }
             _ => {
-                return Err(Error::Eval(format!(
+                return Err(Error::eval(format!(
                     "Cannot render object with non-scalar key as YAML.\nKey   : {}",
                     super::display_value(key)
                 )));

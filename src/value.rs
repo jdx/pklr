@@ -333,7 +333,7 @@ pub(crate) struct CapturedScope {
     pub type_namespace: Option<String>,
     /// Bindings that failed to evaluate, with their errors: a read of one
     /// reports its error instead of finding no such property.
-    pub poisoned: Vec<(Arc<str>, String)>,
+    pub poisoned: Vec<(Arc<str>, crate::error::EvalError)>,
 }
 
 /// Captures the original AST entries and scope for an object, enabling
@@ -456,7 +456,7 @@ impl ObjectKind {
 /// [`ObjectSource::poisoned_members`]).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PoisonedMember {
-    pub(crate) message: String,
+    pub(crate) message: crate::error::EvalError,
     /// Whether the member is a property that rendering the module outputs.
     pub(crate) rendered: bool,
 }
@@ -791,7 +791,7 @@ pub enum Value {
     /// members only when they are read, so the error is kept in their place
     /// and raised by the read, or by anything that reads every member. Never
     /// the result of an expression.
-    Failed(Arc<str>),
+    Failed(crate::error::EvalError),
 }
 
 /// The unit of a [`Duration`], smallest first.
@@ -1365,16 +1365,16 @@ impl Value {
     fn json_render_error(&self) -> crate::Error {
         // A member that failed raises its own error when it is rendered.
         if let Value::Failed(message) = self {
-            return crate::Error::Eval(message.to_string());
+            return crate::Error::eval(message.to_string());
         }
         if self.has_elements_and_members() {
-            return crate::Error::Eval(format!(
+            return crate::Error::eval(format!(
                 "Cannot render object with both elements and properties/entries as JSON.\nObject: {}",
                 crate::eval::stdlib::render_value(self)
             ));
         }
         if let Value::Float(f) = self {
-            return crate::Error::Eval(format!(
+            return crate::Error::eval(format!(
                 "Cannot render value `{}` as JSON.",
                 if f.is_nan() {
                     "NaN"
@@ -1396,7 +1396,7 @@ impl Value {
             }
             _ => self.type_name(),
         };
-        crate::Error::Eval(format!(
+        crate::Error::eval(format!(
             "Cannot render value of type `{type_name}` as JSON.\nValue: {}",
             crate::eval::stdlib::render_value(self)
         ))
@@ -1820,7 +1820,7 @@ mod same_data_tests {
                             (
                                 Arc::from(*name),
                                 PoisonedMember {
-                                    message: message.to_string(),
+                                    message: message.to_string().into(),
                                     rendered: false,
                                 },
                             )

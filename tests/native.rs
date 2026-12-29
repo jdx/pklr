@@ -21,7 +21,7 @@ fn not_found(path: &Path) -> pklr::Error {
 impl EvalCapabilities for MemoryCacheCapabilities {
     fn read_to_string(&mut self, path: &Path) -> pklr::Result<String> {
         let bytes = self.read_bytes(path)?;
-        String::from_utf8(bytes).map_err(|error| pklr::Error::Eval(error.to_string()))
+        String::from_utf8(bytes).map_err(|error| pklr::Error::eval(error.to_string()))
     }
 
     fn path_exists(&mut self, path: &Path) -> pklr::Result<bool> {

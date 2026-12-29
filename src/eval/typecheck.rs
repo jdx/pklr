@@ -414,7 +414,7 @@ impl Evaluator {
         }
         if super::failed::type_holds_lazy(ty)
             && self
-                .coerce_lazy(value.clone(), ty, scope, depth + 1)
+                .coerce_lazy_at(value.clone(), ty, scope, depth + 1, prop.at.location())
                 .is_ok()
         {
             return Ok(());
@@ -422,12 +422,9 @@ impl Evaluator {
         if self.eval_type_check(value, ty, scope, depth + 1)? {
             return Ok(());
         }
-        Err(Error::Eval(self.type_mismatch_message(
-            ty,
-            value,
-            Some(&prop.name),
-            scope,
-        )))
+        let mut mismatch = self.type_mismatch_message(ty, value, Some(&prop.name), scope);
+        mismatch.locate(prop.at.location());
+        Err(Error::Eval(mismatch))
     }
 
     /// The error for the first name in `ty` that `is` and `as` cannot resolve.
@@ -651,7 +648,7 @@ impl Evaluator {
         val: &Value,
         scope: &Scope,
         _depth: usize,
-    ) -> String {
+    ) -> EvalError {
         self.type_mismatch_message(ty, val, None, scope)
     }
 
@@ -663,7 +660,7 @@ impl Evaluator {
         ty: &crate::parser::TypeExpr,
         val: &Value,
         scope: &Scope,
-    ) -> Option<String> {
+    ) -> Option<EvalError> {
         use crate::parser::TypeExpr;
         let (name, args) = match ty {
             TypeExpr::Nullable(inner) if !is_null_value(val) => {
@@ -757,41 +754,47 @@ impl Evaluator {
         val: &Value,
         property: Option<&str>,
         scope: &Scope,
-    ) -> String {
+    ) -> EvalError {
         // pkl shows the source line of the property after the message, which
         // `catch` does not report.
         let location = property
             .map(|name| format!("{PROPERTY_CONTEXT}{name}'"))
             .unwrap_or_default();
-        if let Some((text, violating)) = self.type_violation.take() {
-            return format!(
+        if let Some(TypeViolation { text, at, value }) = self.type_violation.take() {
+            let mut error = EvalError::new(format!(
                 "Type constraint `{text}` violated.\nValue: {}{location}",
-                violating_value_display(&violating, &text)
-            );
+                violating_value_display(&value, &text)
+            ));
+            error.locate(at.location());
+            return error;
         }
         if let Some(message) = self.element_mismatch(ty, val, scope) {
-            return format!("{message}{location}");
+            return message.with_message(format!("{message}{location}"));
         }
         let expected = top_level_error_type(ty, scope);
         if is_null_value(val) && !matches!(ty, crate::parser::TypeExpr::Union(_)) {
-            return format!("Expected value of type `{expected}`, but got `null`.{location}");
+            return format!("Expected value of type `{expected}`, but got `null`.{location}")
+                .into();
         }
         if is_null_value(val) {
             return format!(
                 "Expected value of type `{expected}`, but got `null`.\nValue: null{location}"
-            );
+            )
+            .into();
         }
         if let Some(class) = union_class_match(ty, val) {
             return format!(
                 "Expected value of type `{expected}`, but got a different `{class}`.\nValue: {}{location}",
                 super::failed::display_forced(val)
-            );
+            )
+            .into();
         }
         format!(
             "Expected value of type `{expected}`, but got type `{}`.\nValue: {}{location}",
             pkl_class_name(val),
             display_value(val)
         )
+        .into()
     }
 
     /// Resolve aliases with a guard: malformed or recursively-expanded
@@ -809,7 +812,7 @@ impl Evaluator {
         // An alias is told apart from one of the same name in another module.
         let key = alias_key(scope, name);
         if resolving.contains(&key) {
-            return Err(Error::Eval(format!("type alias '{name}' refers to itself")));
+            return Err(Error::eval(format!("type alias '{name}' refers to itself")));
         }
         let open = resolving.len();
         resolving.push(key);
@@ -830,7 +833,7 @@ impl Evaluator {
             let next_key = alias_key(next_scope.as_ref().unwrap_or(current), next);
             if resolving.contains(&next_key) {
                 resolving.truncate(open);
-                return Err(Error::Eval(format!("type alias '{next}' refers to itself")));
+                return Err(Error::eval(format!("type alias '{next}' refers to itself")));
             }
             resolving.push(next_key);
             target = next_target;
@@ -856,7 +859,7 @@ impl Evaluator {
         resolving: &mut Vec<String>,
     ) -> Result<bool> {
         if let Value::Failed(message) = val {
-            return Err(Error::Eval(message.to_string()));
+            return Err(Error::eval(message.clone()));
         }
         if is_uninferred_object(val) && type_names_user_class(ty, scope, 0) {
             return Ok(true);
@@ -900,7 +903,7 @@ impl Evaluator {
         // `A` is not this one.
         let key = format!("{identity}|{member}");
         if resolving.contains(&key) {
-            return Err(Error::Eval(format!("type alias '{name}' refers to itself")));
+            return Err(Error::eval(format!("type alias '{name}' refers to itself")));
         }
         let mut inner: Vec<String> = resolving
             .iter()
@@ -1106,7 +1109,7 @@ impl Evaluator {
                 }
                 // Each constraint is checked on its own, so that the error
                 // names the one that is violated.
-                for (constraint, text) in split_constraints(constraint) {
+                for (constraint, source) in split_constraints(constraint) {
                     let receiver_constraint =
                         with_constraint_receiver(constraint, &constraint_scope);
                     let constraint = receiver_constraint.as_ref().unwrap_or(constraint);
@@ -1129,7 +1132,7 @@ impl Evaluator {
                         // not a leak) leaves the ordinary failure.
                         if matches!(retry, Ok(Value::Bool(false))) {
                             let shown = self.leaked_this.take().unwrap_or(leaked.clone());
-                            self.type_violation = text.map(|text| (text.to_string(), shown));
+                            self.type_violation = source.map(|source| source.violated_by(shown));
                             self.leaked_this = outer_leak;
                             return Ok(false);
                         }
@@ -1162,14 +1165,14 @@ impl Evaluator {
                         expected = "`Boolean`";
                     }
                     if !matches!(result, Value::Bool(_)) {
-                        return Err(Error::Eval(format!(
+                        return Err(Error::eval(format!(
                             "Expected value of type {expected}, but got type `{}`. Value: {}",
                             pkl_class_name(&result),
                             display_value(&result)
                         )));
                     }
                     if !is_truthy(&result) {
-                        self.type_violation = text.map(|text| (text.to_string(), val.clone()));
+                        self.type_violation = source.map(|source| source.violated_by(val.clone()));
                         return Ok(false);
                     }
                 }
@@ -1295,7 +1298,7 @@ impl Evaluator {
                 .join(",")
         );
         if resolving.contains(&key) {
-            return Err(Error::Eval(format!("type alias '{name}' refers to itself")));
+            return Err(Error::eval(format!("type alias '{name}' refers to itself")));
         }
         let mut inner = declaring.child();
         for (param, arg) in params.iter().zip(args) {
@@ -1446,13 +1449,16 @@ pub(super) fn with_constraint_receiver(constraint: &Expr, scope: &Scope) -> Opti
             && scope.poison_of(name).is_none()
     }
 
-    fn receiver(name: &str) -> Expr {
-        Expr::Field(Box::new(Expr::Ident("this".into())), name.into())
+    // Keeps the place of the name it replaces.
+    fn receiver(name: &SourceStr) -> Expr {
+        let this = ExprBox::at(Expr::Ident("this".into()), name.location().into());
+        Expr::Field(this, name.to_string())
     }
 
     fn rewrite(expr: &Expr, scope: &Scope, bound: &mut Vec<String>, changed: &Cell<bool>) -> Expr {
-        let go =
-            |expr: &Expr, bound: &mut Vec<String>| Box::new(rewrite(expr, scope, bound, changed));
+        let go = |expr: &ExprBox, bound: &mut Vec<String>| {
+            expr.with(rewrite(expr, scope, bound, changed))
+        };
         match expr {
             Expr::Ident(name) if unbound(name, scope, bound) => {
                 changed.set(true);
@@ -1465,11 +1471,14 @@ pub(super) fn with_constraint_receiver(constraint: &Expr, scope: &Scope) -> Opti
                     }
                     Expr::Ident(name) if unbound(name, scope, bound) => {
                         changed.set(true);
-                        Box::new(receiver(name))
+                        callee.with(receiver(name))
                     }
-                    other => go(other, bound),
+                    _ => go(callee, bound),
                 };
-                let args = args.iter().map(|arg| *go(arg, bound)).collect();
+                let args = args
+                    .iter()
+                    .map(|arg| rewrite(arg, scope, bound, changed))
+                    .collect();
                 Expr::Call(callee, args)
             }
             Expr::Field(base, field) => Expr::Field(go(base, bound), field.clone()),
@@ -1503,7 +1512,9 @@ pub(super) fn with_constraint_receiver(constraint: &Expr, scope: &Scope) -> Opti
                 parts
                     .iter()
                     .map(|part| match part {
-                        StringInterpPart::Expr(expr) => StringInterpPart::Expr(*go(expr, bound)),
+                        StringInterpPart::Expr(expr) => {
+                            StringInterpPart::Expr(rewrite(expr, scope, bound, changed))
+                        }
                         literal => literal.clone(),
                     })
                     .collect(),
@@ -1863,7 +1874,7 @@ impl Evaluator {
     ) -> Result<()> {
         if !type_is_runtime_checkable(ty, scope) {
             return match self.unresolved_type(ty, scope) {
-                Some(message) => Err(Error::Eval(message)),
+                Some(message) => Err(Error::eval(message)),
                 None => Ok(()),
             };
         }
@@ -1880,9 +1891,25 @@ impl Evaluator {
         }
         // The error of a member that failed is the one to show.
         self.raise_deep_failed(val)?;
-        Err(Error::Eval(
+        Err(Error::eval(
             self.type_mismatch_message(ty, val, None, scope),
         ))
+    }
+}
+
+/// The source of a type constraint, for the error of a value that fails it.
+struct ConstraintSource<'a> {
+    text: &'a str,
+    location: Option<&'a crate::error::SourceLocation>,
+}
+
+impl ConstraintSource<'_> {
+    fn violated_by(&self, value: Value) -> TypeViolation {
+        TypeViolation {
+            text: self.text.to_string(),
+            at: self.location.into(),
+            value,
+        }
     }
 }
 
@@ -1907,14 +1934,20 @@ impl Evaluator {
 /// The constraints a constrained type's predicate joins, in source order, each
 /// with its source text when the parser recorded it. A `&&` inside one
 /// constraint stays inside it.
-fn split_constraints(expr: &Expr) -> Vec<(&Expr, Option<&str>)> {
+fn split_constraints(expr: &Expr) -> Vec<(&Expr, Option<ConstraintSource<'_>>)> {
     // The parser and alias expansion build a chain: constraints joined with
     // `&&`, each wrapped in `Expr::Constraint`. Anything else is one constraint.
     let mut parts = Vec::new();
     let mut pending = vec![expr];
     while let Some(node) = pending.pop() {
         match node {
-            Expr::Constraint(inner, text) => parts.push((&**inner, Some(text.as_str()))),
+            Expr::Constraint(inner, text) => parts.push((
+                &**inner,
+                Some(ConstraintSource {
+                    text,
+                    location: node.location(),
+                }),
+            )),
             Expr::Binop(BinOp::And, left, right) => {
                 pending.push(right);
                 pending.push(left);

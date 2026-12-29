@@ -17,7 +17,7 @@ impl Evaluator {
         match self.read_resource(uri, module)? {
             Some(value) => Ok(value),
             None if nullable => Ok(Value::Null),
-            None => Err(Error::Eval(format!("Cannot find resource `{uri}`."))),
+            None => Err(Error::eval(format!("Cannot find resource `{uri}`."))),
         }
     }
 
@@ -85,7 +85,7 @@ impl Evaluator {
     fn read_remote_resource(&mut self, uri: &str) -> Result<Vec<u8>> {
         if !uri.starts_with("package://") {
             if self.offline {
-                return Err(Error::Eval(format!(
+                return Err(Error::eval(format!(
                     "offline mode prevented HTTP fetch for {uri}"
                 )));
             }
@@ -192,7 +192,7 @@ impl Evaluator {
         }) {
             return Ok(());
         }
-        Err(Error::Eval(format!(
+        Err(Error::eval(format!(
             "Refusing to read resource `{uri}` because it does not match any entry in the resource allowlist."
         )))
     }
@@ -420,7 +420,7 @@ impl Evaluator {
             }
             Some(scheme) => {
                 self.check_resource_allowed(pattern)?;
-                return Err(Error::Eval(format!(
+                return Err(Error::eval(format!(
                     "Cannot expand glob pattern `{pattern}` because scheme `{scheme}` is not globbable."
                 )));
             }
@@ -473,7 +473,7 @@ pub(super) fn uri_scheme(uri: &str) -> Option<&str> {
 pub(crate) fn file_uri_path(uri: &str) -> Result<PathBuf> {
     let rest = uri
         .strip_prefix("file:")
-        .ok_or_else(|| Error::Eval(format!("Resource URI `{uri}` has invalid syntax.")))?;
+        .ok_or_else(|| Error::eval(format!("Resource URI `{uri}` has invalid syntax.")))?;
     let path = rest
         .strip_prefix("//")
         .and_then(|s| s.find('/').map(|i| &s[i..]))
@@ -492,7 +492,7 @@ pub(crate) fn file_uri_path(uri: &str) -> Result<PathBuf> {
         .map(|(authority, path)| format!("//{authority}/{path}"))
         .unwrap_or_else(|| path.to_owned());
     if !path.starts_with('/') {
-        return Err(Error::Eval(format!(
+        return Err(Error::eval(format!(
             "Resource URI `{uri}` has invalid syntax. File URIs must have a path that starts with `/` (e.g. file:/path/to/my_resource)."
         )));
     }

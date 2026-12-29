@@ -101,15 +101,15 @@ fn module_import_uris(module: &Module) -> impl Iterator<Item = &str> {
         .amends
         .iter()
         .chain(module.extends.iter())
+        .map(|uri| uri.as_str())
         .chain(
             module
                 .imports
                 .iter()
                 .filter(|import| !import.is_glob)
-                .map(|import| &import.uri),
+                .map(|import| import.uri.as_str()),
         )
-        .chain(module.import_exprs.iter())
-        .map(String::as_str)
+        .chain(module.import_exprs.iter().map(String::as_str))
 }
 
 /// A remote module to prefetch. `roots` are the [`Roots`] of the module once

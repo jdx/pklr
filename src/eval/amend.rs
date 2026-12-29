@@ -93,8 +93,8 @@ impl Evaluator {
                                 .unwrap_or(entries);
                             Expr::Binop(
                                 BinOp::Add,
-                                Box::new(Expr::Ident(binding.clone())),
-                                Box::new(Expr::ObjectBody(entries)),
+                                ExprBox::new(Expr::Ident(binding.as_str().into())),
+                                ExprBox::new(Expr::ObjectBody(entries)),
                             )
                         });
                     }
@@ -339,7 +339,7 @@ impl Evaluator {
                     })
                     .find_map(|inherited| immutable_member_error(prop, inherited))
                 {
-                    return Err(Error::Eval(message));
+                    return Err(Error::eval(message));
                 }
                 overlay_by_name.insert(prop.name.as_ref(), entry);
             }
@@ -675,7 +675,7 @@ impl Evaluator {
                     type_failures.insert(
                         prop.name.clone(),
                         PoisonedMember {
-                            message: undefined_property_message(&prop.name),
+                            message: undefined_property(prop),
                             rendered: true,
                         },
                     );
@@ -771,12 +771,20 @@ impl Evaluator {
                 }
                 let failure = match self.eval_type_check(value, type_ann, check_scope, depth + 1) {
                     Ok(true) => None,
-                    Ok(false) => Some(self.type_mismatch_message(
-                        type_ann,
-                        value,
-                        Some(&prop.name),
-                        check_scope,
-                    )),
+                    Ok(false) => {
+                        let mut mismatch = self.type_mismatch_message(
+                            type_ann,
+                            value,
+                            Some(&prop.name),
+                            check_scope,
+                        );
+                        // The value is wrong, not the declaration.
+                        let assigned = last_assignment(written_overlay, &prop.name)
+                            .or_else(|| last_assignment(base_entries, &prop.name))
+                            .map_or(prop.as_ref(), |(_, assigned)| assigned);
+                        mismatch.locate(assigned.at.location());
+                        Some(mismatch)
+                    }
                     // A constraint that reads a failed member fails with it.
                     Err(Error::Eval(message))
                         if super::failed::is_deferrable_member_failure(&message) =>
@@ -1028,7 +1036,7 @@ impl Evaluator {
                 return Ok(None);
             };
             if let Some(message) = immutable_member_error(prop, base_prop) {
-                return Err(Error::Eval(message));
+                return Err(Error::eval(message));
             }
             overlays.insert(prop.name.as_ref(), Arc::clone(prop));
         }
@@ -1143,7 +1151,7 @@ impl Evaluator {
                     && !has_modifier(&prop.modifiers, Modifier::Local)
                 {
                     let prop = Arc::make_mut(prop);
-                    prop.value = Some(Expr::Ident(binding.clone()));
+                    prop.value = Some(Expr::Ident(binding.as_str().into()));
                     prop.body = None;
                     if let Some(entry_scope) = source.entry_scopes.get_mut(index) {
                         *entry_scope = None;
@@ -1153,12 +1161,13 @@ impl Evaluator {
             }
             if !replaced {
                 Arc::make_mut(&mut source.entries).push(Entry::Property(Arc::new(Property {
+                    at: Default::default(),
                     annotations: Vec::new(),
                     doc: None,
                     modifiers: Vec::new(),
                     name: key.clone(),
                     type_ann: None,
-                    value: Some(Expr::Ident(binding)),
+                    value: Some(Expr::Ident(binding.into())),
                     body: None,
                     is_method: false,
                 })));
@@ -1204,7 +1213,7 @@ impl Evaluator {
                 if let Some(index) = index
                     && !defined.insert(index)
                 {
-                    return Err(Error::Eval(format!(
+                    return Err(Error::eval(format!(
                         "Duplicate definition of member `{index}`."
                     )));
                 }
@@ -1233,7 +1242,7 @@ impl Evaluator {
                 }
                 if expect_bool(&self.eval_expr(cond, &cond_scope, depth + 1)?)? {
                     if !defined.insert(index as i64) {
-                        return Err(Error::Eval(format!(
+                        return Err(Error::eval(format!(
                             "Duplicate definition of member `{index}`."
                         )));
                     }
@@ -1365,7 +1374,7 @@ impl Evaluator {
             && source.is_abstract
             && source.type_name.is_none()
         {
-            return Err(Error::Eval(format!(
+            return Err(Error::eval(format!(
                 "Cannot instantiate abstract class `{}`.",
                 source.type_identity.as_deref().unwrap_or_default()
             )));
@@ -1390,7 +1399,7 @@ impl Evaluator {
                 .as_deref()
                 .and_then(|identity| identity.strip_prefix("pkl:base#"))
         {
-            return Err(Error::Eval(format!(
+            return Err(Error::eval(format!(
                 "Cannot instantiate, or amend an instance of, external class `{class}`."
             )));
         }
@@ -1405,7 +1414,7 @@ impl Evaluator {
         if let Value::Null | Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::String(_) =
             base
         {
-            return Err(Error::Eval(format!(
+            return Err(Error::eval(format!(
                 "Cannot instantiate, or amend an instance of, external class `{}`.",
                 value_type_name(&base)
             )));
@@ -1517,7 +1526,7 @@ impl Evaluator {
             _ => None,
         };
         if let Some(class) = external_class {
-            return Err(Error::Eval(format!(
+            return Err(Error::eval(format!(
                 "Cannot instantiate, or amend an instance of, external class `{class}`."
             )));
         }
@@ -1651,6 +1660,7 @@ impl Evaluator {
                         // blanked only if no entry reads its siblings.
                         let reads_siblings = {
                             let refs = property_reference_names(&Property {
+                                at: Default::default(),
                                 annotations: Vec::new(),
                                 doc: None,
                                 modifiers: Vec::new(),
@@ -1917,7 +1927,7 @@ impl Evaluator {
             let mut saved = (*assigned_default).clone();
             saved.value = Some(Expr::TemplateLocals(
                 LocalBindings(Arc::new(vec![(Arc::from(RECORDED_DEFAULT), recorded)])),
-                Box::new(Expr::Ident(RECORDED_DEFAULT.to_string())),
+                ExprBox::new(Expr::Ident(RECORDED_DEFAULT.into())),
             ));
             saved.body = None;
             return Ok(Some(Arc::new(saved)));
@@ -1961,7 +1971,7 @@ fn check_closed_class_members(
             _ => continue,
         };
         if !base_map.contains_key(name) && !class_declares(base_source, name) {
-            return Err(undeclared_property(name, type_name));
+            return Err(undeclared_property(name, type_name)).located(entry.location());
         }
     }
     Ok(())
@@ -2016,7 +2026,7 @@ fn class_declares(base_source: &ObjectSource, name: &str) -> bool {
 }
 
 fn undeclared_property(name: &str, type_name: &str) -> Error {
-    Error::Eval(format!(
+    Error::eval(format!(
         "cannot add property '{name}' to non-open class {type_name}"
     ))
 }
@@ -2156,7 +2166,7 @@ pub(super) fn partition_module_locals(
                 (Some(value), Some(base)) if property_reads_module_super(prop) => {
                     let bindings = LocalBindings(Arc::new(vec![(nm("super"), base.clone())]));
                     Arc::new(Property {
-                        value: Some(Expr::TemplateLocals(bindings, Box::new(value.clone()))),
+                        value: Some(Expr::TemplateLocals(bindings, ExprBox::new(value.clone()))),
                         ..(**prop).clone()
                     })
                 }
@@ -2171,7 +2181,7 @@ pub(super) fn partition_module_locals(
             // its expression against child-only bindings.
             dynamic_names.insert(prop.name.clone());
             late_locals.push(Arc::new(Property {
-                value: Some(Expr::Throw(Box::new(Expr::String(msg.clone().into())))),
+                value: Some(super::failed::throw_failure(msg)),
                 body: None,
                 type_ann: None,
                 ..(**prop).clone()
@@ -2236,10 +2246,10 @@ pub(super) fn wrap_expr_with_module_locals(
             })
     });
     if !needed_late.is_empty() {
-        expr = Expr::LateLocals(LateLocalBindings(Arc::new(needed_late)), Box::new(expr));
+        expr = Expr::LateLocals(LateLocalBindings(Arc::new(needed_late)), ExprBox::new(expr));
     }
     if needs_static && let Some(locals) = static_locals {
-        expr = Expr::TemplateLocals(locals.clone(), Box::new(expr));
+        expr = Expr::TemplateLocals(locals.clone(), ExprBox::new(expr));
     }
     expr
 }
@@ -2288,7 +2298,7 @@ pub(super) fn wrap_type_late_locals(
             });
             Some(TypeExpr::Constrained(
                 base.clone(),
-                Box::new(wrap_constraint_late_locals(
+                ExprBox::new(wrap_constraint_late_locals(
                     constraint,
                     static_used,
                     &late_bindings,
@@ -2316,22 +2326,22 @@ fn wrap_constraint_late_locals(
     late_locals: &LateLocalBindings,
 ) -> Expr {
     let wrap = |expr: &Expr| {
-        let wrapped = Expr::LateLocals(late_locals.clone(), Box::new(expr.clone()));
+        let wrapped = Expr::LateLocals(late_locals.clone(), ExprBox::new(expr.clone()));
         match static_locals {
-            Some(locals) => Expr::TemplateLocals(locals.clone(), Box::new(wrapped)),
+            Some(locals) => Expr::TemplateLocals(locals.clone(), ExprBox::new(wrapped)),
             None => wrapped,
         }
     };
     match constraint {
-        Expr::Constraint(inner, text) => Expr::Constraint(Box::new(wrap(inner)), text.clone()),
+        Expr::Constraint(inner, text) => Expr::Constraint(inner.with(wrap(inner)), text.clone()),
         Expr::Binop(BinOp::And, left, right) => Expr::Binop(
             BinOp::And,
-            Box::new(wrap_constraint_late_locals(
+            left.with(wrap_constraint_late_locals(
                 left,
                 static_locals,
                 late_locals,
             )),
-            Box::new(wrap_constraint_late_locals(
+            ExprBox::new(wrap_constraint_late_locals(
                 right,
                 static_locals,
                 late_locals,
@@ -2424,6 +2434,7 @@ pub(super) fn without_overridden_members(base: &Expr, body: &Body) -> Expr {
             .cloned()
             .collect();
         refs.extend(property_reference_names(&Property {
+            at: Default::default(),
             annotations: Vec::new(),
             doc: None,
             modifiers: Vec::new(),
@@ -2506,10 +2517,10 @@ pub(super) fn rebuild_layers(expr: &Expr, blank: &dyn Fn(&Body) -> Body) -> Expr
             Expr::New(type_name.clone(), blank(body), generics.clone())
         }
         Expr::TemplateLocals(locals, inner) => {
-            Expr::TemplateLocals(locals.clone(), Box::new(rebuild_layers(inner, blank)))
+            Expr::TemplateLocals(locals.clone(), ExprBox::new(rebuild_layers(inner, blank)))
         }
         Expr::LateLocals(locals, inner) => {
-            Expr::LateLocals(locals.clone(), Box::new(rebuild_layers(inner, blank)))
+            Expr::LateLocals(locals.clone(), ExprBox::new(rebuild_layers(inner, blank)))
         }
         Expr::Binop(BinOp::Add, left, right) => {
             let right = match peel_overlay_body(right) {
@@ -2518,10 +2529,10 @@ pub(super) fn rebuild_layers(expr: &Expr, blank: &dyn Fn(&Body) -> Body) -> Expr
                     for layer in layers.into_iter().rev() {
                         inner = match layer {
                             LocalLayer::Static(locals) => {
-                                Expr::TemplateLocals(locals.clone(), Box::new(inner))
+                                Expr::TemplateLocals(locals.clone(), ExprBox::new(inner))
                             }
                             LocalLayer::Late(late) => {
-                                Expr::LateLocals(late.clone(), Box::new(inner))
+                                Expr::LateLocals(late.clone(), ExprBox::new(inner))
                             }
                         };
                     }
@@ -2531,8 +2542,8 @@ pub(super) fn rebuild_layers(expr: &Expr, blank: &dyn Fn(&Body) -> Body) -> Expr
             };
             Expr::Binop(
                 BinOp::Add,
-                Box::new(rebuild_layers(left, blank)),
-                Box::new(right),
+                left.with(rebuild_layers(left, blank)),
+                ExprBox::new(right),
             )
         }
         expr => expr.clone(),
@@ -2580,7 +2591,11 @@ pub(super) fn compose_amended_object(
             with_template_locals(locals, late_locals, prop, Expr::ObjectBody(body.clone()));
         return Arc::new(Property {
             type_ann: prop.type_ann.clone().or_else(|| inherited.type_ann.clone()),
-            value: Some(Expr::Binop(BinOp::Add, Box::new(base), Box::new(overlay))),
+            value: Some(Expr::Binop(
+                BinOp::Add,
+                ExprBox::new(base),
+                ExprBox::new(overlay),
+            )),
             body: None,
             ..(**prop).clone()
         });
@@ -2656,7 +2671,7 @@ pub(super) fn compose_amended_object(
     let overlay = with_template_locals(locals, late_locals, prop, Expr::ObjectBody(body.clone()));
     // The type arguments of `new Listing<T> { ... }` keep checking the original
     // entries, as pkl does; the overlay's own entries stay outside the check.
-    let value = Expr::Binop(BinOp::Add, Box::new(base), Box::new(overlay));
+    let value = Expr::Binop(BinOp::Add, ExprBox::new(base), ExprBox::new(overlay));
     Arc::new(Property {
         type_ann,
         value: Some(value),
@@ -2669,8 +2684,11 @@ pub(super) fn amended_function(arity: usize, function: Value, body: &Body, scope
     const FUNCTION: &str = "\0pklr:amended-function";
     let params: Vec<String> = (0..arity).map(|i| format!("\0pklr:arg{i}")).collect();
     let call = Expr::Call(
-        Box::new(Expr::Ident(FUNCTION.into())),
-        params.iter().cloned().map(Expr::Ident).collect(),
+        ExprBox::new(Expr::Ident(FUNCTION.into())),
+        params
+            .iter()
+            .map(|name| Expr::Ident(name.as_str().into()))
+            .collect(),
     );
     let mut captured = scope.flatten();
     captured.insert(FUNCTION.into(), function);
@@ -2681,8 +2699,8 @@ pub(super) fn amended_function(arity: usize, function: Value, body: &Body, scope
         params.into(),
         Arc::new(Expr::Binop(
             BinOp::Add,
-            Box::new(call),
-            Box::new(Expr::ObjectBody(body.clone())),
+            ExprBox::new(call),
+            ExprBox::new(Expr::ObjectBody(body.clone())),
         )),
         Arc::new(captured),
     )
@@ -2878,7 +2896,7 @@ fn shadow_entry_reads(entry: &Entry, shadowed: &[(Name, Value)], nested: bool) -
     let wrap = |expr: &Expr| {
         Expr::TemplateLocals(
             LocalBindings(Arc::new(shadowed.to_vec())),
-            Box::new(expr.clone()),
+            ExprBox::new(expr.clone()),
         )
     };
     let header = |expr: &Expr| if nested { wrap(expr) } else { expr.clone() };
@@ -2957,11 +2975,14 @@ fn shadow_entry_reads(entry: &Entry, shadowed: &[(Name, Value)], nested: bool) -
                 let body = if kept.is_empty() {
                     (*body).clone()
                 } else {
-                    Expr::TemplateLocals(LocalBindings(Arc::new(kept)), Box::new((*body).clone()))
+                    Expr::TemplateLocals(
+                        LocalBindings(Arc::new(kept)),
+                        ExprBox::new((*body).clone()),
+                    )
                 };
                 Expr::Lambda(params, Arc::new(body))
             }
-            value => Expr::TemplateLocals(bindings, Box::new(value)),
+            value => Expr::TemplateLocals(bindings, ExprBox::new(value)),
         });
     } else if let Some(body) = prop.body.take() {
         // Keep the body a body, so it still amends the declared type's
@@ -2996,7 +3017,7 @@ fn shadow_type_reads(ty: &TypeExpr, shadowed: &[(Name, Value)]) -> Option<TypeEx
             let bindings = LocalBindings(Arc::new(seen));
             Some(TypeExpr::Constrained(
                 base.clone(),
-                Box::new(shadow_constraint_reads(constraint, &bindings)),
+                ExprBox::new(shadow_constraint_reads(constraint, &bindings)),
                 *form,
             ))
         }
@@ -3018,15 +3039,15 @@ fn shadow_type_reads(ty: &TypeExpr, shadowed: &[(Name, Value)]) -> Option<TypeEx
 fn shadow_constraint_reads(constraint: &Expr, bindings: &LocalBindings) -> Expr {
     match constraint {
         Expr::Constraint(inner, text) => Expr::Constraint(
-            Box::new(Expr::TemplateLocals(bindings.clone(), inner.clone())),
+            inner.with(Expr::TemplateLocals(bindings.clone(), inner.clone())),
             text.clone(),
         ),
         Expr::Binop(BinOp::And, left, right) => Expr::Binop(
             BinOp::And,
-            Box::new(shadow_constraint_reads(left, bindings)),
-            Box::new(shadow_constraint_reads(right, bindings)),
+            left.with(shadow_constraint_reads(left, bindings)),
+            ExprBox::new(shadow_constraint_reads(right, bindings)),
         ),
-        other => Expr::TemplateLocals(bindings.clone(), Box::new(other.clone())),
+        other => Expr::TemplateLocals(bindings.clone(), ExprBox::new(other.clone())),
     }
 }
 
@@ -3199,7 +3220,7 @@ fn check_stale_class_read(
                 refs.contains(name)
             }
         {
-            return Err(Error::Eval(message.clone()));
+            return Err(Error::eval(message.clone()));
         }
     }
     Ok(())
@@ -3295,6 +3316,7 @@ fn lift_when_overrides(base: &[Entry], overlay: &[Entry]) -> Option<Vec<Entry>> 
         lifted_any = true;
         for (name, value) in names.into_iter().zip(values) {
             out.push(Entry::Property(Arc::new(Property {
+                at: Default::default(),
                 annotations: Vec::new(),
                 doc: None,
                 modifiers: Vec::new(),
@@ -3414,11 +3436,11 @@ fn with_branch_locals(body: &Body, mut value: Expr) -> Expr {
             collect_expr_refs(bound, &mut refs, &HashSet::default());
             value = Expr::Let(
                 local.name.to_string(),
-                Box::new(Expr::Call(
-                    Box::new(Expr::Ident(DEFERRED_LOCAL.into())),
+                ExprBox::new(Expr::Call(
+                    ExprBox::new(Expr::Ident(DEFERRED_LOCAL.into())),
                     vec![bound.clone()],
                 )),
-                Box::new(value),
+                ExprBox::new(value),
             );
         }
     }
@@ -3456,9 +3478,9 @@ fn when_value(
         }
     };
     Some(Expr::If(
-        Box::new(generator.condition.clone()),
-        Box::new(branch(Some(&generator.body))?),
-        Box::new(branch(generator.else_body.as_ref())?),
+        ExprBox::new(generator.condition.clone()),
+        ExprBox::new(branch(Some(&generator.body))?),
+        ExprBox::new(branch(generator.else_body.as_ref())?),
     ))
 }
 
@@ -3477,7 +3499,7 @@ pub(super) fn when_mentions(generator: &crate::parser::WhenGenerator, name: &str
 }
 
 fn super_member(name: &str) -> Expr {
-    Expr::Field(Box::new(Expr::Ident("super".into())), name.into())
+    Expr::Field(ExprBox::new(Expr::Ident("super".into())), name.into())
 }
 
 /// Whether no condition of `generator`, nested ones included, names anything
@@ -3508,7 +3530,7 @@ impl super::analysis::Needle for MemberNames<'_> {
 /// `overlay` with each assignment named in `failures` replaced by one that
 /// raises its failure. A property assigned some other way, such as by a
 /// generator, cannot be replaced, so its failure is raised now.
-fn fail_mistyped_overrides(overlay: &[Entry], failures: &IndexMap<Name, String>) -> Vec<Entry> {
+fn fail_mistyped_overrides(overlay: &[Entry], failures: &IndexMap<Name, EvalError>) -> Vec<Entry> {
     overlay
         .iter()
         .map(|entry| match entry {
@@ -3560,18 +3582,22 @@ fn assigns(entries: &[Entry], name: &str) -> bool {
         .any(|entry| assignment(entry, name).is_some())
 }
 
-fn failed_property(prop: &Property, message: &str) -> Property {
+fn failed_property(prop: &Property, message: &EvalError) -> Property {
     let mut prop = prop.clone();
     prop.type_ann = None;
     prop.body = None;
-    prop.value = Some(Expr::Throw(Box::new(Expr::String(message.into()))));
+    prop.value = Some(super::failed::throw_failure(message));
     prop
 }
 
 /// Put back into the source of `value` the assignments that `written` records
 /// where `value` has their failures, so that a later amendment evaluates them
 /// again.
-fn restore_assignments(value: Value, written: &Value, failures: &IndexMap<Name, String>) -> Value {
+fn restore_assignments(
+    value: Value,
+    written: &Value,
+    failures: &IndexMap<Name, EvalError>,
+) -> Value {
     let Value::Object(map, Some(mut source)) = value else {
         return value;
     };
@@ -3585,7 +3611,7 @@ fn restore_assignments(value: Value, written: &Value, failures: &IndexMap<Name, 
         };
         let failure = failures.get(prop.name.as_ref())?;
         matches!(&prop.value, Some(Expr::Throw(message))
-            if matches!(&**message, Expr::String(message) if **message == **failure))
+            if matches!(&**message, Expr::String(message) if **message == *failure.message()))
         .then(|| prop.name.clone())
     };
     let names: Vec<Name> = source.entries.iter().filter_map(replaced).collect();

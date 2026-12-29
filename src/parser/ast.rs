@@ -1,3 +1,5 @@
+use crate::error::SourceLocation;
+
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum StringInterpPart {
@@ -12,7 +14,7 @@ pub type Body = std::sync::Arc<Vec<Entry>>;
 /// An annotation: `@Name { body }` or `@Name`
 #[derive(Debug, Clone, PartialEq)]
 pub struct Annotation {
-    pub name: String,
+    pub name: SourceStr,
     pub body: std::sync::Arc<Vec<Entry>>,
 }
 
@@ -21,8 +23,8 @@ pub struct Annotation {
 pub struct Module {
     /// The name from the `module` declaration, if any.
     pub name: Option<String>,
-    pub amends: Option<String>,
-    pub extends: Option<String>,
+    pub amends: Option<SourceStr>,
+    pub extends: Option<SourceStr>,
     pub imports: Vec<Import>,
     /// URIs of the module's `import("...")` expressions, in source order.
     /// Glob `import*(...)` expressions are not included.
@@ -96,6 +98,8 @@ pub struct Import {
     pub alias: Option<String>,
     /// `import*` glob import — result is a Mapping<String, Module>
     pub is_glob: bool,
+    /// Where the import starts.
+    pub at: At,
 }
 
 /// Where a `trace(...)` expression appears: the traced expression's source
@@ -130,11 +134,11 @@ pub enum Entry {
     Predicate(Expr, Expr),
     /// Class definition: `[modifiers] class Name [extends Parent] { properties... }`
     /// Fields: (name, modifiers, optional_parent, body)
-    ClassDef(String, Vec<Modifier>, Option<String>, Body),
+    ClassDef(SourceStr, Vec<Modifier>, Option<String>, Body),
     /// Type alias: `typealias Name = Type`. A generic alias also carries its
     /// parameters and the target as written, the type stored in the first
     /// field having them erased.
-    TypeAlias(String, TypeExpr, Option<GenericAlias>),
+    TypeAlias(SourceStr, TypeExpr, Option<GenericAlias>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -152,6 +156,8 @@ pub struct Property {
     /// evaluates to. Methods are not members, so they take no part in an
     /// object's equality.
     pub is_method: bool,
+    /// Where the member's name is written.
+    pub at: At,
 }
 
 impl Property {
@@ -187,7 +193,7 @@ pub enum TypeExpr {
     /// The third field says how to read the text of the type before the
     /// constraint (see [`BaseForm`]). The last field holds the source text of
     /// each constraint, in order, for the error of one that is violated.
-    Constrained(String, Box<Expr>, BaseForm),
+    Constrained(String, ExprBox, BaseForm),
 }
 
 /// How the text of the base of a constrained type is read.
@@ -328,7 +334,7 @@ pub(crate) fn check_signature(
         }
     }
     let mut body = match return_type {
-        Some(ty) if !unchecked(ty) => Expr::Checked(Box::new(body), ty.clone()),
+        Some(ty) if !unchecked(ty) => Expr::Checked(ExprBox::new(body), ty.clone()),
         _ => body,
     };
     for (name, ty) in params.iter().rev() {
@@ -344,11 +350,11 @@ pub(crate) fn check_signature(
             };
             body = Expr::Let(
                 bound.to_string(),
-                Box::new(Expr::Checked(
-                    Box::new(Expr::Ident(name.clone())),
+                ExprBox::new(Expr::Checked(
+                    ExprBox::new(Expr::Ident(name.as_str().into())),
                     ty.clone(),
                 )),
-                Box::new(body),
+                ExprBox::new(body),
             );
         }
     }
@@ -411,6 +417,217 @@ pub(crate) fn rewrite_untyped_result_new(expr: &mut Expr, rewrite: &mut impl FnM
     }
 }
 
+/// Where a node of the syntax tree starts in its module's source, when it was
+/// parsed from one. It takes no part in comparing nodes.
+#[derive(Clone, Default)]
+pub struct At(Option<SourceLocation>);
+
+impl At {
+    pub(crate) fn new(location: SourceLocation) -> Self {
+        Self(Some(location))
+    }
+
+    pub(crate) fn location(&self) -> Option<&SourceLocation> {
+        self.0.as_ref()
+    }
+}
+
+impl From<Option<&SourceLocation>> for At {
+    fn from(location: Option<&SourceLocation>) -> Self {
+        Self(location.cloned())
+    }
+}
+
+impl PartialEq for At {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for At {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Some(location) => location.fmt(f),
+            None => f.write_str("?"),
+        }
+    }
+}
+
+/// An operand of an expression. The first operand also records where the
+/// expression it belongs to starts, for the errors that expression raises.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExprBox {
+    expr: Box<Expr>,
+    at: At,
+}
+
+impl ExprBox {
+    /// An operand of an expression with no known position.
+    pub fn new(expr: Expr) -> Self {
+        Self::at(expr, At::default())
+    }
+
+    /// The first operand of an expression that starts at `at`.
+    pub fn at(expr: Expr, at: At) -> Self {
+        Self {
+            expr: Box::new(expr),
+            at,
+        }
+    }
+
+    /// `expr` in the place of this operand, of the same expression.
+    pub(crate) fn with(&self, expr: Expr) -> Self {
+        Self::at(expr, self.at.clone())
+    }
+}
+
+impl std::ops::Deref for ExprBox {
+    type Target = Expr;
+
+    fn deref(&self) -> &Expr {
+        &self.expr
+    }
+}
+
+impl std::ops::DerefMut for ExprBox {
+    fn deref_mut(&mut self) -> &mut Expr {
+        &mut self.expr
+    }
+}
+
+impl AsRef<Expr> for ExprBox {
+    fn as_ref(&self) -> &Expr {
+        &self.expr
+    }
+}
+
+/// A name or URI as the source has it, and where it is written. A name that
+/// evaluation makes up has no place.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourceStr {
+    name: String,
+    at: At,
+}
+
+impl SourceStr {
+    pub fn as_str(&self) -> &str {
+        &self.name
+    }
+
+    pub(crate) fn location(&self) -> Option<&SourceLocation> {
+        self.at.location()
+    }
+
+    /// `name`, written at `at`.
+    pub fn at(name: impl Into<String>, at: At) -> Self {
+        Self {
+            name: name.into(),
+            at,
+        }
+    }
+}
+
+impl std::ops::Deref for SourceStr {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.name
+    }
+}
+
+impl AsRef<str> for SourceStr {
+    fn as_ref(&self) -> &str {
+        &self.name
+    }
+}
+
+impl std::fmt::Display for SourceStr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.name)
+    }
+}
+
+impl PartialEq<str> for SourceStr {
+    fn eq(&self, other: &str) -> bool {
+        self.name == other
+    }
+}
+
+impl PartialEq<&str> for SourceStr {
+    fn eq(&self, other: &&str) -> bool {
+        self.name == *other
+    }
+}
+
+impl From<String> for SourceStr {
+    fn from(name: String) -> Self {
+        Self::at(name, At::default())
+    }
+}
+
+impl From<&str> for SourceStr {
+    fn from(name: &str) -> Self {
+        Self::at(name, At::default())
+    }
+}
+
+impl From<SourceStr> for std::sync::Arc<str> {
+    fn from(text: SourceStr) -> Self {
+        text.name.into()
+    }
+}
+
+impl From<SourceStr> for String {
+    fn from(name: SourceStr) -> Self {
+        name.name
+    }
+}
+
+impl Entry {
+    /// Where the entry, or the first part of it with a known place, is
+    /// written.
+    pub(crate) fn location(&self) -> Option<&SourceLocation> {
+        match self {
+            Entry::Property(prop) => prop.at.location(),
+            Entry::ForGenerator(generator) => generator.at.location(),
+            Entry::WhenGenerator(generator) => generator.condition.location(),
+            Entry::Spread(expr) | Entry::Elem(expr) => expr.location(),
+            Entry::DynProperty(key, value) | Entry::Predicate(key, value) => {
+                key.location().or_else(|| value.location())
+            }
+            Entry::ClassDef(name, ..) | Entry::TypeAlias(name, ..) => name.location(),
+        }
+    }
+}
+
+impl Expr {
+    /// Where the expression starts, if that is known.
+    pub(crate) fn location(&self) -> Option<&SourceLocation> {
+        let at = match self {
+            Expr::Ident(name) => &name.at,
+            Expr::Field(first, _)
+            | Expr::NullSafeField(first, _)
+            | Expr::Index(first, _)
+            | Expr::Call(first, _)
+            | Expr::If(first, _, _)
+            | Expr::Let(_, first, _)
+            | Expr::Is(first, _)
+            | Expr::As(first, _)
+            | Expr::Checked(first, _)
+            | Expr::Binop(_, first, _)
+            | Expr::Unop(_, first)
+            | Expr::Throw(first)
+            | Expr::Trace(first, _)
+            | Expr::Constraint(first, _)
+            | Expr::Read(first, _)
+            | Expr::ReadOrNull(first, _)
+            | Expr::ReadGlob(first, _) => &first.at,
+            _ => return None,
+        };
+        at.location()
+    }
+}
+
 /// An expression.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -420,56 +637,56 @@ pub enum Expr {
     Int(i64),
     Float(f64),
     String(std::sync::Arc<str>),
-    Ident(String),
+    Ident(SourceStr),
     /// `new TypeName? { entries... }`
     /// The third field holds optional generic type parameter names (e.g., `<String, Step>`).
     New(Option<String>, Body, Vec<String>),
     /// An implicit `new` whose parent is inferred from a method return type.
     InferredNew(TypeExpr, Body),
     /// `expr.field`
-    Field(Box<Expr>, String),
+    Field(ExprBox, String),
     /// `expr[key]`
-    Index(Box<Expr>, Box<Expr>),
+    Index(ExprBox, ExprBox),
     /// `expr(args...)`
-    Call(Box<Expr>, Vec<Expr>),
+    Call(ExprBox, Vec<Expr>),
     /// `if (cond) then else`
-    If(Box<Expr>, Box<Expr>, Box<Expr>),
+    If(ExprBox, ExprBox, ExprBox),
     /// `let (name = val) body`
-    Let(String, Box<Expr>, Box<Expr>),
+    Let(String, ExprBox, ExprBox),
     /// `expr is Type`
-    Is(Box<Expr>, TypeExpr),
+    Is(ExprBox, TypeExpr),
     /// `expr as Type`
-    As(Box<Expr>, TypeExpr),
+    As(ExprBox, TypeExpr),
     /// A value that must match a declared type: a function's argument or
     /// result. Unlike `as`, a type pklr cannot model accepts the value, as
     /// it does for a declared property.
-    Checked(Box<Expr>, TypeExpr),
+    Checked(ExprBox, TypeExpr),
     /// Binary operation
-    Binop(BinOp, Box<Expr>, Box<Expr>),
+    Binop(BinOp, ExprBox, ExprBox),
     /// Unary operation
-    Unop(UnOp, Box<Expr>),
+    Unop(UnOp, ExprBox),
     /// Object/listing literal — anonymous `{ ... }`
     ObjectBody(Body),
     /// String interpolation: alternating literal strings and expressions
     StringInterpolation(Vec<StringInterpPart>),
     /// Null-safe field access: `expr?.field`
-    NullSafeField(Box<Expr>, String),
+    NullSafeField(ExprBox, String),
     /// Lambda: `(params) -> body`
     Lambda(std::sync::Arc<[String]>, std::sync::Arc<Expr>),
     /// `throw("msg")`
-    Throw(Box<Expr>),
+    Throw(ExprBox),
     /// `trace(expr)`, with where it appears for the trace message.
-    Trace(Box<Expr>, std::sync::Arc<TraceSite>),
+    Trace(ExprBox, std::sync::Arc<TraceSite>),
     /// A type constraint with its source text, for error messages. Evaluates as
     /// the inner expression.
-    Constraint(Box<Expr>, String),
+    Constraint(ExprBox, String),
     /// `read("uri")`. Fields: the URI, and the path of the module the
     /// expression was written in, which relative URIs resolve against.
-    Read(Box<Expr>, String),
+    Read(ExprBox, String),
     /// `read?("uri")` — returns null on failure
-    ReadOrNull(Box<Expr>, String),
+    ReadOrNull(ExprBox, String),
     /// `read*("glob")`
-    ReadGlob(Box<Expr>, String),
+    ReadGlob(ExprBox, String),
     /// `import("uri")` — evaluates the imported module as a value.
     /// Fields: the URI, and the path of the module the expression was written in,
     /// which relative URIs resolve against.
@@ -481,12 +698,12 @@ pub enum Expr {
     /// An expression written in a module that amended objects inherit from:
     /// the module's `local` bindings shadow whatever an amending module
     /// declared under the same names while the expression is evaluated.
-    TemplateLocals(LocalBindings, Box<Expr>),
+    TemplateLocals(LocalBindings, ExprBox),
     /// An expression written in a module whose `local` properties or methods
     /// depend on members that an amending or extending module may override.
     /// Those `local` declarations are evaluated against the amended module's
     /// scope before evaluating the inner expression.
-    LateLocals(LateLocalBindings, Box<Expr>),
+    LateLocals(LateLocalBindings, ExprBox),
 }
 
 /// The values of a module's `local` members, captured when the module's
@@ -546,6 +763,8 @@ pub struct ForGenerator {
     pub key_var: Option<String>,
     pub val_var: String,
     pub collection: Expr,
+    /// Where the collection is written.
+    pub at: At,
     pub body: Body,
 }
 

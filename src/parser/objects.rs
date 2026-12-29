@@ -108,8 +108,8 @@ impl<'a> Parser<'a> {
                     // `...?x` spreads nothing when `x` is null
                     Expr::Binop(
                         BinOp::NullCoalesce,
-                        Box::new(expr),
-                        Box::new(Expr::ObjectBody(Vec::new().into())),
+                        ExprBox::new(expr),
+                        ExprBox::new(Expr::ObjectBody(Vec::new().into())),
                     )
                 } else {
                     expr
@@ -152,6 +152,7 @@ impl<'a> Parser<'a> {
                     (None, first)
                 };
                 self.expect(&TokenKind::KwIn, "in")?;
+                let collection_at = self.here();
                 let collection = self.parse_expr()?;
                 self.expect(&TokenKind::RParen, ")")?;
                 let mut body = self.parse_generator_body(true)?;
@@ -163,14 +164,17 @@ impl<'a> Parser<'a> {
                         let ty = ty.clone()?;
                         Some(Expr::Let(
                             "_".to_string(),
-                            Box::new(Expr::As(Box::new(Expr::Ident(name.clone())), ty)),
-                            Box::new(Expr::Bool(true)),
+                            ExprBox::new(Expr::As(
+                                ExprBox::new(Expr::Ident(name.as_str().into())),
+                                ty,
+                            )),
+                            ExprBox::new(Expr::Bool(true)),
                         ))
                     })
                     .collect();
                 if let Some(condition) = checks
                     .into_iter()
-                    .reduce(|a, b| Expr::Binop(BinOp::And, Box::new(a), Box::new(b)))
+                    .reduce(|a, b| Expr::Binop(BinOp::And, ExprBox::new(a), ExprBox::new(b)))
                 {
                     body = vec![Entry::WhenGenerator(WhenGenerator {
                         condition,
@@ -184,6 +188,7 @@ impl<'a> Parser<'a> {
                     key_var,
                     val_var,
                     collection,
+                    at: collection_at,
                     body: body.into(),
                 }));
             }
@@ -235,15 +240,16 @@ impl<'a> Parser<'a> {
 
     /// Parse `= expr` or `{ ... }` after an entry key or predicate.
     pub(super) fn parse_entry_value(&mut self, key: &Expr) -> Result<Expr> {
+        let at = self.here();
         if matches!(self.peek(), TokenKind::Equals) {
             self.advance();
             return self.parse_expr();
         }
-        match self.parse_body_list()? {
+        match self.parse_body_list(at.clone())? {
             BodyList::Plain(entries) => Ok(Expr::ObjectBody(entries.into())),
             BodyList::Amended(f) => Ok(f(Expr::Index(
-                Box::new(Expr::Ident("super".into())),
-                Box::new(key.clone()),
+                ExprBox::at(Expr::Ident("super".into()), at),
+                ExprBox::new(key.clone()),
             ))),
         }
     }
@@ -264,6 +270,7 @@ impl<'a> Parser<'a> {
         }
         self.check_modifiers(&header, MemberKind::ObjectMember)?;
         let local = header.has(Modifier::Local);
+        let at = self.here();
         let name = self.expect_ident()?;
         let type_ann = if matches!(self.peek(), TokenKind::Colon) {
             self.advance();
@@ -286,7 +293,7 @@ impl<'a> Parser<'a> {
             if local && matches!(self.peek(), TokenKind::LBrace) {
                 return Err(self.local_amend_error());
             }
-            self.parse_property_bodies(&name)?
+            self.parse_property_bodies(&name, at.clone())?
         };
         // A declared Mapping, Listing, class, or alias makes an untyped
         // `new { ... }` construct that declared type, so nested entry bodies
@@ -305,6 +312,7 @@ impl<'a> Parser<'a> {
             value,
             body: body.map(Into::into),
             is_method: false,
+            at,
         })))
     }
 
@@ -338,17 +346,25 @@ pub(super) struct ObjectBody {
 
 /// Amend `parent` with an object body. A body with parameters amends a
 /// function: `f { x -> ... }` is `(x) -> f.apply(x) { ... }`.
-pub(super) fn amend_expr(parent: Expr, body: ObjectBody) -> Expr {
+/// `parent { body }`, which is written at `at`.
+pub(super) fn amend_expr(parent: Expr, body: ObjectBody, at: At) -> Expr {
     let entries = Expr::ObjectBody(body.entries.into());
     if body.params.is_empty() {
-        return Expr::Binop(BinOp::Add, Box::new(parent), Box::new(entries));
+        return Expr::Binop(BinOp::Add, ExprBox::at(parent, at), ExprBox::new(entries));
     }
-    let args = body.params.iter().cloned().map(Expr::Ident).collect();
+    let args = body
+        .params
+        .iter()
+        .map(|name| Expr::Ident(name.as_str().into()))
+        .collect();
     let call = Expr::Call(
-        Box::new(Expr::Field(Box::new(parent), "apply".to_string())),
+        ExprBox::at(
+            Expr::Field(ExprBox::at(parent, at.clone()), "apply".to_string()),
+            at.clone(),
+        ),
         args,
     );
-    let lambda_body = Expr::Binop(BinOp::Add, Box::new(call), Box::new(entries));
+    let lambda_body = Expr::Binop(BinOp::Add, ExprBox::at(call, at), ExprBox::new(entries));
     Expr::Lambda(
         body.params.into(),
         std::sync::Arc::new(check_signature(&body.typed_params, None, lambda_body)),
