@@ -586,3 +586,53 @@ fn an_output_that_a_generator_sets_reports_an_inherited_type_failure() {
         Ok(serde_json::json!(1))
     );
 }
+
+#[test]
+fn an_output_that_a_nearer_module_replaces_does_not_use_the_module() {
+    let base = |output: &str| {
+        format!(
+            "open module base\nport: UInt16 = 99999\nn: Int = 1\nm: Any = module\noutput {{ value = {output} }}\n"
+        )
+    };
+    for (output, child, expected) in [
+        ("module", "output { value = 1 }", 1),
+        ("module", "output { value = module.n }", 1),
+        ("module", "output { value = -module.n }", -1),
+        ("m", "m = 3", 3),
+    ] {
+        let child = format!("amends \"base.pkl\"\n{child}\n");
+        assert_eq!(
+            eval(&[("base.pkl", &base(output)), ("child.pkl", &child)]),
+            Ok(serde_json::json!(expected)),
+            "{child}"
+        );
+    }
+    for child in [
+        "",
+        "output { value = super.value }",
+        "output { renderer = new JsonRenderer {} }",
+    ] {
+        let child = format!("amends \"base.pkl\"\n{child}\n");
+        fails_with(
+            &[("base.pkl", &base("module")), ("child.pkl", &child)],
+            "Type constraint `isBetween(0, 65535)` violated.",
+        );
+    }
+}
+
+#[test]
+fn a_class_whose_parent_is_named_by_an_alias_does_not_read_inherited_names() {
+    let base = ("base.pkl", "open module base\nconst port = 8080\n");
+    let child = |members: &str| {
+        format!(
+            "extends \"base.pkl\"\nopen class A {{ {members} }}\nlocal typealias Parent = A\n\
+             class B extends Parent {{ r = port }}\nresult = new B {{}}.r\n"
+        )
+    };
+    fails_with(
+        &[base, ("child.pkl", &child(""))],
+        "Cannot find property `port`.",
+    );
+    let json = eval(&[base, ("child.pkl", &child("port = 5"))]).unwrap();
+    assert_eq!(json["result"], 5);
+}

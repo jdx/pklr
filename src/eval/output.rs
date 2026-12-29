@@ -168,6 +168,9 @@ fn module_reads_by_name(output: &Property) -> Property {
                 args.iter().map(|arg| by_name(arg, own)).collect(),
             ),
             Expr::If(condition, yes, no) => Expr::If(boxed(condition), boxed(yes), boxed(no)),
+            Expr::Unop(op, value) => Expr::Unop(*op, boxed(value)),
+            Expr::Is(value, ty) => Expr::Is(boxed(value), ty.clone()),
+            Expr::As(value, ty) => Expr::As(boxed(value), ty.clone()),
             Expr::StringInterpolation(parts) => Expr::StringInterpolation(
                 parts
                     .iter()
@@ -860,12 +863,21 @@ impl Evaluator {
             .chain(bases.iter().map(|(base, _)| &**base))
             .flat_map(|module| module.body.iter())
             .collect();
+        // Nearest first. A member that is given a value replaces the farther
+        // ones, but not a `local`, which only its own module reads.
         let members = |name: &str| -> Vec<&Arc<Property>> {
+            let mut replaced = false;
             entries
                 .iter()
                 .filter_map(|entry| match entry {
                     Entry::Property(prop) if &*prop.name == name => Some(prop),
                     _ => None,
+                })
+                .filter(|prop| {
+                    let is_local = super::has_modifier(&prop.modifiers, Modifier::Local);
+                    let kept = is_local || !replaced;
+                    replaced |= !is_local && prop.value.is_some();
+                    kept
                 })
                 .collect()
         };
@@ -883,10 +895,26 @@ impl Evaluator {
             return Ok(OutputUse::RendersModule);
         }
         let mut reached: Vec<super::Name> = Vec::new();
-        let mut reads: Vec<super::Name> = output
-            .into_iter()
-            .flat_map(|prop| super::property_and_type_reference_names(&module_reads_by_name(prop)))
-            .collect();
+        let mut reads: Vec<super::Name> = Vec::new();
+        // So does a member of `output` replace the one of a farther `output`.
+        let mut replaced: Vec<super::Name> = Vec::new();
+        for prop in output {
+            let mut prop = module_reads_by_name(prop);
+            if let Some(body) = &prop.body {
+                let is_given = |entry: &Entry| match entry {
+                    Entry::Property(member) if member.value.is_some() => Some(member.name.clone()),
+                    _ => None,
+                };
+                let kept = body.iter().filter(
+                    |entry| !matches!(is_given(entry), Some(name) if replaced.contains(&name)),
+                );
+                let given: Vec<_> = body.iter().filter_map(is_given).collect();
+                let kept: Vec<Entry> = kept.cloned().collect();
+                prop.body = Some(kept.into());
+                replaced.extend(given);
+            }
+            reads.extend(super::property_and_type_reference_names(&prop));
+        }
         while let Some(read) = reads.pop() {
             if matches!(&*read, "module" | "this" | "outer" | "super" | "output")
                 || *read == *super::DYNAMIC_SIBLING_REF

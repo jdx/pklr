@@ -377,10 +377,25 @@ impl<'a> Resolver<'a> {
                 }
                 _ => None,
             });
-            let Some((parent_of, body)) = declared.filter(|_| !seen.contains(&parent)) else {
+            if seen.contains(&parent) {
                 return Inherits::Unknown;
-            };
+            }
             seen.push(parent);
+            let Some((parent_of, body)) = declared else {
+                // The parent can be named by an alias of its own.
+                next = self.module.iter().find_map(|entry| match entry {
+                    Entry::TypeAlias(name, TypeExpr::Named(target), _)
+                        if name.as_str() == parent =>
+                    {
+                        Some(target.as_str())
+                    }
+                    _ => None,
+                });
+                if next.is_none() {
+                    return Inherits::Unknown;
+                }
+                continue;
+            };
             let members = body.iter().filter(|entry| {
                 !matches!(entry, Entry::Property(prop)
                     if super::has_modifier(&prop.modifiers, Modifier::Local))
