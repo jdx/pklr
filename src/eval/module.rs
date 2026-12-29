@@ -1208,7 +1208,8 @@ impl Evaluator {
             if let Some(message) = failed.get(prop.name.as_ref()) {
                 if rendered
                     && depth == 0
-                    && self.output_use(module, path)? != OutputUse::ReadsMembers
+                    && self.output_use(module, path, &|name| failed.contains_key(name))?
+                        != OutputUse::ReadsMembers
                 {
                     return Err(Error::eval(message.clone()));
                 }
@@ -1516,7 +1517,9 @@ impl Evaluator {
                     scope.set_member_poison(&prop.name, Some(message.clone()));
                     if rendered
                         && depth == 0
-                        && self.output_use(module, path)? == OutputUse::HoldsModule
+                        && self.output_use(module, path, &|name| {
+                            inherited_type_failures.contains_key(name)
+                        })? == OutputUse::HoldsModule
                     {
                         return Err(Error::eval(message.clone()));
                     }
