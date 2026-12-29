@@ -967,3 +967,70 @@ fn a_function_made_in_a_call_keeps_what_the_call_binds_over_a_failed_member() {
         assert!(error.contains("`isBetween(0, 65535)` violated"), "{error}");
     }
 }
+
+#[test]
+fn a_member_that_fails_only_until_what_it_reads_is_bound_has_its_value() {
+    let base = "open module base\nx: Int = 1\nderived = x\nport: UInt16 = 80\n";
+    let run = |main: &str, middle: &str| {
+        eval(&[
+            ("base.pkl", base),
+            ("middle.pkl", middle),
+            ("child.pkl", main),
+        ])
+    };
+    let late = "if (derived == 1) throw(\"unsettled\") else 3";
+    for modifier in ["", "hidden "] {
+        let module = format!(
+            "extends \"base.pkl\"\nx = 2\n{modifier}result = {late}\n\
+             hidden get = () -> module.result\n"
+        );
+        for value in ["module.result", "result", "module.get.apply()"] {
+            let child = format!("{module}output {{ value = {value} }}\n");
+            assert_eq!(run(&child, ""), Ok(serde_json::json!(3)), "{child}");
+        }
+    }
+    // An importer reads it as well.
+    assert_eq!(
+        run(
+            "import \"middle.pkl\"\nvalue = middle.result\n",
+            &format!("open module middle\nextends \"base.pkl\"\nx = 2\nresult = {late}\n")
+        ),
+        Ok(serde_json::json!({"value": 3})),
+    );
+    // Rendering the module reads it too, and keeps the order of its members.
+    let child = format!("extends \"base.pkl\"\nx = 2\nresult = {late}\nlast = 4\n");
+    let rendered = run(&child, "").unwrap();
+    assert_eq!(
+        rendered,
+        serde_json::json!({"x": 2, "derived": 2, "port": 80, "result": 3, "last": 4})
+    );
+    let child = format!("amends \"base.pkl\"\nx = 2\nport = {late}\n");
+    assert_eq!(
+        run(&child, ""),
+        Ok(serde_json::json!({"x": 2, "derived": 2, "port": 3}))
+    );
+    // One that still fails does so.
+    let child =
+        "extends \"base.pkl\"\nx = 2\nresult = if (derived == 2) throw(\"settled\") else 3\n";
+    assert!(run(child, "").unwrap_err().contains("settled"));
+}
+
+#[test]
+fn a_listing_that_holds_a_module_with_a_failed_member_keeps_its_default() {
+    let base = "open module base\nport: UInt16 = 1\n";
+    let run = |value: &str| {
+        let child = format!(
+            "extends \"base.pkl\"\nport = 99999\n\
+             hidden items = new Listing {{ default {{ n = 1 }}; module }}\n\
+             output {{ value = {value} }}\n"
+        );
+        eval(&[("base.pkl", base), ("child.pkl", &child)])
+    };
+    for value in [
+        "module.items.default.apply(0).n",
+        "module.items.getOrDefault(5).n",
+        "(module.items) { new { m = 2 } }[1].n",
+    ] {
+        assert_eq!(run(value), Ok(serde_json::json!(1)), "{value}");
+    }
+}

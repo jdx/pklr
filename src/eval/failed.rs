@@ -868,7 +868,13 @@ impl LateFailures {
                         changed.get_or_insert_with(|| items.to_vec())[index] = item;
                     }
                 }
-                changed.map(|changed| Value::List(ListValue::new(items.kind(), changed)))
+                changed.map(|changed| {
+                    Value::List(
+                        ListValue::new(items.kind(), changed)
+                            .with_elem_class(items.elem_class().cloned())
+                            .with_layers(items.layers().cloned()),
+                    )
+                })
             }
             // Like the copy, it holds what the module had when it was made: no
             // member holds the module that has that member.
