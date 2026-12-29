@@ -468,3 +468,43 @@ fn an_inherited_value_keeps_the_class_that_an_alias_of_the_same_name_hides() {
         assert_eq!(json["t"], serde_json::json!({"x": "a", "y": 1}), "{alias}");
     }
 }
+
+#[test]
+fn an_inherited_output_that_reads_a_value_of_the_wrong_type_fails() {
+    let base = "port: UInt16 = 1\nn = 2\noutput { value = port }\n";
+    let values = "amends \"base.pkl\"\nport = 99999\n";
+    let files = [("base.pkl", base), ("values.pkl", values)];
+    fails_with(
+        &[files[0], files[1], ("top.pkl", "amends \"values.pkl\"\n")],
+        "Type constraint `isBetween(0, 65535)` violated.",
+    );
+}
+
+#[test]
+fn an_inherited_constraint_reads_the_locals_of_its_module() {
+    let base = "open module base\nconst local limit = 5\n\
+                local typealias T = Int(this < limit)\nx: T = 4\n";
+    let child = "extends \"base.pkl\"\nlocal typealias T = String\nlimit = 1\n";
+    let json = eval(&[("base.pkl", base), ("child.pkl", child)]).unwrap();
+    assert_eq!(json["x"], 4);
+}
+
+#[test]
+fn an_inherited_value_keeps_the_class_that_an_alias_of_its_module_names() {
+    let base = "open module base\nclass K { x: String; z = 1 }\ntypealias T = K\n\
+                t: T = new T { x = \"a\" }\n";
+    let child = "extends \"base.pkl\"\nlocal typealias T = Int\n";
+    let json = eval(&[("base.pkl", base), ("child.pkl", child)]).unwrap();
+    assert_eq!(json["t"], serde_json::json!({"x": "a", "z": 1}));
+}
+
+#[test]
+fn a_class_does_not_read_a_local_of_its_parent_class() {
+    let base = ("base.pkl", "open module base\nconst port = 8080\n");
+    let child = "extends \"base.pkl\"\nopen class A { local port = 3 }\n\
+                 class B extends A { r = port }\nresult = new B {}\n";
+    fails_with(
+        &[base, ("child.pkl", child)],
+        "Cannot find property `port`.",
+    );
+}

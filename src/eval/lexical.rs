@@ -155,15 +155,15 @@ impl Position {
 
 /// Adds the names of the members `entries` declares, those of its generators
 /// included.
-fn bind_members(entries: &[Entry], names: &mut Vec<Name>) {
+fn bind_members<'a>(entries: impl IntoIterator<Item = &'a Entry>, names: &mut Vec<Name>) {
     for entry in entries {
         match entry {
             Entry::Property(prop) => names.push(name_of(method_name(&prop.name))),
-            Entry::ForGenerator(generator) => bind_members(&generator.body, names),
+            Entry::ForGenerator(generator) => bind_members(generator.body.iter(), names),
             Entry::WhenGenerator(generator) => {
-                bind_members(&generator.body, names);
+                bind_members(generator.body.iter(), names);
                 if let Some(body) = &generator.else_body {
-                    bind_members(body, names);
+                    bind_members(body.iter(), names);
                 }
             }
             _ => {}
@@ -285,7 +285,11 @@ impl Resolver<'_> {
                 return Inherits::Unknown;
             };
             seen.push(parent);
-            bind_members(body, &mut names);
+            let members = body.iter().filter(|entry| {
+                !matches!(entry, Entry::Property(prop)
+                    if super::has_modifier(&prop.modifiers, Modifier::Local))
+            });
+            bind_members(members, &mut names);
             next = parent_of.as_deref();
         }
         Inherits::These(names)

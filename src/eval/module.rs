@@ -1451,8 +1451,16 @@ impl Evaluator {
                 // An `output` reads the module through this binding, where the
                 // scope's record of the failure answers for the member.
                 let members = Arc::make_mut(&mut all_props);
-                for name in inherited_type_failures.keys() {
+                for (name, message) in &inherited_type_failures {
                     members.shift_remove(name);
+                    // A `local` of the same name is a binding of its own.
+                    let is_local = module.body.iter().any(|entry| {
+                        matches!(entry, Entry::Property(prop) if prop.name == *name
+                            && has_modifier(&prop.modifiers, Modifier::Local))
+                    });
+                    if !is_local {
+                        scope.poison(name.clone(), message.clone());
+                    }
                 }
                 let binding = Value::Object(Arc::clone(&all_props), None);
                 scope.set("this", binding.clone());
@@ -2034,8 +2042,12 @@ impl Evaluator {
                     &*declaring_scopes.entry(level).or_insert_with(|| {
                         let mut types = self.layered_module_scope(&bases[level].1).child();
                         // A constraint reads the members as they are here.
+                        // Its `local`s are its own.
+                        let locals = module_local_names(&bases[level].0);
                         for (name, value) in members.iter() {
-                            types.set(name, value.clone());
+                            if !locals.contains(name) {
+                                types.set(name, value.clone());
+                            }
                         }
                         let binding = Value::Object(Arc::clone(members), None);
                         types.set("this", binding.clone());
@@ -2190,10 +2202,21 @@ impl Evaluator {
         let declared = self.layered_module_scope(&base);
         aliases
             .into_iter()
-            .filter(|name| declared.get_type_alias(name).is_none())
-            .filter_map(|name| match declared.get(name)? {
-                class @ Value::Object(_, Some(source)) if source.kind == ObjectKind::Class => {
-                    Some((name.clone(), class.clone()))
+            .filter_map(|name| {
+                // An alias of the base can name a class as well.
+                let mut target = name.as_str();
+                for _ in 0..16 {
+                    match declared.get_type_alias(target) {
+                        Some(crate::parser::TypeExpr::Named(named)) => target = named,
+                        Some(_) => return None,
+                        None => break,
+                    }
+                }
+                Some((name, resolve_dotted(&declared, target)?.clone()))
+            })
+            .filter_map(|(name, class)| match class {
+                Value::Object(_, Some(ref source)) if source.kind == ObjectKind::Class => {
+                    Some((name.clone(), class))
                 }
                 _ => None,
             })

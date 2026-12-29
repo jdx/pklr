@@ -979,6 +979,8 @@ impl Evaluator {
             };
             if let Some(value) = value {
                 base_scope.set(name.clone(), value.clone());
+            } else if !from_base && let Some(message) = scope.poison_of(&name) {
+                base_scope.poison(name.clone(), message.clone());
             }
             let alias = if from_base {
                 snapshot
