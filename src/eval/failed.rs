@@ -1059,7 +1059,11 @@ impl Scope {
         is_outer: impl Fn(&str) -> bool,
     ) {
         let (own, other) = (inner_bindings(inner), inner_bindings(outer));
-        if own.is_none() && other.is_none() {
+        let is_empty = |names: Option<&Arc<ObjectMap>>| names.is_none_or(|names| names.is_empty());
+        if is_empty(own) && is_empty(other) {
+            if let Some(names) = own.or(other) {
+                self.set(INNER_BINDINGS, Value::Object(Arc::clone(names), None));
+            }
             return;
         }
         let from_outer = |name: &str| is_outer(name) || !inner.contains_key(name);
