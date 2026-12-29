@@ -137,7 +137,10 @@ pub(super) enum OutputUse {
     RendersModule,
     /// It takes members of the module by name.
     ReadsMembers,
-    /// It uses the module as a value.
+    /// Its own members use `module` as a value, which carries the failed
+    /// members of the module, so using one of those reports it.
+    UsesModule,
+    /// It uses the module as a value in a way that can lose a failure.
     HoldsModule,
 }
 
@@ -887,6 +890,7 @@ impl Evaluator {
         }
         let mut reached: Vec<super::Name> = Vec::new();
         let mut reads: Vec<super::Name> = Vec::new();
+        let mut uses_module = false;
         // So does a member of `output` replace the one of a farther `output`.
         let mut replaced: Vec<super::Name> = Vec::new();
         for prop in output {
@@ -928,6 +932,10 @@ impl Evaluator {
                 .collect();
             let mut followed: Vec<super::Name> = Vec::new();
             while let Some(read) = own_reads.pop() {
+                if &*read == "module" {
+                    uses_module = true;
+                    continue;
+                }
                 let Some(local) = locals.iter().find(|local| local.name == read) else {
                     reads.push(read);
                     continue;
@@ -955,7 +963,11 @@ impl Evaluator {
                 reached.push(read);
             }
         }
-        Ok(OutputUse::ReadsMembers)
+        Ok(if uses_module {
+            OutputUse::UsesModule
+        } else {
+            OutputUse::ReadsMembers
+        })
     }
 
     /// The `output` properties of the modules `module` amends or extends,
