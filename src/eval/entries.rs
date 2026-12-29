@@ -1436,6 +1436,7 @@ impl Evaluator {
             );
         }
         if !has_modifier(&prop.modifiers, Modifier::Hidden) {
+            st.entry_names.remove(&*prop.name);
             if recovered {
                 let index = st
                     .map
@@ -1448,7 +1449,6 @@ impl Evaluator {
                     .unwrap_or_else(|| st.map.len());
                 shift_insert_at(&mut st.map, index, prop.name.as_ref().into(), value);
             } else {
-                st.entry_names.remove(&*prop.name);
                 st.map.insert(prop.name.as_ref().into(), value);
             }
         }
