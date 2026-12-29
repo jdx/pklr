@@ -661,6 +661,75 @@ impl Evaluator {
         }
     }
 
+    /// `module` with each property that amends an inherited explicit `null`
+    /// made to amend that `null`, or `None` when it has none. Amending `null`
+    /// gives a `Dynamic`, whatever the declared type, which that type then
+    /// judges. A property of a nullable type that no module gave a value is
+    /// not such a `null`: it amends the type's own default.
+    #[inline(never)]
+    fn amend_explicit_nulls(
+        &mut self,
+        module: &Module,
+        path: &Path,
+        inherited: &[Arc<Property>],
+    ) -> Option<Module> {
+        let mut amended = Vec::new();
+        for (index, entry) in module.body.iter().enumerate() {
+            let Entry::Property(prop) = entry else {
+                continue;
+            };
+            if prop.is_method
+                || prop.type_ann.is_some()
+                || has_modifier(&prop.modifiers, Modifier::Local)
+                || !inherited
+                    .iter()
+                    .rfind(|base| base.name == prop.name)
+                    .is_some_and(|base| base.body.is_none() && is_explicit_null(&base.value))
+            {
+                continue;
+            }
+            let ty = inherited
+                .iter()
+                .rev()
+                .filter(|base| base.name == prop.name)
+                .find_map(|base| base.type_ann.as_ref());
+            let mut prop = (**prop).clone();
+            match (&mut prop.value, &prop.body, ty) {
+                // An extending module's `new` is of the declared type.
+                (Some(value), _, _)
+                    if module.amends.is_some() && parser::has_untyped_result_new(value) =>
+                {
+                    parser::rewrite_untyped_result_new(value, &mut |entries| {
+                        Expr::New(Some("Dynamic".into()), entries, Vec::new())
+                    });
+                }
+                (None, Some(body), Some(ty)) => {
+                    let key = self.parent_module_key(module, path)?;
+                    let mut declaring = self.layered_module_scope(&key);
+                    if let Some(locals) = self.inherited_type_scope(path, &declaring) {
+                        declaring = locals;
+                    }
+                    self.parent_null_scopes
+                        .insert(union_body_identity(body), (Arc::clone(body), declaring));
+                    prop.type_ann = Some(ty.clone());
+                }
+                _ => continue,
+            }
+            amended.push((index, prop));
+        }
+        if amended.is_empty() {
+            return None;
+        }
+        let mut body = (*module.body).clone();
+        for (index, prop) in amended {
+            body[index] = Entry::Property(Arc::new(prop));
+        }
+        Some(Module {
+            body: Arc::new(body),
+            ..module.clone()
+        })
+    }
+
     /// Whether the modules `path` amends or extends declare the property
     /// `name`, one of `late_inherited`, with a type that has no default and
     /// never give it a value.
@@ -902,6 +971,12 @@ impl Evaluator {
             super_name,
         } = base;
         self.shadow_inherited_locals(module, path, &mut late_inherited_properties);
+        let resolved = (module.amends.is_some() || module.extends.is_some())
+            .then(|| super::lexical::resolve_inherited_names(module, &late_inherited_properties))
+            .flatten();
+        let module = resolved.as_ref().unwrap_or(module);
+        let from_nulls = self.amend_explicit_nulls(module, path, &late_inherited_properties);
+        let module = from_nulls.as_ref().unwrap_or(module);
 
         if (module.amends.is_some() || module.extends.is_some()) && super_members.is_none() {
             super_members = Some(base_obj.clone());
@@ -1329,6 +1404,14 @@ impl Evaluator {
                     depth,
                     &mut inherited_type_failures,
                 );
+                self.inherited_value_type_failures(
+                    body,
+                    &late_inherited_properties,
+                    &scope,
+                    type_scope,
+                    depth,
+                    &mut inherited_type_failures,
+                )?;
             }
 
             // Values are evaluated before these late inherited checks. Carry a
@@ -1355,9 +1438,8 @@ impl Evaluator {
                         && requested_output_fields
                             .as_ref()
                             .is_none_or(|fields| fields.contains(&prop.name));
-                    if rendered && depth == 0 {
-                        return Err(Error::Eval(message.clone()));
-                    }
+                    // Only rendering the module reads the member: an `output`
+                    // that renders something else does not fail with it.
                     out.shift_remove(prop.name.as_ref());
                     scope.set_member_poison(&prop.name, Some(message.clone()));
                     self.rendered_member_failed |= rendered;
@@ -1661,6 +1743,10 @@ impl Evaluator {
                 }
                 _ => prop,
             };
+            let prop = match effective_late_properties.get(&prop.name) {
+                Some(base) => keep_declaration(base, prop),
+                None => prop,
+            };
             effective_late_properties.insert(prop.name.clone(), prop);
         }
         let type_aliases = scope.flatten_type_aliases();
@@ -1859,6 +1945,65 @@ impl Evaluator {
                 failures.insert(prop.name.clone(), message);
             }
         }
+    }
+
+    /// Check each value this module inherits as it is against its declared type.
+    /// A module evaluated as a base leaves its own values unchecked, since the
+    /// module amending or extending it may replace them. A failure stays
+    /// attached to the member.
+    #[inline(never)]
+    fn inherited_value_type_failures(
+        &mut self,
+        body: &Body,
+        inherited: &[Arc<Property>],
+        scope: &Scope,
+        type_scope: &Scope,
+        depth: usize,
+        failures: &mut IndexMap<Name, String>,
+    ) -> Result<()> {
+        let overridden: HashSet<&str> = body
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Property(prop) => Some(&*prop.name),
+                _ => None,
+            })
+            .collect();
+        // A type is resolved in this module's scope, where a class or alias
+        // of its own could stand for the one the declaration names.
+        let own_types: Vec<&str> = body
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::ClassDef(name, ..) | Entry::TypeAlias(name, ..) => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        for prop in inherited {
+            if prop.is_method
+                || has_modifier(&prop.modifiers, Modifier::Local)
+                || overridden.contains(&*prop.name)
+                || failures.contains_key(&*prop.name)
+            {
+                continue;
+            }
+            let (Some(ty), Some(value)) = (&prop.type_ann, scope.get(&prop.name)) else {
+                continue;
+            };
+            if !own_types.is_empty() {
+                let names = type_reference_names(ty);
+                if own_types.iter().any(|name| names.contains(*name)) {
+                    continue;
+                }
+            }
+            match self.check_declared_property_type(prop, value, type_scope, depth) {
+                Ok(()) => {}
+                Err(Error::Eval(message)) if !is_deferred_constraint_evaluator_error(&message) => {
+                    failures.insert(prop.name.clone(), message);
+                }
+                Err(Error::Eval(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
     }
 
     /// Add to `inherited_type_failures` every effective property whose
@@ -4167,6 +4312,39 @@ mod late_binding_pass_tests {
         assert_eq!(longest_chain("o = new { v = outer.x }\nx = 1\n"), 1);
         assert_eq!(longest_chain("o = new { v = 1 }\nx = 1\n"), 0);
     }
+}
+
+/// Whether `value` is a literal `null`, read through the `local`s of the module
+/// that wrote it.
+fn is_explicit_null(value: &Option<Expr>) -> bool {
+    fn is_null(expr: &Expr) -> bool {
+        match expr {
+            Expr::Null => true,
+            Expr::TemplateLocals(_, inner) | Expr::LateLocals(_, inner) => is_null(inner),
+            _ => false,
+        }
+    }
+    value.as_ref().is_some_and(is_null)
+}
+
+/// `prop`, which replaces the inherited `base`, with what it keeps of that
+/// declaration for the modules that inherit it in turn: its type and being
+/// `hidden`.
+fn keep_declaration(base: &Property, prop: Arc<Property>) -> Arc<Property> {
+    let type_ann = base.type_ann.as_ref().filter(|_| prop.type_ann.is_none());
+    let hidden = has_modifier(&base.modifiers, Modifier::Hidden)
+        && !has_modifier(&prop.modifiers, Modifier::Hidden);
+    if prop.is_method || (type_ann.is_none() && !hidden) {
+        return prop;
+    }
+    let mut kept = Arc::unwrap_or_clone(prop);
+    if let Some(ty) = type_ann {
+        kept.type_ann = Some(ty.clone());
+    }
+    if hidden {
+        kept.modifiers.push(Modifier::Hidden);
+    }
+    Arc::new(kept)
 }
 
 /// Whether `prop` carries the `super` of the module that declared it.

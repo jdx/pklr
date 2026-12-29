@@ -30,6 +30,7 @@ mod expr;
 mod failed;
 mod glob;
 mod lambda_guard;
+mod lexical;
 mod listing;
 mod loading;
 mod mapping;

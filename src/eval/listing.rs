@@ -1000,7 +1000,7 @@ pub(super) const LISTING_ELEM_CLASS: &str = "\0listing_elem_class";
 
 /// An element expression, and the scope to evaluate it in. An untyped
 /// What reading an element not yet evaluated raises.
-const PENDING_ELEMENT: &str = "Listing element read before it was evaluated.";
+pub(super) const PENDING_ELEMENT: &str = "Listing element read before it was evaluated.";
 
 /// Whether `result` failed on an element still to come. While a generator or
 /// spread `may_add` elements, an index out of range may be one.

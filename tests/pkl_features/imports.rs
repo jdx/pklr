@@ -1451,7 +1451,10 @@ steps: Mapping<String, Step(check != null) | Group> = new Mapping<String, Step(c
     let err = pklr::eval_to_json(&dir.join("main.pkl"))
         .unwrap_err()
         .to_string();
-    assert!(err.contains("Expected Mapping entry of type"), "{err}");
+    assert!(
+        err.contains("Type constraint `check != null` violated."),
+        "{err}"
+    );
 }
 
 #[test]

@@ -1002,6 +1002,9 @@ impl Evaluator {
                 self.trace(site, &v);
                 Ok(v)
             }
+            Expr::Constraint(read, text) if text == super::lexical::BARE_NAME => {
+                self.eval_bare_name(read, scope, depth + 1)
+            }
             Expr::Constraint(inner, _) => self.eval_expr(inner, scope, depth + 1),
             Expr::Read(uri_expr, module_path) => {
                 let uri = self.eval_expr(uri_expr, scope, depth + 1)?;

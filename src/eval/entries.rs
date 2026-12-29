@@ -197,10 +197,16 @@ impl Evaluator {
             // from that class instead.
             let bound_class = scope.get(&listing_elem_class_binding(&prop.name)).is_some()
                 && owns_listing_bindings(scope, &prop.name, body);
+            // A body amending a parent's `null` is known by itself: a later
+            // amendment of the same member records its own state under the name.
+            // It makes a `Dynamic`, so the declared type gives it no members.
+            let from_parent_null = self
+                .parent_null_scopes
+                .contains_key(&union_body_identity(body));
             let inferred = prop
                 .type_ann
                 .as_ref()
-                .filter(|_| !bound_class)
+                .filter(|_| !bound_class && !from_parent_null)
                 .and_then(|ty| infer_amendment_members(ty, body, scope));
             // Inferring rewrites the body, which then has another identity
             // than the one the amended class recorded its listing bindings for.
@@ -267,11 +273,6 @@ impl Evaluator {
             // A member that holds no value starts from its declared type, and
             // a default read from that type here is not the one the declaration
             // gives when its names mean something else in this scope.
-            // A body amending a parent's `null` is known by itself: a later
-            // amendment of the same member records its own state under the name.
-            let from_parent_null = self
-                .parent_null_scopes
-                .contains_key(&union_body_identity(body));
             let recorded = if from_parent_null {
                 Some(UnionAmendState::ParentNull)
             } else {

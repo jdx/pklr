@@ -611,6 +611,10 @@ impl Evaluator {
                     || (value_checkable
                         && !self.eval_type_check(entry, value_ty, scope, depth + 1)?)
                 {
+                    // An entry that failed has an error of its own to report.
+                    if let Value::Failed(message) = entry {
+                        return Err(Error::Eval(message.to_string()));
+                    }
                     alternative_matches = false;
                     break;
                 }

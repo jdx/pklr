@@ -142,7 +142,7 @@ pub(super) struct BaseModule {
 
 /// The names `module` binds lexically: its locals, imports, classes and
 /// type aliases.
-fn lexical_names(module: &Module) -> Vec<String> {
+pub(super) fn lexical_names(module: &Module) -> Vec<String> {
     let imports = module.imports.iter().map(|import| {
         import.alias.clone().unwrap_or_else(|| {
             let last = import.uri.rsplit(['/', ':']).next().unwrap_or(&import.uri);
