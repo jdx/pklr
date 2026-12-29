@@ -7,6 +7,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Evaluates the last of `files`, a base module and those that inherit it.
 fn eval(files: &[(&str, &str)]) -> Result<serde_json::Value, String> {
+    eval_with(files, pklr::eval_to_json)
+}
+
+fn eval_with<T>(
+    files: &[(&str, &str)],
+    eval: impl Fn(&std::path::Path) -> pklr::Result<T>,
+) -> Result<T, String> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
         "pklr-inheriting-modules-{}-{}",
@@ -18,7 +25,7 @@ fn eval(files: &[(&str, &str)]) -> Result<serde_json::Value, String> {
         std::fs::write(dir.join(name), source).unwrap();
     }
     let (main, _) = files.last().unwrap();
-    let result = pklr::eval_to_json(&dir.join(main)).map_err(|error| error.to_string());
+    let result = eval(&dir.join(main)).map_err(|error| error.to_string());
     let _ = std::fs::remove_dir_all(&dir);
     result
 }
@@ -997,12 +1004,21 @@ fn a_member_that_fails_only_until_what_it_reads_is_bound_has_its_value() {
         ),
         Ok(serde_json::json!({"value": 3})),
     );
-    // Rendering the module reads it too, and keeps the order of its members.
+    // Rendering the module reads it too, and keeps the order of its members,
+    // which the text shows: parsed JSON sorts them.
     let child = format!("extends \"base.pkl\"\nx = 2\nresult = {late}\nlast = 4\n");
-    let rendered = run(&child, "").unwrap();
     assert_eq!(
-        rendered,
-        serde_json::json!({"x": 2, "derived": 2, "port": 80, "result": 3, "last": 4})
+        run(&child, ""),
+        Ok(serde_json::json!({"x": 2, "derived": 2, "port": 80, "result": 3, "last": 4}))
+    );
+    let child = format!("{child}output {{ renderer = new PcfRenderer {{}} }}\n");
+    assert_eq!(
+        eval_with(
+            &[("base.pkl", base), ("child.pkl", &child)],
+            pklr::eval_to_text
+        )
+        .as_deref(),
+        Ok("x = 2\nderived = 2\nport = 80\nresult = 3\nlast = 4\n")
     );
     let child = format!("amends \"base.pkl\"\nx = 2\nport = {late}\n");
     assert_eq!(
