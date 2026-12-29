@@ -1131,6 +1131,9 @@ fn a_mapping_default_amends_only_what_is_written_as_a_body() {
         "= module.o",
         "= if (true) o else o",
         "= if (true) o else new { m = 1 }",
+        "= if (true) new Dynamic { n = 5 } else o",
+        "= trace(o)",
+        "= if (true) new Mapping { default { y = 1 }; [\"n\"] = 5 } else o",
         "= let (c = false) if (c) new { m = 1 } else o",
         "= let (x = o) x",
         "= Map(\"n\", 5)",
@@ -1146,6 +1149,9 @@ fn a_mapping_default_amends_only_what_is_written_as_a_body() {
         "{ n = 5 }",
         "= new { n = 5 }",
         "= if (false) o else new { n = 5 }",
+        "= trace(new { n = 5 })",
+        "= let (_ = false) new { n = 5 }",
+        "= if (new Mapping { default { y = 1 }; [\"q\"] = o }[\"q\"].n == 5) new { n = 5 } else o",
     ] {
         assert_eq!(
             run(entry),
