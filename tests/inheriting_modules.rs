@@ -720,14 +720,25 @@ fn an_inherited_output_does_not_read_the_locals_of_the_child() {
 #[test]
 fn an_output_can_read_healthy_members_through_functions_and_other_members() {
     let base = "open module base\nport: UInt16 = 99999\nn: Int = 1\nq = module.n\n\
-                function get() = n\nfunction viaModule() = module.n\nfunction self() = module\n";
+                function get() = n\nfunction viaModule() = module.n\nfunction self() = module\n\
+                function bare() = port\nfunction indirect() = module.bare()\nfunction direct() = module.port\n";
     let run = |value: &str| {
         let child = format!("amends \"base.pkl\"\nn = 5\noutput {{ value = {value} }}\n");
         eval(&[("base.pkl", base), ("child.pkl", &child)])
     };
-    for value in ["module.get()", "module.viaModule()", "q"] {
+    for value in ["module.get()", "module.viaModule()", "module.q"] {
         assert_eq!(run(value), Ok(serde_json::json!(5)), "{value}");
     }
-    let error = run("module.self()").unwrap_err();
-    assert!(error.contains("`isBetween(0, 65535)` violated"), "{error}");
+    for value in [
+        "module.self()",
+        "module.bare()",
+        "module.indirect()",
+        "module.direct()",
+    ] {
+        let error = run(value).unwrap_err();
+        assert!(
+            error.contains("`isBetween(0, 65535)` violated"),
+            "{value}: {error}"
+        );
+    }
 }

@@ -858,9 +858,15 @@ impl Evaluator {
     /// How the `output` of `module`, its own or an inherited one, uses the
     /// module. One that takes members by name only meets a failed member if it
     /// reads it, directly or through another member. One that uses `module` as
-    /// a value can hold a copy that has lost the failure.
+    /// a value can hold a copy that has lost the failure, and so can a function
+    /// that reads a `failed` member.
     #[cold]
-    pub(super) fn output_use(&mut self, module: &Module, path: &Path) -> Result<OutputUse> {
+    pub(super) fn output_use(
+        &mut self,
+        module: &Module,
+        path: &Path,
+        failed: &dyn Fn(&str) -> bool,
+    ) -> Result<OutputUse> {
         let bases = self.base_modules(module, path)?;
         // Each with the module it is in, counted from the nearest.
         let entries: Vec<(usize, &Entry)> = std::iter::once(module)
@@ -900,8 +906,9 @@ impl Evaluator {
         if !output.iter().any(|(_, prop)| sets_value(prop)) {
             return Ok(OutputUse::RendersModule);
         }
-        let mut reached: Vec<(usize, super::Name)> = Vec::new();
-        let mut reads: Vec<(usize, super::Name)> = Vec::new();
+        // Each with the module that reads it, and whether a function does.
+        let mut reached: Vec<(usize, bool, super::Name)> = Vec::new();
+        let mut reads: Vec<(usize, bool, super::Name)> = Vec::new();
         let mut uses_module = false;
         // So does a member of `output` replace the one of a farther `output`.
         let mut replaced: Vec<super::Name> = Vec::new();
@@ -949,7 +956,7 @@ impl Evaluator {
                     continue;
                 }
                 let Some(local) = locals.iter().find(|local| local.name == read) else {
-                    reads.push((level, read));
+                    reads.push((level, false, read));
                     continue;
                 };
                 if !followed.contains(&read) {
@@ -958,8 +965,9 @@ impl Evaluator {
                 }
             }
         }
-        while let Some((level, read)) = reads.pop() {
-            if matches!(&*read, "module" | "this" | "outer" | "super" | "output")
+        while let Some((level, in_function, read)) = reads.pop() {
+            if (in_function && failed(&read))
+                || matches!(&*read, "module" | "this" | "outer" | "super" | "output")
                 || *read == *super::DYNAMIC_SIBLING_REF
                 // What a class reads is not looked up here.
                 || entries.iter().any(
@@ -968,15 +976,16 @@ impl Evaluator {
             {
                 return Ok(OutputUse::HoldsModule);
             }
-            let read = (level, read);
+            let read = (level, in_function, read);
             if !reached.contains(&read) {
-                for (level, prop) in members(&read.1, level) {
+                for (level, prop) in members(&read.2, level) {
                     let prop = Property {
                         value: prop.value.as_ref().map(|value| by_name(value, &[])),
                         ..(**prop).clone()
                     };
                     let names = super::property_and_type_reference_names(&prop);
-                    reads.extend(names.into_iter().map(|name| (level, name)));
+                    let in_function = in_function || prop.is_method;
+                    reads.extend(names.into_iter().map(|name| (level, in_function, name)));
                 }
                 reached.push(read);
             }
