@@ -1130,6 +1130,8 @@ fn a_mapping_default_amends_only_what_is_written_as_a_body() {
         "= o",
         "= module.o",
         "= if (true) o else o",
+        "= if (true) o else new { m = 1 }",
+        "= let (c = false) if (c) new { m = 1 } else o",
         "= let (x = o) x",
         "= Map(\"n\", 5)",
         "= new Dynamic { n = 5 }",
@@ -1140,7 +1142,11 @@ fn a_mapping_default_amends_only_what_is_written_as_a_body() {
             "{entry}"
         );
     }
-    for entry in ["{ n = 5 }", "= new { n = 5 }"] {
+    for entry in [
+        "{ n = 5 }",
+        "= new { n = 5 }",
+        "= if (false) o else new { n = 5 }",
+    ] {
         assert_eq!(
             run(entry),
             Ok(serde_json::json!({"r": {"a": {"n": 5, "z": 1}}})),
@@ -1219,4 +1225,22 @@ fn a_binding_with_the_value_of_a_failed_member_is_not_that_member() {
             .unwrap_err()
             .contains("`isBetween(0, 65535)` violated")
     );
+}
+
+#[test]
+fn a_binding_captured_before_the_module_has_a_failed_member_is_not_that_member() {
+    for (member, value) in [
+        ("hidden o = let (port = 3) () -> port", "module.o.apply()"),
+        (
+            "hidden o = let (port = 3) new Dynamic { held = port }",
+            "((module.o) { q = 2 }).held",
+        ),
+    ] {
+        let main = format!("{member}\nport = throw(\"boom\")\noutput {{ value = {value} }}\n");
+        assert_eq!(
+            eval(&[("main.pkl", &main)]),
+            Ok(serde_json::json!(3)),
+            "{member}"
+        );
+    }
 }
