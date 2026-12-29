@@ -118,6 +118,7 @@ impl<'a> Parser<'a> {
             TokenKind::KwWhen => {
                 self.advance();
                 self.expect(&TokenKind::LParen, "(")?;
+                let condition_at = self.here();
                 let condition = self.parse_expr()?;
                 self.expect(&TokenKind::RParen, ")")?;
                 let body = self.parse_generator_body(in_for)?;
@@ -129,6 +130,7 @@ impl<'a> Parser<'a> {
                 };
                 entries.push(Entry::WhenGenerator(WhenGenerator {
                     condition,
+                    at: condition_at,
                     body: body.into(),
                     else_body,
                 }));
@@ -177,6 +179,7 @@ impl<'a> Parser<'a> {
                     .reduce(|a, b| Expr::Binop(BinOp::And, ExprBox::new(a), ExprBox::new(b)))
                 {
                     body = vec![Entry::WhenGenerator(WhenGenerator {
+                        at: collection_at.clone(),
                         condition,
                         body: body.into(),
                         else_body: None,

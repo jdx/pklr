@@ -1319,11 +1319,12 @@ impl Evaluator {
                     unreachable!("only valued local properties are retried");
                 };
                 if let Some(message) = const_local_reads_non_const(prop, &st.non_const_members) {
+                    let mut message = EvalError::new(message);
+                    message.locate(prop.at.location());
                     if cx.binds_declared(&prop.name) {
-                        st.child_scope
-                            .declare_poisoned(prop.name.clone(), message.into());
+                        st.child_scope.declare_poisoned(prop.name.clone(), message);
                     } else {
-                        st.child_scope.poison(prop.name.clone(), message.into());
+                        st.child_scope.poison(prop.name.clone(), message);
                     }
                     st.failed_locals.swap_remove(retry_index);
                     continue;
@@ -1342,7 +1343,9 @@ impl Evaluator {
                 {
                     active_scope.poison(name.clone(), format!("undefined variable: {name}").into());
                 }
-                let result = self.eval_expr(expr, &active_scope, cx.depth);
+                let result = self
+                    .eval_expr(expr, &active_scope, cx.depth)
+                    .located(prop.at.location());
                 drop(active_scope);
                 match result {
                     Ok(value) => {

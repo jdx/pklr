@@ -354,6 +354,13 @@ fn a_value_that_a_when_generator_assigns_is_located_at_its_assignment() {
         7,
         5,
     );
+    // Which branch ran is not known, so the condition is reported.
+    fails_at(
+        "class C {\n  x: Int = 1\n}\n\ny = new C {\n  when (true) {\n    x = \"bad\"\n  } else {\n    x = 2\n  }\n}\n",
+        "Expected value of type `Int`",
+        6,
+        9,
+    );
 }
 
 #[test]
@@ -390,4 +397,26 @@ fn an_annotation_that_reflection_cannot_instantiate_is_located() {
         5,
         2,
     );
+}
+
+#[test]
+fn a_local_that_is_evaluated_again_is_located_where_it_is_declared() {
+    // The literal `new` has no place of its own.
+    fails_at(
+        "abstract class A {}\n\ny {\n  local x = new A {}\n  z = x\n}\n",
+        "abstract",
+        4,
+        9,
+    );
+}
+
+#[test]
+fn an_abstract_property_without_a_value_is_located() {
+    let base = "abstract module base\n\nabstract a: Int\n";
+    let (text, place) = failure(&[
+        ("main.pkl", "extends \"base.pkl\"\n\nabstract b: Int\n"),
+        ("base.pkl", base),
+    ]);
+    assert!(text.contains("abstract"), "{text}");
+    assert_eq!(place.map(|(_, line, _)| line), Some(3), "{text}");
 }

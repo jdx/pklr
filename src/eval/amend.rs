@@ -3508,7 +3508,7 @@ fn assigned_at(generator: &crate::parser::WhenGenerator, name: &str) -> At {
     collect(generator, name, &mut assignments);
     match assignments.as_slice() {
         [assigned] => assigned.at.clone(),
-        _ => generator.condition.location().into(),
+        _ => generator.at.clone(),
     }
 }
 

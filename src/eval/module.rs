@@ -2538,13 +2538,15 @@ impl Evaluator {
                                     "external property '{}' must be assigned a value in {}",
                                     prop.name,
                                     path.display()
-                                )));
+                                )))
+                                .located(prop.at.location());
                             } else if depth == 0 && !module_is_abstract(module) {
                                 return Err(Error::eval(format!(
                                     "abstract property '{}' must be assigned a value in {}",
                                     prop.name,
                                     path.display()
-                                )));
+                                )))
+                                .located(prop.at.location());
                             }
                             continue;
                         }

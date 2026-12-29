@@ -593,7 +593,7 @@ impl Entry {
         match self {
             Entry::Property(prop) => prop.at.location(),
             Entry::ForGenerator(generator) => generator.at.location(),
-            Entry::WhenGenerator(generator) => generator.condition.location(),
+            Entry::WhenGenerator(generator) => generator.at.location(),
             Entry::Spread(expr) | Entry::Elem(expr) => expr.location(),
             Entry::DynProperty(key, value) | Entry::Predicate(key, value) => {
                 key.location().or_else(|| value.location())
@@ -774,6 +774,8 @@ pub struct ForGenerator {
 #[derive(Debug, Clone, PartialEq)]
 pub struct WhenGenerator {
     pub condition: Expr,
+    /// Where the condition is written.
+    pub at: At,
     pub body: Body,
     pub else_body: Option<Body>,
 }
