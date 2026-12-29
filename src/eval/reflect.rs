@@ -1551,10 +1551,15 @@ impl Evaluator {
     /// The module that declares the type alias `name` of the module `namespace`:
     /// that one, or the nearest one it amends or extends that does.
     fn alias_module(&mut self, namespace: String, name: &str) -> String {
+        let own = namespace.clone();
         let declares = |this: &Self, namespace: &str| {
             this.module_declarations
                 .get(namespace)
-                .is_some_and(|all| find_declaration(all, name, false).is_some())
+                .and_then(|all| find_declaration(all, name, false))
+                // A `local` alias is not inherited.
+                .is_some_and(|found| {
+                    namespace == own || !found.modifiers.contains(&Modifier::Local)
+                })
         };
         if declares(self, &namespace) {
             return namespace;

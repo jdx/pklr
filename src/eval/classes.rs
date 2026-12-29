@@ -70,7 +70,19 @@ impl Evaluator {
         {
             return Err(Error::eval(message));
         }
+        // `m.A` can be an alias of the module imported as `m`.
+        let imported_alias =
+            parent_name
+                .and_then(|name| name.split_once('.'))
+                .and_then(|(root, member)| {
+                    let declaring = self.module_type_scope(scope.module_identity(root)?)?;
+                    let (name, _) = supertype_through_aliases(&declaring, member);
+                    let base = super::reflect_base::base_class(name)?;
+                    let is_declared = matches!(declaring.get(name), Some(Value::Object(..)));
+                    (name != member && !is_declared).then(|| format!("pkl:base#{base}"))
+                });
         let (parent_type_names, parent_type_identities) = match &parent_val {
+            _ if imported_alias.is_some() => (Vec::new(), imported_alias.into_iter().collect()),
             Some(Value::Object(_, Some(source))) => {
                 let names = source
                     .type_name
@@ -90,6 +102,15 @@ impl Evaluator {
             // snapshot bound to `module` does not carry; the marker lets
             // `new` accept them.
             _ if parent_name == Some("module") => (vec!["module".to_string()], Vec::new()),
+            // A class of `pkl:base` that has no value of its own, such as
+            // `Annotation`, is still the parent, also when an alias names it.
+            None | Some(Value::String(_)) => {
+                let base = parent_name
+                    .map(|name| name.rsplit('.').next().unwrap_or(name))
+                    .and_then(super::reflect_base::base_class);
+                let identity = base.map(|name| format!("pkl:base#{name}"));
+                (Vec::new(), identity.into_iter().collect())
+            }
             _ => (Vec::new(), Vec::new()),
         };
 

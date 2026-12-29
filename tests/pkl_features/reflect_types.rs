@@ -349,3 +349,17 @@ fn an_alias_parameter_stands_for_the_class_of_the_caller() {
     ]);
     assert_eq!(json, json!({"wrap": true, "same": true, "theirs": false}));
 }
+
+#[test]
+fn a_parent_that_another_module_names_by_an_alias_is_the_class() {
+    let json = with_files(&[
+        ("base.pkl", "open module base\ntypealias Ann = Annotation\n"),
+        (
+            "main.pkl",
+            "extends \"base.pkl\"\nimport \"base.pkl\"\nclass A extends Ann {}\n\
+             class B extends base.Ann {}\n\
+             n = List(new A {}, new B {}, 1).filterIsInstance(Annotation).length\n",
+        ),
+    ]);
+    assert_eq!(json, json!({"n": 2}));
+}
