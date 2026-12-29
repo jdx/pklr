@@ -383,6 +383,13 @@ impl Evaluator {
                 for (k, v) in this_map.iter() {
                     call_scope.set(k, v.clone());
                 }
+                // A method of the receiver reads those as its own members,
+                // which a function of the module does not.
+                if let Expr::Ident(name) = func_expr
+                    && self.is_method_of_object(this, name, &captured)
+                {
+                    call_scope.is_call = false;
+                }
                 // A `local` method of the receiver's class reads the receiver's
                 // `hidden` members too, which are not in its member map, and
                 // keeps it as `this` for the `local` methods it calls in turn.

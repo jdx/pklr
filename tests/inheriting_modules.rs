@@ -1034,3 +1034,26 @@ fn a_listing_that_holds_a_module_with_a_failed_member_keeps_its_default() {
         assert_eq!(run(value), Ok(serde_json::json!(1)), "{value}");
     }
 }
+
+#[test]
+fn a_method_called_by_another_one_reads_its_object_over_a_failed_member() {
+    let base = "open module base\nx: UInt16 = 5\nfunction ofModule() = () -> x\n\
+                class K {\n  x: Int = 3\n  function make() = () -> x\n\
+                \x20 function direct() = make()\n  function indirect() = direct()\n}\n\
+                function viaModule() = ofModule()\n\
+                hidden made = List(new K {}.direct(), new K {}.indirect(), \
+                 new Dynamic { x = 8; f = ofModule() }.f, viaModule(), module.viaModule())\n";
+    let run = |index: usize| {
+        let child = format!(
+            "extends \"base.pkl\"\nx = 99999\noutput {{ value = module.made[{index}].apply() }}\n"
+        );
+        eval(&[("base.pkl", base), ("child.pkl", &child)])
+    };
+    assert_eq!(run(0), Ok(serde_json::json!(3)));
+    assert_eq!(run(1), Ok(serde_json::json!(3)));
+    // A function of the module reads the module's, whatever calls it.
+    for index in [2, 3, 4] {
+        let error = run(index).unwrap_err();
+        assert!(error.contains("`isBetween(0, 65535)` violated"), "{error}");
+    }
+}

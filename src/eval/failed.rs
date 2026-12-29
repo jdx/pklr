@@ -1038,6 +1038,30 @@ impl Evaluator {
         Ok(scope)
     }
 
+    /// Whether the function that captured `captured` is the method `name` of
+    /// `this`, and `this` is not the module being output.
+    pub(super) fn is_method_of_object(
+        &self,
+        this: &Value,
+        name: &str,
+        captured: &Arc<ScopeMap>,
+    ) -> bool {
+        let Value::Object(members, source) = this else {
+            return false;
+        };
+        !self.module_copies.is_empty()
+            && matches!(members.get(name), Some(Value::Lambda(_, _, own))
+                if Arc::ptr_eq(own, captured))
+            && !source.as_ref().is_some_and(|source| source.is_module)
+            // An object being built has no source either.
+            && !matches!(captured.get("module"), Some(Value::Object(module, _))
+                if Arc::ptr_eq(module, members))
+            && !self
+                .module_copies
+                .iter()
+                .any(|copy| std::ptr::eq(copy.as_ptr(), Arc::as_ptr(members)))
+    }
+
     /// Remember `members` as those of a copy of the module being output, which
     /// is at `depth` 0.
     #[inline]

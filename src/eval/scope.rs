@@ -151,7 +151,8 @@ pub(crate) struct Scope {
     pub(super) this_aliases: Arc<FxHashSet<Name>>,
     pub(super) type_namespace: Option<String>,
     /// Whether this level holds what a call binds: its arguments, which are
-    /// declared, and the members of its receiver, which are not.
+    /// declared, and the members of its receiver, which are not. Not set for a
+    /// method that another one of its object calls by name.
     pub(super) is_call: bool,
     /// The module whose type aliases this scope holds, when it was built to
     /// walk one (see `alias_in_module`). An alias that module inherits is
