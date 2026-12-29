@@ -1677,7 +1677,11 @@ fn same_value(a: &Value, b: &Value) -> bool {
 /// amendment resolve names in the scope where the amendment was declared.
 /// Both scopes keep which of their names were declared in a body, so an entry's
 /// inherited members still resolve after those names.
-pub(super) fn mapping_amendment_scopes(source: &ObjectSource, current: &Scope) -> (Scope, Scope) {
+pub(super) fn mapping_amendment_scopes(
+    evaluator: &super::Evaluator,
+    source: &ObjectSource,
+    current: &Scope,
+) -> (Scope, Scope) {
     let captured = source.scope();
     let captured_declared = source.scope_declared();
     let current_declared = current.flatten_declared();
@@ -1716,8 +1720,10 @@ pub(super) fn mapping_amendment_scopes(source: &ObjectSource, current: &Scope) -
     for (key, ty) in current.flatten_type_aliases() {
         amendment.set_type_alias(key, ty);
     }
-    inherited.merge_inner_bindings(captured, &current_values);
-    amendment.merge_inner_bindings(&current_values, captured);
+    inherited.merge_inner_bindings(captured, &current_values, |_| false);
+    amendment.merge_inner_bindings(&current_values, captured, |_| false);
+    evaluator.poison_lost_members(&mut inherited, captured);
+    evaluator.poison_lost_members(&mut amendment, &current_values);
     // The inherited entries' headers read what they did where they were
     // written.
     inherited.generator_header = source.scope_header().0.clone();
