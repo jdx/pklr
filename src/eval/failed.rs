@@ -933,6 +933,43 @@ impl LateFailures {
         Ok(result)
     }
 
+    #[cold]
+    fn refreshed(&self, scope: &Scope) -> Result<Option<Scope>> {
+        let Some(Value::Object(stale, _)) =
+            scope.get("module").filter(|module| self.is_copy(module))
+        else {
+            return Ok(None);
+        };
+        let mut fresh = scope.clone();
+        for (name, held) in &scope.flatten() {
+            let value = if self.is_copy(held) {
+                Some(self.module.clone())
+            } else {
+                self.replace_copies(held)?
+            };
+            match value {
+                Some(value) if scope.is_declared(name) => fresh.declare(name, value),
+                Some(value) => fresh.set_name(name.clone(), value),
+                None => {}
+            }
+        }
+        for (name, message) in &self.members {
+            fresh.set_member_poison(name, Some(message.clone()));
+            // The scope can be flattened, so what tells the member from another
+            // binding of its name is the value it had.
+            let is_member = !self.locals.contains(name)
+                && matches!((scope.get(name), stale.get(&**name)), (Some(held), Some(member))
+                    if held.same_data(member));
+            if is_member {
+                if fresh.vars.contains_key(&**name) {
+                    Arc::make_mut(&mut fresh.vars).shift_remove(&**name);
+                }
+                fresh.poison(name.clone(), message.clone());
+            }
+        }
+        Ok(Some(fresh))
+    }
+
     /// Makes a read of a failed member in a function of the module raise its
     /// error, where the function has captured the value it had.
     #[cold]
@@ -1036,6 +1073,17 @@ impl Evaluator {
             failures.poison(&mut scope, captured)?;
         }
         Ok(scope)
+    }
+
+    /// `scope` with the module as it is in the end, if it holds an earlier copy
+    /// of it: an object that is amended evaluates its body again in the scope
+    /// it was written in.
+    #[inline]
+    pub(super) fn without_stale_module(&self, scope: &Scope) -> Result<Option<Scope>> {
+        match &self.late_failures {
+            Some(failures) => failures.refreshed(scope),
+            None => Ok(None),
+        }
     }
 
     /// Whether the function that captured `captured` is the method `name` of

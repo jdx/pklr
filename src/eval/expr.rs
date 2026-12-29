@@ -15,6 +15,12 @@ impl Evaluator {
     /// expressions evaluated, are answered here without allocating the boxed
     /// future that a recursive evaluation needs.
     pub(super) fn eval_expr(&mut self, expr: &Expr, scope: &Scope, depth: usize) -> Result<Value> {
+        if self.failed_seen
+            && depth <= self.max_depth
+            && let Some(scope) = self.without_stale_module(scope)?
+        {
+            return self.eval_expr(expr, &scope, depth);
+        }
         // Comparing values that hold a failed member can raise it, which
         // only the evaluator does.
         if depth <= self.max_depth
