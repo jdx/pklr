@@ -372,7 +372,12 @@ impl Evaluator {
 fn close_over(entries: &[Entry], scope: &Scope, index: usize) -> (Body, Surroundings) {
     let mut around = Surroundings::default();
     // A type is named by its own name, which a class or an import binds.
-    for name in referenced_roots(entries) {
+    let mut pending: Vec<Name> = referenced_roots(entries).into_iter().collect();
+    let mut seen: HashSet<Name> = HashSet::default();
+    while let Some(name) = pending.pop() {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
         let is_type = match scope.get(&name) {
             Some(Value::Object(_, Some(source))) if source.kind == ObjectKind::Class => true,
             _ => scope.get_type_alias(&name).is_some() || scope.module_identity(&name).is_some(),
@@ -385,6 +390,8 @@ fn close_over(entries: &[Entry], scope: &Scope, index: usize) -> (Body, Surround
         }
         if let Some(ty) = scope.get_type_alias(&name) {
             around.type_aliases.push((name.clone(), ty.clone()));
+            // What the alias names has to be there as well.
+            pending.extend(type_reference_names(ty));
         }
         if let Some(identity) = scope.module_identity(&name) {
             around.identities.push((name.clone(), identity.clone()));

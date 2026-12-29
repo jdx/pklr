@@ -267,3 +267,13 @@ fn a_type_constraint_in_an_amendment_reads_the_names_around_it() {
     let error = amended("let (v: Int(this < limit) = 9) v").unwrap_err();
     assert!(error.contains("`this < limit` violated"), "{error}");
 }
+
+#[test]
+fn an_amendment_names_types_through_aliases_around_it() {
+    let source = "import \"lib.pkl\"\nclass K { a: Int = 1 }\n\
+                  local typealias U = Int\nlocal typealias T = U\nlocal typealias L = K\n\
+                  r = (lib) { x = (1 as T) }\ns = (lib) { x = (new K {} as L).a }\n";
+    let json = eval(&[("lib.pkl", "x: Int = 0\n"), ("main.pkl", source)]).unwrap();
+    assert_eq!(json["r"]["x"], 1);
+    assert_eq!(json["s"]["x"], 1);
+}
