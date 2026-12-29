@@ -620,6 +620,7 @@ fn an_output_that_a_nearer_module_replaces_does_not_use_the_module() {
     }
     for child in [
         "",
+        "output { local value = 1 }",
         "output { value = super.value }",
         "output { renderer = new JsonRenderer {} }",
     ] {
