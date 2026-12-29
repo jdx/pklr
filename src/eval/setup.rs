@@ -137,6 +137,7 @@ impl Evaluator {
             settled_bodies: Vec::new(),
             failed_seen: false,
             late_failures: None,
+            module_copies: Vec::new(),
             defer_unresolved_names: false,
             unresolved_deferred: 0,
             last_unresolved: String::new(),
@@ -439,6 +440,7 @@ impl Evaluator {
         self.layered_scopes.clear();
         self.rendered_member_failed = false;
         self.late_failures = None;
+        self.module_copies.clear();
         self.module_methods.clear();
         self.reflected_modules.clear();
         self.partly_failing_imports.clear();
@@ -559,7 +561,7 @@ impl Evaluator {
             self.module_output.take(),
             std::mem::take(&mut self.mapping_key_values),
             std::mem::take(&mut self.deferred_const),
-            self.last_coerced.take(),
+            (self.last_coerced.take(), self.late_failures.take()),
             std::mem::take(&mut self.refs),
             std::mem::take(&mut self.module_declarations),
             std::mem::take(&mut self.parsed_declarations),

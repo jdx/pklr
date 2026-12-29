@@ -796,3 +796,71 @@ fn a_local_an_output_reads_hides_the_member_of_an_extending_module() {
         );
     }
 }
+
+#[test]
+fn a_value_equal_to_a_failed_member_is_not_taken_for_it() {
+    let base = "open module base\nport: UInt16 = 99999\nn: Int = 1\n\
+                m = Map(\"port\", 99999, \"ok\", 7)\nhidden bound = let (port = 99999) () -> port\n\
+                function get(key) = m[key]\nfunction same(port) = List(1).map((x) -> port)\n";
+    let other = "module other\nport: Int = 99999\nfunction get() = module.port\n";
+    let run = |value: &str| {
+        let child = format!(
+            "amends \"base.pkl\"\nimport \"other.pkl\"\nlocal data = Map(\"port\", 99999, \"label\", \"ok\")\n\
+             output {{ value = {value} }}\n"
+        );
+        eval(&[
+            ("base.pkl", base),
+            ("other.pkl", other),
+            ("child.pkl", &child),
+        ])
+    };
+    for (value, expected) in [
+        ("module.m[\"ok\"]", serde_json::json!(7)),
+        ("module.get(\"port\")", serde_json::json!(99999)),
+        ("data", serde_json::json!({"port": 99999, "label": "ok"})),
+        ("module.bound.apply()", serde_json::json!(99999)),
+        ("module.same(99999)", serde_json::json!([99999])),
+        ("other.get()", serde_json::json!(99999)),
+    ] {
+        assert_eq!(run(value), Ok(expected), "{value}");
+    }
+}
+
+#[test]
+fn an_output_never_reads_the_inherited_value_that_a_failed_one_replaces() {
+    let base = "open module base\nport: Int = 1\nn: Int = 1\nfunction bare() = port\n\
+                hidden viaModule = () -> module.port\nfunction pick(b) = if (b) n else port\n";
+    let run = |value: &str| {
+        let child =
+            format!("amends \"base.pkl\"\nport = throw(\"boom\")\noutput {{ value = {value} }}\n");
+        eval(&[("base.pkl", base), ("child.pkl", &child)])
+    };
+    for value in ["module.n", "module.pick(true)"] {
+        assert_eq!(run(value), Ok(serde_json::json!(1)), "{value}");
+    }
+    for value in [
+        "module.port",
+        "module.bare()",
+        "module.viaModule.apply()",
+        "module.pick(false)",
+    ] {
+        let error = run(value).unwrap_err();
+        assert!(error.contains("boom"), "{value}: {error}");
+    }
+}
+
+#[test]
+fn a_deeply_nested_copy_of_the_module_reports_its_failed_member() {
+    let base = "open module base\nport: UInt16 = 99999\nn: Int = 1\n";
+    let nested = format!("{}module{}", "List(".repeat(65), ")".repeat(65));
+    let run = |name: &str| {
+        let child = format!(
+            "amends \"base.pkl\"\nlocal nested = {nested}\noutput {{ value = nested{}.{name} }}\n",
+            ".first".repeat(65)
+        );
+        eval(&[("base.pkl", base), ("child.pkl", &child)])
+    };
+    assert_eq!(run("n"), Ok(serde_json::json!(1)));
+    let error = run("port").unwrap_err();
+    assert!(error.contains("`isBetween(0, 65535)` violated"), "{error}");
+}

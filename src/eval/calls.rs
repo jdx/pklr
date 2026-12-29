@@ -368,7 +368,7 @@ impl Evaluator {
 
         // Lambda call
         if let Value::Lambda(params, body, captured) = func_val {
-            let mut call_scope = self.call_scope(&captured);
+            let mut call_scope = self.call_scope(&captured)?;
             // If we're inside a method call context (scope has `this` as an Object),
             // layer the instance's properties so local functions see overridden values
             if let Some(this @ Value::Object(this_map, _)) = scope.get("this") {
@@ -465,7 +465,7 @@ impl Evaluator {
             if let Some(message) = self.lambda_guard_error(captured) {
                 return Err(Error::eval(message.to_string()));
             }
-            let mut call_scope = self.call_scope(captured);
+            let mut call_scope = self.call_scope(captured)?;
             // Layer in all instance properties, including lambdas, so local
             // functions called by this method see overrides.
             for (k, v) in map.iter() {
@@ -990,7 +990,7 @@ impl Evaluator {
                 if let Some(message) = self.lambda_guard_error(captured) {
                     return Err(Error::eval(message.to_string()));
                 }
-                let mut call_scope = self.call_scope(captured);
+                let mut call_scope = self.call_scope(captured)?;
                 for (param, arg) in params.iter().zip(args.iter()) {
                     call_scope.declare(param, arg.clone());
                 }
@@ -1041,7 +1041,7 @@ impl Evaluator {
         if let Some(message) = self.lambda_guard_error(captured) {
             return Err(Error::eval(message.to_string()));
         }
-        let mut call_scope = self.call_scope(captured);
+        let mut call_scope = self.call_scope(captured)?;
         if let Some(Value::Object(this_map, _)) = caller.get("this") {
             for (k, v) in this_map.iter() {
                 if call_scope.get(k).is_none() {
@@ -1161,7 +1161,7 @@ impl Evaluator {
         if let Some(message) = self.lambda_guard_error(captured) {
             return Err(Error::eval(message.to_string()));
         }
-        let mut call_scope = self.call_scope(captured);
+        let mut call_scope = self.call_scope(captured)?;
         if let Some(this @ Value::Object(this_map, _)) = caller.get("this") {
             // Only the base's members late bind: a `local` of the declaring
             // module is lexical, and a same-named child member leaves it be.
@@ -1229,7 +1229,7 @@ impl Evaluator {
             if let Some(message) = self.lambda_guard_error(captured) {
                 return Err(Error::eval(message.to_string()));
             }
-            let mut scope = self.call_scope(captured);
+            let mut scope = self.call_scope(captured)?;
             for (param, arg) in params.iter().zip(args.iter()) {
                 scope.declare(param, arg.clone());
             }
