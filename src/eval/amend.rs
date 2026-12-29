@@ -803,7 +803,7 @@ impl Evaluator {
                         // The value is wrong, not the declaration.
                         let assigned = self
                             .value_at(unlifted_overlay, &prop.name)
-                            .or_else(|| self.value_at(base_entries, &prop.name))
+                            .or_else(|| self.base_value_at(base_source, &prop.name))
                             .unwrap_or_else(|| prop.at.clone());
                         mismatch.locate(assigned.location());
                         Some(mismatch)
@@ -3651,10 +3651,9 @@ impl Evaluator {
         entries.iter().rev().find_map(|entry| {
             let Entry::WhenGenerator(generator) = entry else {
                 let prop = assignment(entry, name)?;
-                let at = prop.at.clone();
                 return Some(match &prop.value {
-                    Some(value) => self.lifted_value_at(value, at),
-                    None => at,
+                    Some(value) => self.lifted_value(value, &prop.at).at,
+                    None => prop.at.clone(),
                 });
             };
             if !when_mentions(generator, name) {
@@ -3668,25 +3667,77 @@ impl Evaluator {
         })
     }
 
+    /// [`value_at`](Self::value_at) for an object that is amended. A `when` of
+    /// an earlier amendment that left the member alone took the place of what
+    /// it kept, which is in the object that amendment amended.
+    fn base_value_at(&self, source: &ObjectSource, name: &str) -> Option<At> {
+        for (index, entry) in source.entries.iter().enumerate().rev() {
+            let Some(at) = self.value_at(std::slice::from_ref(entry), name) else {
+                continue;
+            };
+            let kept = match entry {
+                Entry::Property(prop) => prop
+                    .value
+                    .as_ref()
+                    .is_some_and(|value| self.lifted_value(value, &prop.at).keeps_base),
+                _ => false,
+            };
+            if kept
+                && let Some(Some(scope)) = source.entry_scopes.get(index)
+                && let Some(Value::Object(_, Some(amended))) = scope.values.get("super")
+            {
+                return self.base_value_at(amended, name).or(Some(at));
+            }
+            return Some(at);
+        }
+        None
+    }
+
     /// Where `value`, assigned at `at`, is from: the branch that ran of a `when`
     /// that [`when_value`] made an `if`, and `at` for any other value.
-    fn lifted_value_at(&self, mut value: &Expr, at: At) -> At {
-        while let Expr::Let(_, _, body) = value {
-            value = body;
-        }
+    fn lifted_value(&self, value: &Expr, at: &At) -> Lifted {
         // An `if` in the source is after the name it is assigned to. The
         // condition of a `when` is before what the generator assigns.
-        if let Expr::If(condition, then_expr, else_expr) = value
+        if let Expr::If(condition, then_expr, else_expr) = without_locals(value)
             && let (Some(condition), Some(assigned)) = (condition.location(), at.location())
             && Arc::ptr_eq(&condition.source, &assigned.source)
             && condition.offset <= assigned.offset
             && let Some(held) = self.condition_held(Some(condition))
         {
             let branch = if held { then_expr } else { else_expr };
-            return self.lifted_value_at(branch, branch.location().into());
+            let at = branch.location().into();
+            // The `super.x` of [`super_member`], which the source has no place for.
+            if matches!(without_locals(branch), Expr::Field(base, _)
+                if matches!(&**base, Expr::Ident(base) if base == "super" && base.location().is_none()))
+            {
+                return Lifted {
+                    at,
+                    keeps_base: true,
+                };
+            }
+            return self.lifted_value(branch, &at);
         }
-        at
+        Lifted {
+            at: at.clone(),
+            keeps_base: false,
+        }
     }
+}
+
+/// Where a value is from, and whether it is what the amended object had.
+struct Lifted {
+    at: At,
+    keeps_base: bool,
+}
+
+/// `expr` without the locals bound around it.
+fn without_locals(mut expr: &Expr) -> &Expr {
+    while let Expr::Let(_, _, inner) | Expr::TemplateLocals(_, inner) | Expr::LateLocals(_, inner) =
+        expr
+    {
+        expr = inner;
+    }
+    expr
 }
 
 /// The property `entry` is, where it gives the member `name` a value.

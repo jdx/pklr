@@ -610,3 +610,45 @@ fn an_inherited_generator_that_did_not_run_is_not_blamed() {
         );
     }
 }
+
+#[test]
+fn generators_of_several_amendments_that_did_not_run_are_not_blamed() {
+    let base = "class C {\n  x: Int = if (z == 1) 1 else \"bad\"\n  z: Int = 1\n}\nb = new C {}\n";
+    let amended = "c = (b) {\n  when (false) {\n    x = 3\n  }\n}\nd = (c) {\n  when (false) {\n    x = 4\n  }\n}\ne = (d) {\n  when (false) {\n    x = 5\n  }\n}\n";
+    let message = "Expected value of type `Int`";
+    fails_at(
+        &format!("{base}{amended}y = (e) {{ z = 2 }}\n"),
+        message,
+        2,
+        3,
+    );
+    // The amendment that changes `z` has a generator of its own.
+    fails_at(
+        &format!("{base}{amended}y = (e) {{\n  z = 2\n  when (false) {{\n    x = 6\n  }}\n}}\n"),
+        message,
+        2,
+        3,
+    );
+    // The one in the middle ran.
+    fails_at(
+        "class C {\n  x: Int = 1\n  z: Int = 1\n}\nlocal on = true\nb = new C {}\nc = (b) {\n  when (on) {\n    x = if (z == 1) 3 else \"bad\"\n  }\n}\nd = (c) {\n  when (!on) {\n    x = 4\n  }\n}\ny = (d) { z = 2 }\n",
+        message,
+        9,
+        5,
+    );
+}
+
+#[test]
+fn a_generator_that_reads_a_local_an_amendment_shadows_is_blamed_only_when_it_ran() {
+    // The value the generator gives is wrapped to keep reading the first `n`.
+    for (on, line, column) in [("false", 2, 3), ("true", 9, 5)] {
+        fails_at(
+            &format!(
+                "class C {{\n  x: Int = if (w == 1) 1 else \"bad\"\n  w: Int = 1\n}}\nb = new C {{}}\nc = (b) {{\n  local n = 3\n  when ({on}) {{\n    x = if (w == 1) n else \"bad\"\n  }}\n}}\nd = (c) {{\n  local n = 9\n  w = 1\n}}\ny = (d) {{ w = 2 }}\n"
+            ),
+            "Expected value of type `Int`",
+            line,
+            column,
+        );
+    }
+}
