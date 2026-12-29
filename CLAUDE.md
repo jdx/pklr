@@ -37,7 +37,7 @@ Source (.pkl) → lexer.rs (tokens) → parser.rs (AST) → eval.rs (Value) → 
 - **`src/eval.rs`** — The `Evaluator` struct and its module tree. Its methods live in `src/eval/` by concern: `setup.rs` (construction, configuration, host IO), `loading.rs` (finding, fetching and caching modules), `package.rs` (packages), `module.rs` (module bodies and the late-binding passes), `entries.rs` (properties and object entries), `amend.rs` (amending objects), `members.rs` (`super` and member reads), `listing.rs` and `mapping.rs`, `classes.rs` and `typecheck.rs` (classes, type aliases, type checks), `expr.rs` (expressions), `calls.rs` (functions, methods, lambdas, builtins), `converters.rs` (output converters), and `lambda_guard.rs` (const-local lambda guards). Two-pass evaluation: collects `local` variables first, then evaluates non-local entries. Recursion depth is capped at 32 on the caller's stack; an entry point that reaches the cap (or a stack-byte budget) runs again on a 256 MiB thread with a cap of 50000 and a stack-bytes guard (`src/stack.rs`). Built-in functions: `List()`, `Map()`, `Set()`. Supports string interpolation, lambda expressions, method calls on values, import/amends resolution, and null-safe access
 - **`src/reader.rs`** and **`src/external_reader.rs`** — `ModuleReader` and `ResourceReader` for host URI schemes, and Pkl's external reader protocol (MessagePack over a child's stdio, `external-readers` feature). Reader modules load through virtual paths under `reader_root(scheme)` in `eval/loading.rs`, sharing the `modulepath:` machinery for relative imports, so a module's identity is its URI
 - **`src/value.rs`** — `Value` enum (Null, Bool, Int, Float, String, Object, List). Uses `IndexMap` for ordered object keys. Converts to/from `serde_json::Value`
-- **`src/error.rs`** — Error types using `miette` for pretty diagnostics with source context
+- **`src/error.rs`** — Error types using `jdx-err` for pretty diagnostics with source context
 
 ## Testing
 
@@ -53,7 +53,7 @@ Source (.pkl) → lexer.rs (tokens) → parser.rs (AST) → eval.rs (Value) → 
 
 - No emoji in commits or code (per communique.toml)
 - Conventional commits for changelog generation (git-cliff)
-- Dependencies: `fancy-regex` (pkl `Regex`, which needs backreferences and lookaround), `indexmap` (ordered maps), `md-5`, `sha1`, `sha2` (`String.md5`/`sha1`/`sha256`), `miette` (error diagnostics), `rustc-hash` (fast hasher for evaluator scopes), `serde_json` (JSON output), `thiserror` (error derive)
+- Dependencies: `fancy-regex` (pkl `Regex`, which needs backreferences and lookaround), `indexmap` (ordered maps), `md-5`, `sha1`, `sha2` (`String.md5`/`sha1`/`sha256`), `jdx-err` (error diagnostics), `rustc-hash` (fast hasher for evaluator scopes), `serde_json` (JSON output), `thiserror` (error derive)
 - Property modifiers: `Local` affects evaluation. `const` is checked at parse time by `src/parser/validate.rs` (a const scope, such as a class body, type alias or `const` member, may read only `const` members), and `const`/`fixed` on a subclass's redeclared property must match its parent (`validate.rs` for in-module parents, `eval_class_def` for imported ones)
 
 ## Replies about fixes

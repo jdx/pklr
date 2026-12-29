@@ -16,7 +16,7 @@ default = [
   "native-io",
   "http",
   "package-zip",
-  "miette-diagnostics",
+  "diagnostics",
 ]
 # The evaluator without any host IO. Embedders supply their own
 # `EvalCapabilities`.
@@ -27,7 +27,7 @@ native-io = ["eval-core"]
 http = ["native-io", "dep:rustls", "dep:ureq"]
 # `package://` zip archives.
 package-zip = ["eval-core", "dep:zip"]
-miette-diagnostics = ["dep:miette"]
+diagnostics = ["dep:jdx-err"]
 # Optional and additive: a reqwest HTTP backend that fetches on tokio.
 # The legacy `async` feature below additionally enables async evaluation entry
 # points that run on tokio's blocking pool.
@@ -43,9 +43,9 @@ external-readers = ["native-io", "dep:rmpv"]
 [dependencies]
 fancy-regex = { version = "0.21", optional = true }
 indexmap    = { version = "2", optional = true }
-libm        = "0.2.16"
+jdx-err    = { version = "0.1", features = ["derive"], optional = true }
+libm       = "0.2.16"
 md-5       = { version = "0.11", optional = true }
-miette     = { version = "7", features = ["derive"], optional = true }
 rmpv       = { version = "1", optional = true }
 rustc-hash = { version = "2", optional = true }
 serde_json = { version = "1", optional = true }
