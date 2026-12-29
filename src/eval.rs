@@ -141,6 +141,9 @@ pub struct Evaluator {
     /// Whether any [`Value::Failed`] member was made, so reads that look for
     /// failed members can be skipped until one exists.
     failed_seen: bool,
+    /// The members of the module being output that failed a type check after
+    /// functions and other members had read them.
+    late_failures: Option<Arc<failed::LateFailures>>,
     /// Set for the last retry of a body's failed properties: a bare name
     /// that still does not resolve then becomes a failed member.
     defer_unresolved_names: bool,
