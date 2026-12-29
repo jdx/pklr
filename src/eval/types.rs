@@ -1175,7 +1175,12 @@ pub(super) fn missing_property_message(
     scope: &Scope,
     module_names: &HashMap<String, String>,
 ) -> String {
+    // A nearer binding of an import's name need not be a module.
+    let is_module = source.as_deref().is_none_or(|source| {
+        source.is_module || source.type_identity.as_deref() == Some(reflect::MODULE)
+    });
     if let Expr::Ident(root) = obj_expr
+        && is_module
         && let Some(identity) = scope.module_identity(root)
     {
         return format!(

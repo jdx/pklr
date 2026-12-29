@@ -104,8 +104,14 @@ impl Evaluator {
         }
         let name = match ty {
             TypeExpr::Named(name) => name.as_str(),
-            // A generic alias may stand for a class.
-            TypeExpr::Generic(name, _) => return reflect_base::base_class(name).is_none(),
+            TypeExpr::Generic(name, args) => {
+                return match self.applied_alias(scope, name, args) {
+                    Some((target, declaring)) => {
+                        self.class_argument_accepts(class, &target, &declaring, expanding + 1)
+                    }
+                    None => reflect_base::base_class(name).is_none(),
+                };
+            }
             _ => return false,
         };
         if string_literal_type_value(name).is_some() || name == "nothing" {
@@ -163,6 +169,44 @@ impl Evaluator {
             .is_none_or(|name| self.class_extends(identity, inherited, &format!("pkl:base#{name}")))
     }
 
+    /// The type that the generic alias `name` applied to `args` stands for, with
+    /// the scope it resolves in. `None` when `name` is no such alias.
+    fn applied_alias(
+        &mut self,
+        scope: &Scope,
+        name: &str,
+        args: &[crate::parser::TypeExpr],
+    ) -> Option<(crate::parser::TypeExpr, Scope)> {
+        use crate::parser::TypeExpr;
+        let (declaring, name) = match name.split_once('.') {
+            Some((module, member)) => {
+                let identity = scope.module_identity(module)?.clone();
+                (self.module_type_scope(&identity)?, member)
+            }
+            None => match self.inherited_alias(scope, name) {
+                Some((_, declaring)) => (declaring, name),
+                None => (scope.clone(), name),
+            },
+        };
+        let written = declaring.get_type_alias(&typecheck::generic_alias_key(name))?;
+        let TypeExpr::Generic(params, body) = written else {
+            return None;
+        };
+        let params: Vec<&str> = params.split(',').collect();
+        let body = body.first()?;
+        if params.len() != args.len() {
+            return None;
+        }
+        // A parameter alone is its argument, where that is written.
+        if let TypeExpr::Named(body) = body
+            && let Some(index) = params.iter().position(|param| param == body)
+        {
+            return Some((args[index].clone(), scope.clone()));
+        }
+        let inner = typecheck::alias_parameter_scope(&declaring, scope, &params, args);
+        Some((body.clone(), inner))
+    }
+
     /// The class of `pkl:base` that the class a module declares, with this
     /// identity, extends.
     fn declared_base_class(&self, identity: &str) -> &'static str {
@@ -218,12 +262,11 @@ impl Evaluator {
             if let Some(message) = poisoned_member_error(Some(source), name) {
                 return Some(Err(message));
             }
-            (source
-                .evaluated_properties
-                .iter()
-                .any(|property| **property == *name)
-                && !is_entry_only(source, name))
-            .then(|| members.get(name).cloned().map(Ok))?
+            let is_entry = source
+                .entry_names
+                .as_ref()
+                .is_some_and(|entries| entries.contains(name));
+            (!is_entry).then(|| members.get(name).cloned().map(Ok))?
         })
     }
 
@@ -240,15 +283,12 @@ impl Evaluator {
         check_typed_class(class)?;
         // The instances of a few classes, such as `RegexMatch`, are native values
         // whose class has no declaration here.
-        if let Some(name) = class.type_identity.as_deref().and_then(base_class_name)
-            && !output::BUILTIN_CLASS_NAMES.contains(&name)
-        {
+        let base_name = class.type_identity.as_deref().and_then(base_class_name);
+        if base_name.is_some_and(|name| !output::BUILTIN_CLASS_NAMES.contains(&name)) {
             return Err(unsupported_class(class));
         }
-        let definition = match (class.type_name.as_deref(), class.entries.is_empty()) {
-            (Some(name), _) if output::BUILTIN_CLASS_NAMES.contains(&name) => {
-                self.builtin_class(name)?
-            }
+        let definition = match (base_name, class.entries.is_empty()) {
+            (Some(name), _) => self.builtin_class(name)?,
             (_, false) => args.first().cloned(),
             _ => self
                 .class_definition(class)
@@ -343,20 +383,6 @@ impl Evaluator {
             depth + 1,
         )
     }
-}
-
-/// Whether the body of a `Dynamic` gives `name` only as the key of an entry
-/// (`["name"] = 1`), which is stored like a property.
-fn is_entry_only(source: &ObjectSource, name: &str) -> bool {
-    let mut is_entry = false;
-    for entry in source.entries.iter() {
-        match entry {
-            Entry::Property(property) if *property.name == *name => return false,
-            Entry::DynProperty(Expr::String(key), _) if **key == *name => is_entry = true,
-            _ => {}
-        }
-    }
-    is_entry
 }
 
 /// Whether the class `declared` declares its property `name` as `hidden`,

@@ -210,7 +210,6 @@ impl Evaluator {
             module_declarations: HashMap::default(),
             parsed_declarations: HashMap::default(),
             reflecting_classes: Vec::new(),
-            declared_stdlib_names: HashSet::default(),
             reflection: reflect::Reflection::default(),
             grew: false,
         }

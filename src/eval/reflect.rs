@@ -107,6 +107,59 @@ pub(super) fn is_external_class(source: &ObjectSource) -> bool {
         .is_some_and(|class| class.modifiers.contains(&"external"))
 }
 
+fn is_module_mirror(source: &ObjectSource) -> bool {
+    source.type_identity.as_deref() == Some("pkl:reflect#Module")
+}
+
+/// Whether `name` is a member of a `Module` mirror that is described when read.
+fn is_computed_member(name: &str) -> bool {
+    matches!(name, "classes" | "typeAliases")
+}
+
+impl Evaluator {
+    /// The class to amend for the class value `class` of a standard library
+    /// module that holds none of the class's members: `None` when `class` is not
+    /// one, and an error when it has no instances to amend.
+    pub(super) fn amendable_stdlib_class(&mut self, class: &ObjectSource) -> Result<Option<Value>> {
+        let identity = class.type_identity.as_deref().unwrap_or_default();
+        let external = |name: &str| {
+            Error::Eval(format!(
+                "Cannot instantiate, or amend an instance of, external class `{name}`."
+            ))
+        };
+        if class.kind != ObjectKind::Class {
+            return match identity {
+                "pkl:base#TypeAlias" => Err(external("TypeAlias")),
+                _ => Ok(None),
+            };
+        }
+        let base = super::instances::base_class_name(identity);
+        let declared = match base {
+            Some(name) => reflect_base::find(&BASE, name),
+            None => mirror_class_name(identity)
+                .and_then(|(library, name)| reflect_base::find(library, name)),
+        };
+        let Some(declared) = declared else {
+            return Ok(None);
+        };
+        let name = qualified_class_name(Some(identity), class.type_name.as_deref().unwrap_or(""));
+        if declared.modifiers.contains(&"abstract") {
+            return Err(Error::Eval(format!(
+                "Cannot instantiate abstract class `{name}`."
+            )));
+        }
+        if declared.modifiers.contains(&"external") {
+            return Err(external(&name));
+        }
+        match base {
+            Some(name) if class.entries.is_empty() => Ok(self.builtin_class(name)?.filter(
+                |class| matches!(class, Value::Object(_, Some(s)) if !s.entries.is_empty()),
+            )),
+            _ => Ok(None),
+        }
+    }
+}
+
 /// Whether `value` is the `pkl:reflect` module object.
 pub(super) fn is_module(value: &Value) -> bool {
     matches!(value, Value::Object(_, Some(source)) if source.type_identity.as_deref() == Some(MODULE))
@@ -1011,6 +1064,23 @@ impl Evaluator {
         Ok(Value::Object(members, Some(Arc::new(source))))
     }
 
+    /// What `method`, one of `hasProperty`, `getProperty` and
+    /// `getPropertyOrNull`, returns for a member `name` of `mirror` that
+    /// [`Self::module_mirror_member`] answers.
+    pub(super) fn module_mirror_property(
+        &mut self,
+        mirror: &ObjectSource,
+        method: &str,
+        name: &str,
+        depth: usize,
+    ) -> Option<Result<Value>> {
+        if method == "hasProperty" {
+            return (is_module_mirror(mirror) && is_computed_member(name))
+                .then_some(Ok(Value::Bool(true)));
+        }
+        self.module_mirror_member(mirror, name, &Scope::default(), depth)
+    }
+
     /// `classes` or `typeAliases` of a `Module` mirror, which are described when
     /// they are read: each class describes everything it refers to.
     pub(super) fn module_mirror_member(
@@ -1020,9 +1090,7 @@ impl Evaluator {
         scope: &Scope,
         depth: usize,
     ) -> Option<Result<Value>> {
-        if !matches!(field, "classes" | "typeAliases")
-            || mirror.type_identity.as_deref() != Some("pkl:reflect#Module")
-        {
+        if !is_computed_member(field) || !is_module_mirror(mirror) {
             return None;
         }
         let Some(Value::String(identity)) = mirror.scope().get(REFLECTED_MODULE) else {
@@ -1033,7 +1101,12 @@ impl Evaluator {
             Ok(parsed) => parsed,
             Err(error) => return Some(Err(error)),
         };
-        let scope = self.reflected_scope(&parsed, &namespace, scope);
+        // Types resolve in the module, and not where its mirror is read.
+        let own = (scope.type_namespace.as_deref() != Some(&*namespace)
+            && !self.reflected_modules.contains_key(&namespace))
+        .then(|| self.module_type_scope(&namespace))
+        .flatten();
+        let scope = self.reflected_scope(&parsed, &namespace, own.as_ref().unwrap_or(scope));
         self.reflection.modules += 1;
         let mirrors = self.declaration_mirrors(&namespace, field == "classes", &scope, depth);
         self.reflection.modules -= 1;
@@ -1068,7 +1141,10 @@ impl Evaluator {
             let mirrored = if classes {
                 let class = match scope.get(name) {
                     Some(class @ Value::Object(_, Some(source)))
-                        if source.kind == ObjectKind::Class =>
+                        // The module may see another class under the name.
+                        if source.kind == ObjectKind::Class
+                            && source.type_identity.as_deref()
+                                == Some(&*format!("{namespace}.{name}")) =>
                     {
                         Some(class.clone())
                     }

@@ -887,6 +887,9 @@ impl Evaluator {
                 name @ ("hasProperty" | "getProperty" | "getPropertyOrNull"),
             ) if source.kind != ObjectKind::Mapping => {
                 let wanted = require_str_arg(args, 0, name)?;
+                if let Some(member) = self.module_mirror_property(source, name, wanted, depth) {
+                    return member.map(Some);
+                }
                 if let Some(message) = poisoned_member_error(Some(source.as_ref()), wanted) {
                     return match name {
                         "hasProperty" => Ok(Some(Value::Bool(true))),

@@ -345,3 +345,203 @@ typealias Classes<T> = List<Class<T>>
         ],
     );
 }
+
+#[test]
+fn a_member_does_not_hide_a_standard_library_type_outside_its_scope() {
+    check(
+        r#"
+import "pkl:base"
+object = new Dynamic { Number = 3 }
+class Holder { Number: Int = 3 }
+function f(Number: Int) = Number
+bound = let (Number = 4) Number
+"#,
+        &[
+            ("Number.simpleName", json!("Number")),
+            (r#"List(1, "a").filterIsInstance(Number)"#, json!([1])),
+            ("f(2) + bound", json!(6)),
+            ("new Holder {}.Number", json!(3)),
+            (
+                "new Dynamic { a = Number.simpleName; b { Number = 1 } }.a",
+                json!("Number"),
+            ),
+        ],
+    );
+    // An evaluator that is used again does not remember them either.
+    let mut evaluator = pklr::Evaluator::new();
+    let path = std::path::Path::new("test.pkl");
+    evaluator.eval_source("Number = 3", path).unwrap();
+    let value = evaluator
+        .eval_source("name = Number.simpleName", path)
+        .unwrap();
+    assert_eq!(value.to_json(), json!({"name": "Number"}));
+}
+
+#[test]
+fn a_member_of_a_body_is_read_before_it_is_bound() {
+    check(
+        "",
+        &[
+            ("new Dynamic { a { b = Any }; Any = 4 }.a.b", json!(4)),
+            (
+                "new Dynamic { a = List(1).map((x) -> Any); Any = 4 }.a",
+                json!([4]),
+            ),
+            (
+                "new Dynamic { local f = () -> Any; a = f.apply(); Any = 4 }.a",
+                json!(4),
+            ),
+            (
+                "new Dynamic { a = Any; when (true) { Any = 4 } }.a",
+                json!(4),
+            ),
+            ("new Listing { Any; local Any = 4 }", json!([4])),
+        ],
+    );
+}
+
+#[test]
+fn a_standard_library_module_keeps_its_types_under_another_name() {
+    check(
+        r#"
+import "pkl:base"
+import "pkl:reflect"
+local copied = base
+local mirrors = reflect
+class Holder { held = base; name = held.Number.simpleName }
+"#,
+        &[
+            ("copied.Number.simpleName", json!("Number")),
+            ("copied.UInt8 == UInt8", json!(true)),
+            ("mirrors.Modifier.toString()", json!("pkl.reflect#Modifier")),
+            ("List(base)[0].Number.simpleName", json!("Number")),
+            ("new Holder {}.name", json!("Number")),
+            (
+                "List(1).map((x) -> base.UInt8.toString())",
+                json!(["UInt8"]),
+            ),
+            // The nearest binding of the name is not the module.
+            (
+                "test.catch(() -> let (base = new Dynamic {}) base.Number)",
+                json!("Cannot find property `Number` in object of type `Dynamic`."),
+            ),
+        ],
+    );
+}
+
+#[test]
+fn the_argument_of_a_class_type_may_be_a_generic_alias() {
+    check(
+        r#"
+class A
+class B
+typealias Id<T> = T
+typealias Second<S, T> = Id<T>
+typealias Always<T> = A
+typealias Classes<T> = Class<Id<T>>
+typealias Optional<T> = T?
+"#,
+        &[
+            ("String is Class<Id<Int>>", json!(false)),
+            ("Int is Class<Id<Int>>", json!(true)),
+            ("Int is Class<Id<Int|String>>", json!(false)),
+            ("Int is Class<Optional<Int>>", json!(false)),
+            ("B is Class<Second<A, B>>", json!(true)),
+            ("A is Class<Second<A, B>>", json!(false)),
+            ("A is Class<Always<Int>>", json!(true)),
+            ("B is Class<Always<Int>>", json!(false)),
+            ("A is Classes<A>", json!(true)),
+            ("B is Classes<A>", json!(false)),
+        ],
+    );
+}
+
+#[test]
+fn to_typed_uses_a_class_named_like_a_standard_library_one() {
+    check(
+        "class Resource { x: Int = 0 }\nclass JsonRenderer { x: Int = 0 }",
+        &[
+            (r#"Map("x", 7).toTyped(Resource)"#, json!({"x": 7})),
+            (
+                r#"Map("x", 7).toTyped(new Resource {}.getClass())"#,
+                json!({"x": 7}),
+            ),
+            (r#"Map("x", 7).toTyped(JsonRenderer).x"#, json!(7)),
+        ],
+    );
+}
+
+#[test]
+fn to_typed_leaves_out_every_entry_of_a_dynamic() {
+    check(
+        r#"
+import "pkl:json"
+local key = "port"
+class Props { port: Int = 8080; a: Int = 1 }
+"#,
+        &[
+            ("new Dynamic { [key] = 3 }.toTyped(Props).port", json!(8080)),
+            (
+                r#"new Dynamic { for (k in List("port")) { [k] = 3 } }.toTyped(Props).port"#,
+                json!(8080),
+            ),
+            (
+                "new Dynamic { when (true) { [key] = 3 } }.toTyped(Props).port",
+                json!(8080),
+            ),
+            (
+                "new Dynamic { ...Map(key, 3) }.toTyped(Props).port",
+                json!(8080),
+            ),
+            (
+                "new Dynamic { ...new Dynamic { [key] = 3; a = 5 } }.toTyped(Props)",
+                json!({"port": 8080, "a": 5}),
+            ),
+            (
+                "(new Dynamic { [key] = 3 }) { a = 7 }.toTyped(Props)",
+                json!({"port": 8080, "a": 7}),
+            ),
+            (
+                "(new Dynamic { [key] = 3 }) { port = 7 }.toTyped(Props).port",
+                json!(7),
+            ),
+            ("Map(key, 3).toDynamic().toTyped(Props).port", json!(3)),
+            (
+                r##"new json.Parser {}.parse(#"{"port": 3}"#).toTyped(Props).port"##,
+                json!(3),
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_standard_library_class_value_is_amended_as_the_class() {
+    check(
+        "import \"pkl:reflect\"\nimport \"pkl:base\"",
+        &[
+            (r#"(JsonRenderer) { indent = "x" }.indent"#, json!("x")),
+            (
+                r#"(base.YamlRenderer) { mode = "1.2" } is YamlRenderer"#,
+                json!(true),
+            ),
+            (
+                "test.catch(() -> (Number) {})",
+                json!("Cannot instantiate abstract class `Number`."),
+            ),
+            (
+                "test.catch(() -> (reflect.Type) { a = 1 })",
+                json!("Cannot instantiate abstract class `pkl.reflect#Type`."),
+            ),
+            (
+                "test.catch(() -> (reflect.Class) {})",
+                json!(
+                    "Cannot instantiate, or amend an instance of, external class `pkl.reflect#Class`."
+                ),
+            ),
+            (
+                "test.catch(() -> (UInt8) {})",
+                json!("Cannot instantiate, or amend an instance of, external class `TypeAlias`."),
+            ),
+        ],
+    );
+}

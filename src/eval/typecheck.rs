@@ -1300,23 +1300,7 @@ impl Evaluator {
         if resolving.contains(&key) {
             return Err(Error::Eval(format!("type alias '{name}' refers to itself")));
         }
-        let mut inner = declaring.child();
-        for (param, arg) in params.iter().zip(args) {
-            // An argument that is the parameter's own name stands for
-            // itself in the scope it was written in.
-            if matches!(arg, TypeExpr::Named(arg) if arg == param) {
-                continue;
-            }
-            // An argument naming another parameter's name means what it
-            // means where it was written, not the parameter.
-            let written = match arg {
-                TypeExpr::Named(n) if params.contains(&n.as_str()) => {
-                    use_scope.get_type_alias(n).unwrap_or(arg)
-                }
-                _ => arg,
-            };
-            inner.set_type_alias(*param, written.clone());
-        }
+        let inner = alias_parameter_scope(declaring, use_scope, &params, args);
         let body = body.clone();
         // The parameters shadow aliases of the same name that are being
         // resolved outside, so the body starts with its own guard.
@@ -2043,6 +2027,35 @@ fn top_level_error_type(ty: &crate::parser::TypeExpr, scope: &Scope) -> String {
         },
         _ => error_type_expr(ty, scope),
     }
+}
+
+/// The scope the body of a generic alias declared in `declaring` resolves in,
+/// with each of its `params` standing for the argument written in `use_scope`.
+pub(super) fn alias_parameter_scope(
+    declaring: &Scope,
+    use_scope: &Scope,
+    params: &[&str],
+    args: &[crate::parser::TypeExpr],
+) -> Scope {
+    use crate::parser::TypeExpr;
+    let mut inner = declaring.child();
+    for (param, arg) in params.iter().zip(args) {
+        // An argument that is the parameter's own name stands for
+        // itself in the scope it was written in.
+        if matches!(arg, TypeExpr::Named(arg) if arg == param) {
+            continue;
+        }
+        // An argument naming another parameter's name means what it
+        // means where it was written, not the parameter.
+        let written = match arg {
+            TypeExpr::Named(n) if params.contains(&n.as_str()) => {
+                use_scope.get_type_alias(n).unwrap_or(arg)
+            }
+            _ => arg,
+        };
+        inner.set_type_alias(*param, written.clone());
+    }
+    inner
 }
 
 /// The name a generic type alias's parameters and written target are kept

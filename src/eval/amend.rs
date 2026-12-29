@@ -1390,6 +1390,11 @@ impl Evaluator {
         {
             return self.eval_value_amendment(empty, overlay_entries, scope, depth);
         }
+        if let Value::Object(_, Some(source)) = &base
+            && let Some(class) = self.amendable_stdlib_class(source)?
+        {
+            return self.eval_value_amendment(class, overlay_entries, scope, depth);
+        }
         // A standard library class value (`Duration`, `1.getClass()`) is an
         // external class's value: it has no members to amend.
         if let Value::Object(_, Some(source)) = &base

@@ -241,3 +241,63 @@ imported = reflect.Module(base).classes.keys
     assert_eq!(json["aliases"], json!([]));
     assert_eq!(json["imported"], json!(["InBase"]));
 }
+
+#[test]
+fn a_module_mirror_has_its_classes_as_properties() {
+    let json = with_files(&[(
+        "main.pkl",
+        r#"
+import "pkl:reflect"
+class A
+typealias T = Int
+local m = reflect.Module(module)
+has = m.hasProperty("classes") && m.hasProperty("typeAliases")
+classes = m.getProperty("classes").keys
+aliases = m.getPropertyOrNull("typeAliases")?.keys
+other = m.getPropertyOrNull("other")
+"#,
+    )]);
+    assert_eq!(json["has"], true);
+    assert_eq!(json["classes"], json!(["A"]));
+    assert_eq!(json["aliases"], json!(["T"]));
+    assert_eq!(json["other"], json!(null));
+}
+
+#[test]
+fn a_module_mirror_describes_the_classes_of_its_own_module() {
+    let json = with_files(&[
+        (
+            "other.pkl",
+            r#"
+class A { fromOther: B; aliased: T }
+class B { inOther: Int = 1 }
+open class C { inOther: Int = 1 }
+class D extends C
+typealias T = B
+"#,
+        ),
+        (
+            "main.pkl",
+            r#"
+import "pkl:reflect"
+import "other.pkl"
+class A { fromMain: B }
+class B { inMain: Int = 1 }
+open class C { inMain: Int = 1 }
+class D extends C
+typealias T = C
+local classes = reflect.Module(other).classes
+properties = classes["A"].properties.keys
+type = classes["A"].properties["fromOther"].type.referent.properties.keys
+alias = classes["A"].properties["aliased"].type.referent.referent.referent.properties.keys
+superclass = classes["D"].superclass.properties.keys
+same = classes["B"] == reflect.Class(other.B)
+"#,
+        ),
+    ]);
+    assert_eq!(json["properties"], json!(["fromOther", "aliased"]));
+    assert_eq!(json["type"], json!(["inOther"]));
+    assert_eq!(json["alias"], json!(["inOther"]));
+    assert_eq!(json["superclass"], json!(["inOther"]));
+    assert_eq!(json["same"], true);
+}

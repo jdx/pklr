@@ -83,45 +83,7 @@ impl Evaluator {
         name: &str,
     ) -> Result<Module> {
         let parsed = parser::parse_named_declarations(tokens, source, name)?;
-        if name != "pkl:base" {
-            self.note_stdlib_names(tokens);
-        }
         Ok(self.register_declarations(parsed))
-    }
-
-    /// Note the members that `tokens` declare under the name of a class or type
-    /// alias of `pkl:base`, such as `Number = 1`.
-    fn note_stdlib_names(&mut self, tokens: &[crate::lexer::Token]) {
-        use crate::lexer::TokenKind;
-        for index in 1..tokens.len().saturating_sub(1) {
-            let TokenKind::Ident(name) = &tokens[index].kind else {
-                continue;
-            };
-            if !name.starts_with(|c: char| c.is_ascii_uppercase()) {
-                continue;
-            }
-            let previous = &tokens[index - 1].kind;
-            let is_type = matches!(
-                previous,
-                TokenKind::Colon
-                    | TokenKind::Pipe
-                    | TokenKind::Star
-                    | TokenKind::Arrow
-                    | TokenKind::Dot
-                    | TokenKind::KwNew
-                    | TokenKind::KwExtends
-                    | TokenKind::KwIs
-                    | TokenKind::KwAs
-            );
-            let declares = matches!(previous, TokenKind::KwClass | TokenKind::KwTypeAlias)
-                || matches!(
-                    tokens[index + 1].kind,
-                    TokenKind::Equals | TokenKind::Colon | TokenKind::LBrace
-                ) && !is_type;
-            if declares && stdlib::is_stdlib_type(name) {
-                self.declared_stdlib_names.insert(name.clone());
-            }
-        }
     }
 
     pub(super) fn register_declarations(
@@ -1591,6 +1553,7 @@ impl Evaluator {
                 parent_type_identities: Vec::new(),
                 entry_scopes: Vec::new(),
                 evaluated_properties: Vec::new(),
+                entry_names: None,
                 elements: Vec::new(),
                 mapping_value_types: Vec::new(),
                 deprecated,
@@ -3682,6 +3645,7 @@ fn module_source(type_identity: Option<String>) -> Arc<ObjectSource> {
         parent_type_identities: Vec::new(),
         entry_scopes: Vec::new(),
         evaluated_properties: Vec::new(),
+        entry_names: None,
         elements: Vec::new(),
         mapping_value_types: Vec::new(),
         deprecated: IndexMap::new(),
@@ -3759,7 +3723,10 @@ pub(super) fn stdlib_module(name: &str) -> Value {
             );
         }
     }
-    Value::Object(Arc::new(map), None)
+    // The classes of `pkl:base` are not members of its object, which says what
+    // it is for a read of one.
+    let source = (name == "base").then(|| module_binding_source("pkl.base", "pkl:base"));
+    Value::Object(Arc::new(map), source)
 }
 
 /// Late-binding passes re-evaluate every inherited property. They must stop
