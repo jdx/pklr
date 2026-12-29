@@ -371,6 +371,7 @@ impl Evaluator {
 /// members of the amended module.
 fn close_over(entries: &[Entry], scope: &Scope, index: usize) -> (Body, Surroundings) {
     let mut around = Surroundings::default();
+    let mut aliases = Vec::new();
     // A type is named by its own name, which a class or an import binds.
     let mut pending: Vec<Name> = referenced_roots(entries).into_iter().collect();
     let mut seen: HashSet<Name> = HashSet::default();
@@ -389,7 +390,7 @@ fn close_over(entries: &[Entry], scope: &Scope, index: usize) -> (Body, Surround
             around.values.push((name.clone(), value.clone()));
         }
         if let Some(ty) = scope.get_type_alias(&name) {
-            around.type_aliases.push((name.clone(), ty.clone()));
+            aliases.push((name.clone(), ty.clone()));
             // What the alias names has to be there as well.
             pending.extend(type_reference_names(ty));
         }
@@ -427,5 +428,12 @@ fn close_over(entries: &[Entry], scope: &Scope, index: usize) -> (Body, Surround
     };
     let body: Body = Arc::new(entries.to_vec());
     let body = lexical::rename_surrounding_names(&body, &rename).unwrap_or(body);
+    // The constraints of an alias read the names around the alias.
+    let aliases = aliases.into_iter().map(|(name, ty)| {
+        let ty = lexical::rename_names_in_type(&ty, &rename).unwrap_or(ty);
+        (name, ty)
+    });
+    let aliases = aliases.collect();
+    around.type_aliases = aliases;
     (body, around)
 }

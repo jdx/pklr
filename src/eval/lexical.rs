@@ -112,6 +112,16 @@ pub(super) fn rename_surrounding_names(entries: &Body, rename: &Rename) -> Optio
     Resolver::new(Names::Surrounding(rename), entries).entries(entries, &at_module, &at_module)
 }
 
+/// The same for the constraints of the type `ty`.
+pub(super) fn rename_names_in_type(ty: &TypeExpr, rename: &Rename) -> Option<TypeExpr> {
+    let at_module = Position {
+        this_is_module: true,
+        bound: Vec::new(),
+        inherits: Inherits::Nothing,
+    };
+    Resolver::new(Names::Surrounding(rename), &Body::default()).ty(ty, &at_module)
+}
+
 type Rename<'a> = dyn Fn(&str, bool) -> Option<String> + 'a;
 
 /// Whether `pkl:base`, which a bare name is looked up in ahead of `this`,

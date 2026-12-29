@@ -281,3 +281,13 @@ fn an_amendment_names_types_through_aliases_around_it() {
     assert_eq!(json["r"]["x"], 1);
     assert_eq!(json["s"]["x"], 1);
 }
+
+#[test]
+fn the_constraint_of_an_alias_reads_the_names_around_the_alias() {
+    let source = "import \"lib.pkl\"\nlocal const limit = 5\nlocal const function ok(n) = n < limit\n\
+                  local typealias Small = Int(this < limit)\nlocal typealias Ok = Int(ok(this))\n\
+                  r = (lib) { x = (1 as Small) + (2 as Ok) }\nbad = (lib) { x = if (9 is Small) 1 else 2 }\n";
+    let json = eval(&[("lib.pkl", "x: Int = 0\n"), ("main.pkl", source)]).unwrap();
+    assert_eq!(json["r"]["x"], 3);
+    assert_eq!(json["bad"]["x"], 2);
+}
