@@ -798,6 +798,9 @@ pub(super) struct LateFailures {
     copies: HashSet<usize>,
     /// Keeps the addresses in `copies` from being used again.
     _held: Vec<std::sync::Weak<ObjectMap>>,
+    /// The other members, except those that hold the module, with the values
+    /// they have in the end.
+    settled: ObjectMap,
     /// What `module` names, which records the failures.
     module: Value,
 }
@@ -826,17 +829,15 @@ impl LateFailures {
         seen: &mut HashMap<usize, Option<Value>>,
     ) -> Result<Option<Value>> {
         let address = match value {
+            // Objects without members share a map, and can still have elements.
+            Value::Object(map, Some(source)) if map.is_empty() => {
+                Arc::as_ptr(source) as *const () as usize
+            }
             Value::Object(map, _) => map_address(map),
             Value::List(items) => items.storage_addr(),
             _ => return Ok(None),
         };
-        if self.is_copy(value) {
-            return Ok(Some(self.module.clone()));
-        }
-        // An object without members can still have elements, and shares its
-        // map with others.
-        let is_shared = matches!(value, Value::Object(map, Some(_)) if map.is_empty());
-        if !is_shared && let Some(known) = seen.get(&address) {
+        if let Some(known) = seen.get(&address) {
             return Ok(known.clone());
         }
         if crate::stack::exhausted() {
@@ -852,6 +853,26 @@ impl LateFailures {
                     }
                 }
                 changed.map(|changed| Value::List(ListValue::new(items.kind(), changed)))
+            }
+            // Like the copy, it holds what the module had when it was made: no
+            // member holds the module that has that member.
+            Value::Object(map, _) if self.is_copy(value) => {
+                let mut members = ObjectMap::clone(map);
+                for (name, _) in &self.members {
+                    members.shift_remove(name);
+                }
+                for (name, member) in &mut members {
+                    if let Some(replaced) = self.replaced(member, seen)? {
+                        *member = replaced;
+                    } else if let Some(last) = self.settled.get(name) {
+                        *member = last.clone();
+                    }
+                }
+                let source = match &self.module {
+                    Value::Object(_, source) => source.clone(),
+                    _ => None,
+                };
+                Some(Value::Object(Arc::new(members), source))
             }
             // A class is known by its declaration, not by what it holds.
             Value::Object(_, Some(source)) if source.kind == ObjectKind::Class => None,
@@ -886,9 +907,7 @@ impl LateFailures {
             }
             _ => None,
         };
-        if !is_shared {
-            seen.insert(address, result.clone());
-        }
+        seen.insert(address, result.clone());
         Ok(result)
     }
 
@@ -903,7 +922,10 @@ impl LateFailures {
             return Ok(());
         }
         for (name, held) in captured.iter() {
-            if let Some(value) = self.replace_copies(held)? {
+            // A function reads the module as it is in the end.
+            if self.is_copy(held) {
+                scope.set(name, self.module.clone());
+            } else if let Some(value) = self.replace_copies(held)? {
                 scope.set(name, value);
             }
         }
@@ -1028,54 +1050,23 @@ impl Evaluator {
             members: late,
             copies,
             _held: held,
-            module: Value::Object(Arc::new(members.clone()), Some(Arc::new(source.clone()))),
+            settled: ObjectMap::default(),
+            module: Value::Object(Arc::default(), Some(Arc::new(source))),
         };
-        // A member that holds the module holds one in which that member
-        // reports a failure, since a value cannot hold itself.
-        let mut holders = Vec::new();
-        for (name, value) in &members {
-            if failures.replace_copies(value)?.is_some() {
-                holders.push(name.clone());
+        for (name, value) in members {
+            if failures.replace_copies(&value)?.is_none() {
+                failures.settled.insert(name, value);
             }
         }
-        if !holders.is_empty() {
-            let mut inner = members.clone();
-            let mut inner_source = source.clone();
-            let mut poisoned = inner_source
-                .poisoned_members
-                .as_deref()
-                .cloned()
-                .unwrap_or_default();
-            let message = failures.members[0].1.clone();
-            for name in &holders {
-                inner.shift_remove(name);
-                let member = PoisonedMember {
-                    message: message.clone(),
-                    rendered: true,
-                };
-                poisoned.insert(name.clone(), member);
-            }
-            inner_source.poisoned_members = Some(Arc::new(poisoned));
-            let complete = std::mem::replace(
-                &mut failures.module,
-                Value::Object(Arc::new(inner), Some(Arc::new(inner_source))),
-            );
-            // Two levels, so a read through the module in a member works.
-            for _ in 0..2 {
-                let mut outer = members.clone();
-                for name in &holders {
-                    if let Some(value) = failures.replace_copies(&members[&**name])? {
-                        outer.insert(name.clone(), value);
-                    }
-                }
-                let Value::Object(_, source) = &complete else {
-                    break;
-                };
-                failures.module = Value::Object(Arc::new(outer), source.clone());
-            }
+        let last = Value::Object(Arc::clone(all_props), None);
+        if let Some(module) = failures.replace_copies(&last)? {
+            failures.module = module;
         }
         let names: Vec<Name> = scope.vars.keys().cloned().collect();
         for name in names {
+            if matches!(&*name, "this" | "module") {
+                continue;
+            }
             let replaced = match scope.get(&name) {
                 Some(held) => failures.replace_copies(held)?,
                 None => None,

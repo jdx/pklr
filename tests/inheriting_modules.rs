@@ -864,3 +864,22 @@ fn a_deeply_nested_copy_of_the_module_reports_its_failed_member() {
     let error = run("port").unwrap_err();
     assert!(error.contains("`isBetween(0, 65535)` violated"), "{error}");
 }
+
+#[test]
+fn a_member_that_holds_the_module_does_not_report_a_hidden_failure() {
+    let base = "open module base\nhidden port: UInt16 = 99999\nn: Int = 1\n";
+    let run = |value: &str| {
+        let child = format!(
+            "extends \"base.pkl\"\nhidden holder = new Dynamic {{ held = module; own = 3 }}\n\
+             output {{ value = {value} }}\n"
+        );
+        eval(&[("base.pkl", base), ("child.pkl", &child)])
+    };
+    assert_eq!(
+        run("module.holder"),
+        Ok(serde_json::json!({"held": {"n": 1}, "own": 3}))
+    );
+    assert_eq!(run("module.holder.held.n"), Ok(serde_json::json!(1)));
+    let error = run("module.holder.held.port").unwrap_err();
+    assert!(error.contains("`isBetween(0, 65535)` violated"), "{error}");
+}
