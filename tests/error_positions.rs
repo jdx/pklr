@@ -556,3 +556,21 @@ fn a_generator_that_did_not_run_is_not_blamed() {
         5,
     );
 }
+
+#[test]
+fn a_generator_whose_condition_reads_around_it_is_blamed_only_when_it_ran() {
+    let class = "class C { hidden h: Int = 1; x: Int = 1; z: Int = 1 }\nc = new C {\n  when (true) {\n    local k: Int = 1\n    x = \"bad\"\n  }\n}\n";
+    for amended in [
+        // A local of the object that the amendment is in.
+        "o {\n  local on = false\n  y = (c) {\n    when (on) {\n      local k: Int = 1\n      x = 2\n    }\n  }\n}\n",
+        // A hidden member of the object that is amended.
+        "y = (c) {\n  when (super.h == 2) {\n    local k: Int = 1\n    x = 2\n  }\n}\n",
+    ] {
+        fails_at(
+            &format!("{class}{amended}"),
+            "Expected value of type `Int`",
+            5,
+            5,
+        );
+    }
+}

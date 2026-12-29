@@ -781,14 +781,8 @@ impl Evaluator {
                         );
                         // The value is wrong, not the declaration.
                         let assigned = self
-                            .overlay_value_at(
-                                unlifted_overlay,
-                                &prop.name,
-                                (base_map, base_source),
-                                current_scope,
-                                depth,
-                            )
-                            .or_else(|| self.base_value_at(base_source, &prop.name, depth))
+                            .value_at(unlifted_overlay, &prop.name)
+                            .or_else(|| self.value_at(base_entries, &prop.name))
                             .unwrap_or_else(|| prop.at.clone());
                         mismatch.locate(assigned.location());
                         Some(mismatch)
@@ -3598,74 +3592,47 @@ fn last_assignment<'a>(entries: &'a [Entry], name: &str) -> Option<(usize, &'a P
     None
 }
 
+/// What identifies the condition at `location`.
+fn condition_key(location: &crate::error::SourceLocation) -> (usize, u32) {
+    (Arc::as_ptr(&location.source) as usize, location.offset)
+}
+
 impl Evaluator {
-    /// Where the body `entries`, which amends `base` in `scope`, gives the
-    /// member `name` its value, for the error of one of the wrong type.
-    fn overlay_value_at(
+    /// Note what the condition at `location` was, for [`value_at`](Self::value_at).
+    pub(super) fn record_condition(
         &mut self,
-        entries: &[Entry],
-        name: &str,
-        (map, source): (&Arc<ObjectMap>, &Arc<ObjectSource>),
-        scope: &Scope,
-        depth: usize,
-    ) -> Option<At> {
-        let mut scope = scope.child();
-        scope.set(
-            "super",
-            Value::Object(Arc::clone(map), Some(Arc::clone(source))),
-        );
-        entries
-            .iter()
-            .rev()
-            .find_map(|entry| self.entry_value_at(entry, name, &scope, depth))
+        location: Option<&crate::error::SourceLocation>,
+        holds: bool,
+    ) {
+        if let Some(location) = location {
+            self.conditions
+                .entry(condition_key(location))
+                .or_insert_with(|| (holds, Arc::clone(&location.source)))
+                .0 = holds;
+        }
     }
 
-    /// Where the entries of `source` give the member `name` its value.
-    fn base_value_at(&mut self, source: &ObjectSource, name: &str, depth: usize) -> Option<At> {
-        for (index, entry) in source.entries.iter().enumerate().rev() {
-            let at = match entry {
-                Entry::WhenGenerator(generator) if when_mentions(generator, name) => {
-                    let scope = match source.entry_scopes.get(index).and_then(Option::as_ref) {
-                        Some(captured) => restore_scope(captured),
-                        None => restore_scope(&capture_object_source_scope(source)),
-                    };
-                    self.entry_value_at(entry, name, &scope, depth)
-                }
-                entry => assignment(entry, name).map(|prop| prop.at.clone()),
+    /// Where `entries`, which have been evaluated, give the member `name` its
+    /// value. Of a `when`, only the branch that ran does. Where it is not known
+    /// whether one ran, it is where the generator may assign the member.
+    fn value_at(&self, entries: &[Entry], name: &str) -> Option<At> {
+        entries.iter().rev().find_map(|entry| {
+            let Entry::WhenGenerator(generator) = entry else {
+                return assignment(entry, name).map(|prop| prop.at.clone());
             };
-            if at.is_some() {
-                return at;
+            if !when_mentions(generator, name) {
+                return None;
             }
-        }
-        None
-    }
-
-    /// Where `entry` gives the member `name` a value. Only the branch that a
-    /// `when` takes does. Where its condition cannot be evaluated here, it is
-    /// where the generator may assign the member.
-    fn entry_value_at(
-        &mut self,
-        entry: &Entry,
-        name: &str,
-        scope: &Scope,
-        depth: usize,
-    ) -> Option<At> {
-        let Entry::WhenGenerator(generator) = entry else {
-            return assignment(entry, name).map(|prop| prop.at.clone());
-        };
-        if !when_mentions(generator, name) {
-            return None;
-        }
-        let condition = &generator.condition;
-        let taken = match self.eval_expr(condition, &scope.header_for(condition), depth + 1) {
-            Ok(Value::Bool(true)) => Some(&generator.body),
-            Ok(Value::Bool(false)) => generator.else_body.as_ref(),
-            _ => return Some(assigned_at(generator, name)),
-        };
-        taken?
-            .iter()
-            .rev()
-            .find_map(|entry| self.entry_value_at(entry, name, scope, depth + 1))
+            let held = generator
+                .at
+                .location()
+                .and_then(|location| self.conditions.get(&condition_key(location)));
+            match held {
+                Some((true, _)) => self.value_at(&generator.body, name),
+                Some((false, _)) => self.value_at(generator.else_body.as_ref()?, name),
+                None => Some(assigned_at(generator, name)),
+            }
+        })
     }
 }
 

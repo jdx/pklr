@@ -118,6 +118,10 @@ pub struct Evaluator {
     /// Where the value whose members are being checked is written or declared,
     /// for the error of a member that is not of its type.
     checked_at: At,
+    /// What the condition of each `when` and `if` last was, by the address of
+    /// its module's text and its offset, for where a value was assigned. The
+    /// text is kept so that its address stays its own.
+    conditions: HashMap<(usize, u32), (bool, Arc<crate::error::SourceText>)>,
     /// How many constraint bodies are being evaluated, and the value a nested
     /// constraint last bound `this` to. pkl leaks that binding to the
     /// enclosing constraint, which shows when the enclosing one fails.

@@ -1649,7 +1649,9 @@ impl Evaluator {
                 // member.
                 st.failed_iteration = 0;
                 let active_scope = shadowed(condition_scope.generator_scope(), &st.shadow);
-                if expect_bool(&cond)? {
+                let holds = expect_bool(&cond)?;
+                self.record_condition(wgen.at.location(), holds);
+                if holds {
                     let body_val = self.eval_entries_with_lexical_scopes(
                         &wgen.body,
                         &active_scope,

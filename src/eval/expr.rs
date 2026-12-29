@@ -886,7 +886,10 @@ impl Evaluator {
             }
             Expr::If(cond, then_expr, else_expr) => {
                 let c = self.eval_expr(cond, scope, depth + 1)?;
-                if expect_bool(&c)? {
+                let holds = expect_bool(&c)?;
+                // A `when` that became this `if` is recorded as itself.
+                self.record_condition(cond.location(), holds);
+                if holds {
                     self.eval_expr(then_expr, scope, depth + 1)
                 } else {
                     self.eval_expr(else_expr, scope, depth + 1)
