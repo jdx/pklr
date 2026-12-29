@@ -749,7 +749,8 @@ fn an_output_fails_only_when_a_function_reads_the_failed_member() {
                 function branch() = if (flag) n else module.port\n\
                 hidden bare = () -> port\nhidden viaModule = () -> module.port\nhidden healthy = () -> n\n\
                 let_ = let (z = 1) module.n + z\nsafe = module?.n\nbody { a = module.n }\n\
-                function withParam(port) = port + n\nlocal held = module\nfunction viaLocal() = held.port\n";
+                function withParam(port) = port + n\nlocal held = module\nfunction viaLocal() = held.port\n\
+                function port_() = module.port\n";
     let run = |members: &str, value: &str| {
         let child = format!(
             "amends \"base.pkl\"\nimport \"base.pkl\"\nport = 99999\nn = 5\n{members}\noutput {{ value = {value} }}\n"
@@ -764,7 +765,7 @@ fn an_output_fails_only_when_a_function_reads_the_failed_member() {
         ("module.body", serde_json::json!({"a": 5})),
         ("module.withParam(2)", serde_json::json!(7)),
         // The imported module is another one, whose `port` is valid.
-        ("base.viaModule.apply()", serde_json::json!(1)),
+        ("base.port_()", serde_json::json!(1)),
     ] {
         assert_eq!(run("", value), Ok(expected), "{value}");
     }
