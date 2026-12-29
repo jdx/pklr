@@ -816,8 +816,8 @@ pub(super) struct LateFailures {
 impl LateFailures {
     /// Whether `value` is a copy of the module that has a failed value.
     fn is_copy(&self, value: &Value) -> bool {
-        matches!(value, Value::Object(map, None)
-        if self.members.iter().any(|(name, failed, _)| {
+        matches!(value, Value::Object(map, _)
+        if value.has_no_source() && self.members.iter().any(|(name, failed, _)| {
             matches!((map.get(&**name), failed), (Some(held), Some(failed)) if held.same_data(failed))
         }))
     }
