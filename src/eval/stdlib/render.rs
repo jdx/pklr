@@ -272,7 +272,8 @@ pub(crate) fn class_display_name(source: &ObjectSource) -> String {
         .type_identity
         .as_deref()
         .and_then(|identity| identity.strip_suffix(name))
-        .and_then(|namespace| namespace.strip_suffix('.'));
+        .and_then(|namespace| namespace.strip_suffix('.'))
+        .filter(|namespace| *namespace != "pkl:base");
     match namespace {
         Some(namespace) => {
             format!("{}#{name}", module_file_name(namespace))
@@ -351,6 +352,7 @@ fn render(value: &Value, explicit: bool, out: &mut String) {
                         && let Some(module) = identity
                             .strip_suffix(&**name)
                             .and_then(|namespace| namespace.strip_suffix('.'))
+                            .filter(|namespace| *namespace != "pkl:base")
                             .map(module_file_name)
                     {
                         out.push_str(module);

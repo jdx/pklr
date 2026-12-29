@@ -206,6 +206,29 @@ pub(super) fn stdlib_class(name: &str) -> Option<Value> {
         .then(|| class_value(name, format!("pkl:base#{name}")))
 }
 
+/// Whether [`stdlib_type`] answers `name`.
+pub(super) fn is_stdlib_type(name: &str) -> bool {
+    super::reflect_base::base_class(name).is_some() || super::reflect_base::is_base_alias(name)
+}
+
+/// The class or type alias of `pkl:base` named `name` that [`stdlib_class`] does
+/// not answer.
+pub(super) fn stdlib_type(name: &str) -> Option<Value> {
+    if super::reflect_base::is_base_alias(name) {
+        return Some(type_alias_value(format!("pkl:base.{name}"), name));
+    }
+    super::reflect_base::base_class(name).map(|name| {
+        // An instance of one that `new` builds from a template carries the
+        // identity of the template.
+        let separator = if super::output::BUILTIN_CLASS_NAMES.contains(&name) {
+            '.'
+        } else {
+            '#'
+        };
+        class_value(name, format!("pkl:base{separator}{name}"))
+    })
+}
+
 /// The marker `seed_builtins` binds to `name`, shared by every scope so a
 /// binding can be told from a user's string of the same contents by identity.
 pub(super) fn builtin_marker(name: &str) -> Value {
@@ -234,16 +257,15 @@ pub(super) const BUILTIN_MARKER_NAMES: &[&str] = &[
 ];
 
 /// The `Class` value for a name `seed_builtins` bound to its marker
-/// (`Duration`, `DataSize`, `Regex`, `Dynamic`), when `value` is that very
-/// marker. A user's string with the same contents is a different allocation
+/// (`Duration`, `Regex`, `Pair`), when `value` is that very marker. A user's string with the same contents is a different allocation
 /// and is left alone.
 pub(super) fn builtin_marker_class(name: &str, value: &Value) -> Option<Value> {
-    if !matches!(name, "Duration" | "DataSize" | "Regex" | "Dynamic") {
+    if !BUILTIN_MARKER_NAMES.contains(&name) {
         return None;
     }
     match (value, builtin_marker(name)) {
         (Value::String(got), Value::String(marker)) if std::sync::Arc::ptr_eq(got, &marker) => {
-            stdlib_class(name)
+            stdlib_class(name).or_else(|| stdlib_type(name))
         }
         _ => None,
     }

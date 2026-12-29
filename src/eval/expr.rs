@@ -76,6 +76,7 @@ impl Evaluator {
                         .then(|| stdlib::stdlib_class(name))?
                 })
                 .or_else(|| type_alias_value(name, scope))
+                .or_else(|| self.unbound_stdlib_type(name, scope))
                 .ok_or_else(|| {
                     Error::Eval(
                         scope
@@ -716,6 +717,9 @@ impl Evaluator {
                     // A `Class` has the members of `Class`, not those of the
                     // class it stands for.
                     Value::Object(map, source) => {
+                        if let Some(ty) = stdlib_member_type(obj_expr, map, field, scope) {
+                            return Ok(ty);
+                        }
                         if let Some(message) = member_read_error(source.as_deref(), field) {
                             return Err(Error::Eval(message));
                         }
@@ -1583,6 +1587,14 @@ pub(super) fn eval_simple_expr(
         Expr::Int(n) => Ok(Value::Int(*n)),
         Expr::Float(f) => Ok(Value::Float(*f)),
         Expr::String(s) => Ok(Value::String(Arc::clone(s))),
+        // Only the evaluator knows whether the name may yet be bound.
+        Expr::Ident(name)
+            if name.starts_with(|c: char| c.is_ascii_uppercase())
+                && scope.get(name).is_none()
+                && stdlib::is_stdlib_type(name) =>
+        {
+            return None;
+        }
         Expr::Ident(name) => scope
             .get(name)
             .map(|value| {
@@ -1899,6 +1911,41 @@ fn type_alias_value(name: &str, scope: &Scope) -> Option<Value> {
         scope.runtime_type_identity(name),
         name,
     ))
+}
+
+impl Evaluator {
+    /// The class or type alias of `pkl:base` that `name` stands for when nothing
+    /// in scope has that name, unless a module declares it: the declaration may
+    /// not be evaluated yet.
+    #[cold]
+    #[inline(never)]
+    fn unbound_stdlib_type(&self, name: &str, scope: &Scope) -> Option<Value> {
+        if self.declared_stdlib_names.contains(name) || scope.poison_of(name).is_some() {
+            return None;
+        }
+        stdlib::stdlib_type(name)
+    }
+}
+
+/// The class or type alias `field` of `pkl:base`, read through an import of it
+/// (`base.Int`): the module object does not hold them.
+#[inline(never)]
+fn stdlib_member_type(
+    receiver: &Expr,
+    module: &ObjectMap,
+    field: &str,
+    scope: &Scope,
+) -> Option<Value> {
+    let Expr::Ident(name) = receiver else {
+        return None;
+    };
+    if module.contains_key(field)
+        || !field.starts_with(|c: char| c.is_ascii_uppercase())
+        || scope.module_identity(name).map(String::as_str) != Some("pkl:base")
+    {
+        return None;
+    }
+    stdlib::stdlib_class(field).or_else(|| stdlib::stdlib_type(field))
 }
 
 /// Whether `Pair` in `scope` is still the built-in marker rather than a user

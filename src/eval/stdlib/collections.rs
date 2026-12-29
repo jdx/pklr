@@ -252,6 +252,16 @@ impl Evaluator {
                 }
                 pair(same(yes), same(no))
             }
+            "filterIsInstance" if !items.is_int_seq() && !items.is_bytes() => {
+                let class = crate::eval::instances::class_arg(args)?;
+                same(
+                    slice
+                        .iter()
+                        .filter(|item| self.is_instance_of(item, class))
+                        .cloned()
+                        .collect(),
+                )
+            }
             "mapNonNull" => {
                 let transform = lambda_arg(args, 1)?;
                 let mut out = Vec::new();

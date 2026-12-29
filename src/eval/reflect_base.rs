@@ -1,18 +1,34 @@
-//! The declarations of the standard library's `pkl:base` classes that
-//! `pkl:reflect` describes: doc comments, modifiers, annotations and where in
-//! `base.pkl` each is declared.
+//! The declarations of the standard library's `pkl:base` classes and type
+//! aliases that `pkl:reflect` describes: doc comments, modifiers, annotations
+//! and where in `base.pkl` each is declared.
 //!
 //! pklr implements the standard library natively and embeds no pkl source for
 //! it, so this table (`reflect_base.txt`, see `scripts/gen-reflect-base.py`)
 //! is the one place the declarations live. It is only read when a script
-//! reflects a standard library class, and then only as far as the class and
-//! its superclasses.
+//! reflects a standard library class or names one as a value, and then only as
+//! far as the class and its superclasses.
 
-/// The pkl release whose `base.pkl` `reflect_base.txt` was generated from, and
-/// the one the source locations of its declarations refer to.
-pub(super) const PKL_VERSION: &str = "0.32.2";
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
+
+/// The declarations of one standard library module.
+pub(super) struct Library {
+    /// The module's file name.
+    file: &'static str,
+    /// The pkl release the declarations were taken from, and the one their
+    /// source locations refer to.
+    version: &'static str,
+    table: &'static str,
+}
 
 const TABLE: &str = include_str!("reflect_base.txt");
+
+/// `pkl:base`.
+pub(super) static BASE: Library = Library {
+    file: "base.pkl",
+    version: "0.32.2",
+    table: TABLE,
+};
 
 /// A type parameter, such as `out Element`.
 pub(super) struct TypeParam {
@@ -47,8 +63,9 @@ pub(super) struct BaseMember {
     pub(super) annotations: Vec<Annotation>,
 }
 
-/// A class of `pkl:base`.
+/// A class of a standard library module.
 pub(super) struct BaseClass {
+    pub(super) library: &'static Library,
     pub(super) line: u32,
     pub(super) modifiers: Vec<&'static str>,
     pub(super) name: &'static str,
@@ -60,9 +77,93 @@ pub(super) struct BaseClass {
     pub(super) members: Vec<BaseMember>,
 }
 
-/// The source location `base.pkl` declarations report.
-pub(super) fn display_uri(line: u32) -> String {
-    format!("https://github.com/apple/pkl/blob/{PKL_VERSION}/stdlib/base.pkl#L{line}")
+impl Library {
+    /// The source location the module's declarations report.
+    pub(super) fn display_uri(&self, line: u32) -> String {
+        format!(
+            "https://github.com/apple/pkl/blob/{}/stdlib/{}#L{line}",
+            self.version, self.file
+        )
+    }
+}
+
+/// The superclass of each class of `pkl:base` but `Any`.
+static BASE_SUPERCLASSES: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
+    TABLE
+        .lines()
+        .filter_map(|line| line.strip_prefix("C\t"))
+        .filter_map(|line| {
+            let fields: Vec<&'static str> = line.split('\t').collect();
+            let name = *fields.get(2)?;
+            (name != "Any").then(|| (name, superclass_name(fields.get(4).copied())))
+        })
+        .collect()
+});
+
+/// The class an `extends` clause names. A class without one extends `Typed`.
+fn superclass_name(extends: Option<&'static str>) -> &'static str {
+    match extends {
+        None | Some("") => "Typed",
+        Some(extends) => extends.split('<').next().unwrap_or(extends),
+    }
+}
+
+/// The name of the class `name`, when `pkl:base` declares one.
+pub(super) fn base_class(name: &str) -> Option<&'static str> {
+    if name == "Any" {
+        return Some("Any");
+    }
+    BASE_SUPERCLASSES.get_key_value(name).map(|(name, _)| *name)
+}
+
+/// The type aliases of `pkl:base`.
+static BASE_ALIASES: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+    TABLE
+        .lines()
+        .filter_map(|line| line.strip_prefix("T\t")?.split('\t').nth(2))
+        .collect()
+});
+
+/// Whether `pkl:base` declares a type alias `name`.
+pub(super) fn is_base_alias(name: &str) -> bool {
+    BASE_ALIASES.contains(name)
+}
+
+/// Whether the class `name` of `pkl:base` is the class `ancestor` of it or one
+/// of its subclasses.
+pub(super) fn is_base_subclass(name: &str, ancestor: &str) -> bool {
+    let mut current = name;
+    loop {
+        if current == ancestor {
+            return true;
+        }
+        match BASE_SUPERCLASSES.get(current) {
+            Some(parent) => current = parent,
+            None => return false,
+        }
+    }
+}
+
+fn annotation(fields: &[&'static str]) -> Annotation {
+    let properties = fields[2..]
+        .iter()
+        .filter_map(|property| {
+            let (key, value) = property.split_once('=')?;
+            Some(match key.strip_suffix("[]") {
+                Some(key) => (
+                    key,
+                    AnnotationValue::Strings(
+                        value.split('\u{1f}').filter(|v| !v.is_empty()).collect(),
+                    ),
+                ),
+                None => (key, AnnotationValue::String(value)),
+            })
+        })
+        .collect();
+    Annotation {
+        name: fields[1],
+        properties,
+    }
 }
 
 fn type_params(field: &'static str) -> Vec<TypeParam> {
@@ -124,11 +225,11 @@ pub(crate) fn is_builtin_class_method(name: &str) -> bool {
     METHODS.binary_search(&name).is_ok()
 }
 
-/// The class named `name`, when `pkl:base` declares one.
-pub(super) fn find(name: &str) -> Option<BaseClass> {
+/// The class named `name`, when `library` declares one.
+pub(super) fn find(library: &'static Library, name: &str) -> Option<BaseClass> {
     let mut class: Option<BaseClass> = None;
     let mut in_member = false;
-    for line in TABLE.lines() {
+    for line in library.table.lines() {
         let fields: Vec<&'static str> = line.split('\t').collect();
         let field = |index: usize| fields.get(index).copied().unwrap_or_default();
         match field(0) {
@@ -141,6 +242,7 @@ pub(super) fn find(name: &str) -> Option<BaseClass> {
                 }
                 in_member = false;
                 class = Some(BaseClass {
+                    library,
                     line: field(1).parse().unwrap_or_default(),
                     modifiers: list(field(2)),
                     name: field(3),
@@ -151,6 +253,7 @@ pub(super) fn find(name: &str) -> Option<BaseClass> {
                     members: Vec::new(),
                 });
             }
+            "T" if class.is_some() => break,
             kind @ ("P" | "M") => {
                 let Some(class) = &mut class else { continue };
                 let is_method = kind == "M";
@@ -176,25 +279,7 @@ pub(super) fn find(name: &str) -> Option<BaseClass> {
             }
             "A" => {
                 let Some(class) = &mut class else { continue };
-                let properties = fields[2..]
-                    .iter()
-                    .filter_map(|property| {
-                        let (key, value) = property.split_once('=')?;
-                        Some(match key.strip_suffix("[]") {
-                            Some(key) => (
-                                key,
-                                AnnotationValue::Strings(
-                                    value.split('\u{1f}').filter(|v| !v.is_empty()).collect(),
-                                ),
-                            ),
-                            None => (key, AnnotationValue::String(value)),
-                        })
-                    })
-                    .collect();
-                let annotation = Annotation {
-                    name: field(1),
-                    properties,
-                };
+                let annotation = annotation(&fields);
                 match class.members.last_mut() {
                     Some(member) if in_member => member.annotations.push(annotation),
                     _ => class.annotations.push(annotation),

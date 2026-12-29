@@ -1550,6 +1550,10 @@ pub(super) fn value_is_type(val: &Value, ty: &crate::parser::TypeExpr) -> bool {
             "Regex" => matches!(val, Value::Regex(_)),
             "List" | "Listing" | "Set" => matches!(val, Value::List(_)),
             "Class" => is_class_value(val),
+            "TypeAlias" => {
+                matches!(val, Value::Object(_, Some(source))
+                    if source.type_identity.as_deref() == Some("pkl:base#TypeAlias"))
+            }
             "Map" => {
                 matches!(val, Value::Object(..))
                     && !is_module_value(val)

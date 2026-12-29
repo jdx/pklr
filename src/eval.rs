@@ -29,6 +29,7 @@ mod entries;
 mod expr;
 mod failed;
 mod glob;
+mod instances;
 mod lambda_guard;
 mod listing;
 mod loading;
@@ -319,6 +320,9 @@ pub struct Evaluator {
     /// The declarations of parsed modules, by the address of the module's
     /// body, which the weak reference confirms is still that module's.
     parsed_declarations: HashMap<usize, ParsedDeclarations>,
+    /// The names of `pkl:base` classes and type aliases that a parsed module
+    /// declares a member of its own under.
+    declared_stdlib_names: HashSet<String>,
     /// The classes `pkl:reflect` is mirroring, so a class that reaches itself
     /// through a member's type is not mirrored again.
     reflecting_classes: Vec<String>,

@@ -5,7 +5,7 @@
 //! gives it (see [`super::reflect_base`]).
 
 use super::amend::definition_type_scope;
-use super::reflect_base::{self, AnnotationValue, BaseClass};
+use super::reflect_base::{self, AnnotationValue, BASE, BaseClass, Library};
 use super::scope::object_source_type_namespace;
 use super::stdlib::{
     TYPE_ALIAS_IDENTITY_KEY, TYPE_ALIAS_NAME_KEY, module_class_name, module_class_namespace,
@@ -100,12 +100,12 @@ impl Location {
         }
     }
 
-    /// A position in the standard library's `base.pkl`.
-    fn in_base(line: u32, column: u32) -> Location {
+    /// A position in a module of the standard library.
+    fn in_library(library: &Library, line: u32, column: u32) -> Location {
         Location {
             line,
             column,
-            display_uri: reflect_base::display_uri(line),
+            display_uri: library.display_uri(line),
         }
     }
 
@@ -422,7 +422,7 @@ fn find_declaration<'a>(
 
 /// The `pkl:base` class named `name`, with its superclasses.
 fn base_class_data(name: &str) -> Option<ClassData> {
-    let class = reflect_base::find(name)?;
+    let class = reflect_base::find(&BASE, name)?;
     Some(base_class_data_of(class))
 }
 
@@ -430,9 +430,6 @@ fn base_class_data_of(class: BaseClass) -> ClassData {
     let superclass_name = match class.extends {
         Some(extends) => extends.split('<').next().unwrap_or(extends),
         None if class.name == "Any" => "",
-        // What a class without an `extends` clause extends: `Typed`, unless it
-        // is `external`, which extends `Any`.
-        None if class.modifiers.contains(&"external") => "Any",
         None => "Typed",
     };
     let superclass = (!superclass_name.is_empty())
@@ -454,7 +451,7 @@ fn base_class_data_of(class: BaseClass) -> ClassData {
         .map(|member| MemberData {
             is_method: member.is_method,
             name: member.name.to_string(),
-            location: Some(Location::in_base(member.line, 3)),
+            location: Some(Location::in_library(class.library, member.line, 3)),
             doc: member.doc.clone(),
             annotations: member.annotations.iter().map(base_annotation).collect(),
             modifiers: member.modifiers.clone(),
@@ -467,7 +464,7 @@ fn base_class_data_of(class: BaseClass) -> ClassData {
         .collect();
     ClassData {
         name: class.name.to_string(),
-        location: Some(Location::in_base(class.line, 1)),
+        location: Some(Location::in_library(class.library, class.line, 1)),
         doc: class.doc.clone(),
         annotations: class.annotations.iter().map(base_annotation).collect(),
         modifiers: class.modifiers.clone(),
