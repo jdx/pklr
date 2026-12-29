@@ -1214,7 +1214,10 @@ pub(super) fn object_class_name(
                     });
                 format!("{module}#{class}")
             }
-            None => class.clone(),
+            None => type_identity
+                .as_deref()
+                .and_then(stdlib::render::library_class_name)
+                .unwrap_or_else(|| class.clone()),
         },
         _ => "Dynamic".to_string(),
     }
@@ -1572,6 +1575,7 @@ pub(super) fn value_is_type(val: &Value, ty: &crate::parser::TypeExpr) -> bool {
                     && !is_module_value(val)
                     && !is_class_value(val)
                     && !is_mapping_object(val)
+                    && !reflect::is_mirror(val)
             }
             "Object" => matches!(val, Value::Object(..)) && !is_class_value(val),
             // Only lists and sets are collections.
@@ -1817,6 +1821,7 @@ pub(super) fn type_is_runtime_checkable(ty: &crate::parser::TypeExpr, scope: &Sc
                 || stdlib_alias_source(runtime_name).is_some()
                 || alias_of(scope, runtime_name).is_some()
                 || resolve_dotted(scope, runtime_name).is_some()
+                || reflect::names_mirror_alias(scope, runtime_name)
         }
         TypeExpr::Nullable(inner) => type_is_runtime_checkable(inner, scope),
         TypeExpr::Union(variants) => variants
@@ -3023,7 +3028,7 @@ fn lacks_default(ty: &crate::parser::TypeExpr, scope: &Scope, seen: &mut Vec<Str
                         Some(Value::Object(_, Some(source)))
                             if source.kind == ObjectKind::Class =>
                         {
-                            source.is_abstract
+                            source.is_abstract || reflect::is_external_class(&source)
                         }
                         _ => is_builtin_without_default(base),
                     };

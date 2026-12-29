@@ -1360,6 +1360,15 @@ impl Evaluator {
                 return self.eval_value_amendment(base, &Arc::new(rest), scope, depth);
             }
         }
+        if let Value::Object(_, Some(source)) = &base
+            && source.kind != ObjectKind::Class
+            && reflect::is_external_class(source)
+        {
+            return Err(Error::Eval(format!(
+                "Cannot instantiate, or amend an instance of, external class `{}`.",
+                pkl_class_name(&base)
+            )));
+        }
         // Amending an abstract module's object instantiates it.
         if let Value::Object(_, Some(source)) = &base
             && source.is_abstract

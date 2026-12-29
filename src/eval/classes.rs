@@ -985,6 +985,9 @@ fn check_override_modifiers(body: &[Entry], parent: &ObjectSource) -> Result<()>
 /// definition-site identity (`<module path>.<Class>`).
 pub(super) fn qualified_class_name(identity: Option<&str>, name: &str) -> String {
     let simple = name.rsplit('.').next().unwrap_or(name);
+    if let Some(name) = identity.and_then(stdlib::render::library_class_name) {
+        return name;
+    }
     let module = identity
         .and_then(|identity| identity.strip_suffix(simple))
         .and_then(|path| path.strip_suffix('.'))
@@ -1038,6 +1041,12 @@ pub(super) fn check_supertype(
         )));
     }
     match parent {
+        Some(Value::Object(_, Some(source))) if reflect::is_external_class(source) => {
+            Err(Error::Eval(format!(
+                "Cannot extend external class `{}`.",
+                qualified_class_name(source.type_identity.as_deref(), parent_name)
+            )))
+        }
         Some(Value::Object(_, Some(source)))
             if source.type_name.is_some() && !source.is_open && !source.is_abstract =>
         {
@@ -1098,6 +1107,12 @@ pub(super) fn check_instantiable(
                 }
             )
         ))),
+        Some(Value::Object(_, Some(source))) if reflect::is_external_class(source) => {
+            Err(Error::Eval(format!(
+                "Cannot instantiate, or amend an instance of, external class `{}`.",
+                qualified_class_name(source.type_identity.as_deref(), type_name)
+            )))
+        }
         // A class is bound under its own name, or under a type alias of it.
         // Any other binding of an object (`local Foo2 = Foo`) is a value.
         Some(Value::Object(_, Some(source)))

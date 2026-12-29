@@ -7,7 +7,7 @@ Usage: scripts/gen-reflect-base.py PATH/TO/stdlib/base.pkl > src/eval/reflect_ba
        scripts/gen-reflect-base.py PATH/TO/stdlib/reflect.pkl > src/eval/reflect_mirrors.txt
 
 The input is Apple's source at the tag matching the pkl version pklr follows
-(see `PKL_VERSION` in src/eval/reflect_base.rs). The output keeps what
+(see the `Library` values in src/eval/reflect_base.rs). The output keeps what
 reflection reports, one record per line, so pklr need not embed or parse the
 whole module. A field never holds a tab or a newline. Records:
 

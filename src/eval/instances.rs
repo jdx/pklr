@@ -64,6 +64,12 @@ impl Evaluator {
             }
             _ => &[],
         };
+        self.class_extends(identity, inherited, wanted)
+    }
+
+    /// Whether the class with this identity, whose superclasses `inherited`
+    /// names, is the class `wanted` identifies or a subclass of it.
+    fn class_extends(&self, identity: &str, inherited: &[String], wanted: &str) -> bool {
         if identity == wanted || inherited.iter().any(|parent| parent == wanted) {
             return true;
         }
@@ -79,6 +85,82 @@ impl Evaluator {
             base_class_name(oldest).unwrap_or_else(|| self.declared_base_class(oldest))
         };
         reflect_base::is_base_subclass(base, wanted)
+    }
+
+    /// Whether the class value `class` is a `Class<ty>`: `ty` must name a class,
+    /// alone or through type aliases, that it is or extends. An argument pklr
+    /// cannot resolve accepts every class.
+    pub(super) fn class_argument_accepts(
+        &mut self,
+        class: &Arc<ObjectSource>,
+        ty: &crate::parser::TypeExpr,
+        scope: &Scope,
+        expanding: usize,
+    ) -> bool {
+        use crate::parser::TypeExpr;
+        // An alias that refers to itself is reported elsewhere.
+        if expanding > 64 {
+            return true;
+        }
+        let name = match ty {
+            TypeExpr::Named(name) => name.as_str(),
+            // A generic alias may stand for a class.
+            TypeExpr::Generic(name, _) => return reflect_base::base_class(name).is_none(),
+            _ => return false,
+        };
+        if string_literal_type_value(name).is_some() || name == "nothing" {
+            return false;
+        }
+        if name == "unknown" {
+            return true;
+        }
+        if let Some((target, declaring)) = self
+            .inherited_alias(scope, name)
+            .or_else(|| self.imported_alias(scope, name))
+        {
+            return self.class_argument_accepts(class, &target, &declaring, expanding + 1);
+        }
+        if let Some(target) = scope.get_type_alias(name) {
+            let target = target.clone();
+            return self.class_argument_accepts(class, &target, scope, expanding + 1);
+        }
+        let definition = self.class_definition(class);
+        let source = match &definition {
+            Some(Value::Object(_, Some(definition))) => definition,
+            _ => class,
+        };
+        let Some(identity) = source.type_identity.as_deref() else {
+            return true;
+        };
+        let inherited = &source.parent_type_identities;
+        if name == "module" {
+            let namespace = scope.type_namespace.as_deref();
+            return namespace.is_none()
+                || std::iter::once(identity)
+                    .chain(inherited.iter().map(String::as_str))
+                    .any(|identity| stdlib::module_class_namespace(identity) == namespace);
+        }
+        if let Some(Value::Object(_, Some(wanted))) = resolve_dotted(scope, name)
+            && wanted.kind == ObjectKind::Class
+        {
+            return wanted
+                .type_identity
+                .as_deref()
+                .is_none_or(|wanted| self.class_extends(identity, inherited, wanted));
+        }
+        let name = match name.split_once('.') {
+            Some((root, member))
+                if scope.module_identity(root).map(String::as_str) == Some("pkl:base") =>
+            {
+                member
+            }
+            _ => name,
+        };
+        if reflect_base::is_base_alias(name) {
+            return false;
+        }
+        reflect_base::base_class(name)
+            .is_none_or(|name| self.class_extends(identity, inherited, &format!("pkl:base#{name}")))
     }
 
     /// The class of `pkl:base` that the class a module declares, with this

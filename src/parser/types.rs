@@ -102,7 +102,9 @@ impl<'a> Parser<'a> {
                     }
                     self.expect(&TokenKind::Arrow, "->")?;
                     // A function type `(A, B) -> R` is the class `Function2<A, B, R>`.
-                    let ret = self.parse_type()?;
+                    // The union of the one type `R` is `R`; it tells the type
+                    // from one written as the class, which `pkl:reflect` does.
+                    let ret = TypeExpr::Union(vec![self.parse_type()?]);
                     let name = format!("Function{}", params.len());
                     params.push(ret);
                     return Ok(TypeExpr::Generic(name, params));

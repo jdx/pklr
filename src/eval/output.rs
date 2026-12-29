@@ -375,6 +375,9 @@ impl Evaluator {
     /// The value of the standard library module `pkl:name`.
     pub(super) fn stdlib_module(&mut self, name: &str, depth: usize) -> Result<Value> {
         self.refs.active |= name == "ref";
+        if name == "reflect" {
+            self.register_mirror_aliases();
+        }
         let (key, source) = match name {
             "json" => ("pkl:json", JSON_MODULE),
             "jsonnet" => ("pkl:jsonnet", JSONNET_MODULE),

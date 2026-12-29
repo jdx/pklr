@@ -720,6 +720,12 @@ impl Evaluator {
                         if let Some(ty) = stdlib_member_type(obj_expr, map, field, scope) {
                             return Ok(ty);
                         }
+                        if let Some(source) = source
+                            && let Some(member) =
+                                self.module_mirror_member(source, field, scope, depth)
+                        {
+                            return member;
+                        }
                         if let Some(message) = member_read_error(source.as_deref(), field) {
                             return Err(Error::Eval(message));
                         }
@@ -1928,7 +1934,8 @@ impl Evaluator {
 }
 
 /// The class or type alias `field` of `pkl:base`, read through an import of it
-/// (`base.Int`): the module object does not hold them.
+/// (`base.Int`), or the type alias `field` of `pkl:reflect`: the module object
+/// does not hold them.
 #[inline(never)]
 fn stdlib_member_type(
     receiver: &Expr,
@@ -1939,13 +1946,14 @@ fn stdlib_member_type(
     let Expr::Ident(name) = receiver else {
         return None;
     };
-    if module.contains_key(field)
-        || !field.starts_with(|c: char| c.is_ascii_uppercase())
-        || scope.module_identity(name).map(String::as_str) != Some("pkl:base")
-    {
+    if module.contains_key(field) || !field.starts_with(|c: char| c.is_ascii_uppercase()) {
         return None;
     }
-    stdlib::stdlib_class(field).or_else(|| stdlib::stdlib_type(field))
+    match scope.module_identity(name)?.as_str() {
+        "pkl:base" => stdlib::stdlib_class(field).or_else(|| stdlib::stdlib_type(field)),
+        reflect::MODULE => reflect::mirror_alias_value(field),
+        _ => None,
+    }
 }
 
 /// Whether `Pair` in `scope` is still the built-in marker rather than a user

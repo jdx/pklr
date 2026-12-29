@@ -87,6 +87,8 @@ mod quoted_types;
 mod reference;
 #[path = "pkl_features/reflect.rs"]
 mod reflect;
+#[path = "pkl_features/reflect_types.rs"]
+mod reflect_types;
 #[path = "pkl_features/render.rs"]
 mod render;
 #[path = "pkl_features/strictness.rs"]

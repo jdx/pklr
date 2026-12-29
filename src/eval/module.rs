@@ -68,6 +68,12 @@ impl Evaluator {
         )
     }
 
+    /// What a module with this type namespace is described by when a script
+    /// asks for its class.
+    pub(super) fn import_source(&self, namespace: &str) -> Arc<ObjectSource> {
+        module_binding_source(module_name_of(namespace, &self.module_names), namespace)
+    }
+
     /// Parse a module, keeping the declarations `pkl:reflect` describes for
     /// when it is evaluated. They stay outside the public `Module`.
     pub(super) fn parse_registered(

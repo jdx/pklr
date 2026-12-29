@@ -312,3 +312,36 @@ fn to_typed_rejects_what_has_no_instances() {
     );
     assert_eq!(error(""), "Expected 1 function argument but got 0.");
 }
+
+#[test]
+fn the_argument_of_a_class_type_is_checked() {
+    check(
+        r#"
+open class A
+open class B
+class C extends A
+typealias Alias = A
+typealias Classes<T> = List<Class<T>>
+"#,
+        &[
+            ("C is Class<A> && C is Class<Alias>", json!(true)),
+            ("C is Class && C is Class<unknown>", json!(true)),
+            ("C is Class<Typed> && Int is Class<Number>", json!(true)),
+            ("List(A, C) is Classes<A>", json!(true)),
+            ("C is Class<B>", json!(false)),
+            ("C is Class<Int> || C is Class<Dynamic>", json!(false)),
+            // The argument has to be a class, not a type made of classes.
+            ("C is Class<A|B> || C is Class<A?>", json!(false)),
+            (
+                "test.catch(() -> C as Class<B>)",
+                json!("Expected value of type `Class<test#B>`, but got type `Class<test#C>`."),
+            ),
+            (
+                "test.catch(() -> List(A) as Classes<A|B>)",
+                json!(
+                    "Expected value of type `Class<test#A | test#B>`, but got type `Class<test#A>`."
+                ),
+            ),
+        ],
+    );
+}
