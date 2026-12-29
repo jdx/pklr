@@ -573,6 +573,11 @@ impl Evaluator {
         if let Value::List(items) = obj
             && items.kind() == ListKind::Dynamic
         {
+            if method == "toTyped" {
+                return self
+                    .map_to_typed(&ObjectMap::default(), args, depth)
+                    .map(Some);
+            }
             return dynamic_elements_method(obj, items, method, args);
         }
         match (obj, method) {
@@ -893,6 +898,9 @@ impl Evaluator {
                 name @ ("hasProperty" | "getProperty" | "getPropertyOrNull"),
             ) if source.kind != ObjectKind::Mapping => {
                 let wanted = require_str_arg(args, 0, name)?;
+                if let Some(member) = self.module_mirror_property(source, name, wanted, depth) {
+                    return member.map(Some);
+                }
                 if let Some(message) = poisoned_member_error(Some(source.as_ref()), wanted) {
                     return match name {
                         "hasProperty" => Ok(Some(Value::Bool(true))),
@@ -961,6 +969,16 @@ impl Evaluator {
                     Arc::make_mut(dynamic_source).poisoned_members = Some(Arc::new(failed));
                 }
                 Ok(Some(dynamic))
+            }
+
+            (Value::Object(map, None), "toTyped") => self.map_to_typed(map, args, depth).map(Some),
+            (Value::Object(map, Some(source)), "toTyped")
+                if source.kind.dynamic_as_object() == ObjectKind::Object
+                    && !source.is_module
+                    && source.type_name.is_none()
+                    && source.type_identity.is_none() =>
+            {
+                self.dynamic_to_typed(map, source, args, depth).map(Some)
             }
 
             // Int/Float methods

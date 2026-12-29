@@ -1,0 +1,224 @@
+C	168	abstract,external	Declaration		
+D	A program declaration.
+P	170		location
+D	The source location of this declaration.
+P	173		docComment
+D	The documentation comment for this declaration, if any.
+P	176		annotations
+D	The annotations attached to this declaration.
+P	179		modifiers
+D	The modifiers of this declaration.
+P	182		name
+D	The name of this declaration.
+C	186	external	Module		Declaration
+D	A module declaration.
+P	187	hidden	reflectee
+P	190		uri
+D	The URI of this module.
+P	193		moduleClass
+D	The class of this module.
+P	196		supermodule
+D	The module amended or extended by this module, if any.
+P	201		isAmend
+D	Tells whether this module amends another module (namely [supermodule]).
+D	
+D	[false] if [supermodule] is [null].
+P	209		imports
+D	The imports declared in this module.
+D	
+D	Map keys are the identifiers by which imports are accessed within this module.
+D	Map values are the URIs of the imported modules.
+D	
+D	Does not cover import expressions or glob imports.
+P	214		classes
+D	The classes declared in this module.
+D	
+D	Does not contain [moduleClass].
+P	217		typeAliases
+D	The type aliases declared in this module.
+C	221	abstract,external	TypeDeclaration		Declaration
+D	A class or type alias declaration.
+P	223	hidden	reflectee
+D	The class or type alias reflected upon.
+P	228	hidden	enclosingDeclaration
+D	The module enclosing this type declaration.
+D	
+D	If this type declaration is a module class, [enclosingDeclaration] is the corresponding module instance.
+P	231		typeParameters
+D	The type parameters of this type declaration.
+C	235	external	Class		TypeDeclaration
+D	A class declaration.
+P	237		reflectee
+D	The class reflected upon.
+P	242		typeParameters
+D	The type parameters of this class.
+D	
+D	Only standard library classes can have type parameters.
+P	247		superclass
+D	The superclass of this class.
+D	
+D	All classes except [Any] have a superclass.
+P	252		supertype
+D	The supertype of this class.
+D	
+D	All classes except [Any] have a supertype.
+P	257		properties
+D	The properties declared in this class.
+D	
+D	Does not include properties declared in superclasses.
+P	261		allProperties
+D	The properties declared in this class and all superclasses.
+A	Since	version=0.30.0
+P	266		methods
+D	The methods declared in this class.
+D	
+D	Does not include methods declared in superclasses.
+P	270		allMethods
+D	The methods declared in this class and all superclasses.
+A	Since	version=0.30.0
+M	275		isSubclassOf		other
+D	Tells if this class is a subclass of [other].
+D	
+D	Every class is a subclass of itself.
+C	279	external	TypeAlias		TypeDeclaration
+D	A type alias declaration.
+P	281	hidden	reflectee
+D	The type alias reflected upon.
+P	284		typeParameters
+D	The type parameters of this type alias declaration.
+P	287		referent
+D	The type that this type alias stands for.
+C	291	external	Property		Declaration
+D	A property declaration.
+P	293	hidden	type
+D	The declared type of this property.
+P	298	hidden	defaultValue
+D	The (explicit or implicit) default value of this property.
+D	
+D	[null] if this property does not have a default value.
+P	302		allModifiers
+D	The modifiers of this property, merged with any from the containing class's superclasses.
+A	Since	version=0.30.0
+P	308		allAnnotations
+D	The annotations of this module, appended with any from the containing class's superclasses.
+D	
+D	Annotations are ordered starting with the current class and walking up the class hierarchy.
+A	Since	version=0.30.0
+C	312	external	Method		Declaration
+D	A method declaration.
+P	316		typeParameters
+D	The type parameters of this method.
+D	
+D	Only standard library methods can have type parameters.
+P	319		parameters
+D	The parameters of this method.
+P	322	hidden	returnType
+D	The return type of this method.
+C	326	external	MethodParameter		
+D	A method parameter.
+P	328		name
+D	The name of this method parameter.
+P	331	hidden	type
+D	The type of this method parameter.
+C	337	external	TypeParameter		
+D	A type parameter of a generic type or method declaration.
+D	
+D	Example: `T` on the left-hand side of `typealias StringMapping<T> = Mapping<String, T>`.
+P	339		name
+D	The name of this type parameter.
+P	344		variance
+D	The variance of this type parameter.
+D	
+D	[null] if this type parameter is invariant.
+T	348		Modifier		"abstract" | "external" | "hidden" | "open" | "fixed" | "const"
+D	A modifier of a [Declaration].
+T	354		Variance		"in" | "out"
+D	The variance of a [TypeParameter].
+D	
+D	An "in" type parameter is contravariant.
+D	An "out" type parameter is covariant.
+C	357	abstract,external	Type		
+D	A type as it occurs, say, in a type annotation.
+P	359		nullable
+D	The corresponding nullable type, or [this] if [this] is already a nullable type.
+C	384	external	DeclaredType		Type
+D	A declared type such as `String` or `Listing<String>`.
+D	
+D	Use [DeclaredType()] to create an instance of this class.
+D	For common standard library classes, this module offers predefined type mirrors
+D	([intType], [stringType], [listType], etc.).
+D	
+D	If this type's [referent] has type parameters, the corresponding [typeArguments] default to [unknownType].
+D	To override this default, use [withTypeArgument()] or [withTypeArguments()].
+D	
+D	Examples:
+D	```
+D	import "pkl:reflect"
+D	
+D	class Person
+D	pigeon: Person
+D	people: List<Person>
+D	
+D	personClass = reflect.Class(Person)
+D	personType = reflect.DeclaredType(personClass)
+D	reflect.Module(this).properties["pigeon"].type == personType
+D	reflect.Module(this).properties["people"].type == listType.withTypeArgument(personType)
+D	```
+P	386		referent
+D	The type declaration that this type refers to.
+P	389		typeArguments
+D	The type arguments of this type.
+M	392		withTypeArgument		typeArgument
+D	Returns a declared type with the same [referent] and the given [typeArgument].
+M	395		withTypeArguments		typeArguments
+D	Returns a declared type with the same [referent] and the given [typeArguments].
+C	401	external	StringLiteralType		Type
+D	A string literal type such as `"Pigeon"`.
+D	
+D	Use [StringLiteralType()] to create an instance of this class.
+P	403		value
+D	The string value represented by this type.
+C	409	external	UnionType		Type
+D	A union type such as `String|Int`.
+D	
+D	Use [UnionType()] to create an instance of this class.
+P	411		members
+D	The members of this union type.
+C	417	external	NullableType		Type
+D	A nullable type such as `String?`.
+D	
+D	Use [Type.nullable] to create an instance of this class.
+P	419		member
+D	The member of this nullable type.
+C	425	external	FunctionType		Type
+D	A function type such as `(String, Int) -> Duration`.
+D	
+D	Use [FunctionType()] to create an instance of this class.
+P	427		parameterTypes
+D	The parameter types of this function type.
+P	430		returnType
+D	The return type of this function type.
+C	436		ModuleType		Type
+D	The `module` type.
+D	
+D	[moduleType] is an instance of this class.
+C	441		ThisType		Type
+D	The `this` type.
+D	
+D	[thisType] is an instance of this class.
+C	446		UnknownType		Type
+D	The `unknown` type.
+D	
+D	[unknownType] is an instance of this class.
+C	451		NothingType		Type
+D	The `nothing` type.
+D	
+D	[nothingType] is an instance of this class.
+C	456	external	TypeVariable		Type
+D	A type variable that refers to a type parameter of a generic type or method declaration.
+D	
+D	Example: `T` on the right-hand side of `typealias StringMapping<T> = Mapping<String, T>`.
+P	457		referent
+T	462		SourceLocation		syntax.SourceLocation
+D	A source location within a module.
+A	Deprecated	since=0.33.0	replaceWith=syntax.SourceLocation

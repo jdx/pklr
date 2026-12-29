@@ -71,6 +71,12 @@ impl Evaluator {
         )
     }
 
+    /// What a module with this type namespace is described by when a script
+    /// asks for its class.
+    pub(super) fn import_source(&self, namespace: &str) -> Arc<ObjectSource> {
+        module_binding_source(module_name_of(namespace, &self.module_names), namespace)
+    }
+
     /// Parse a module, keeping the declarations `pkl:reflect` describes for
     /// when it is evaluated. They stay outside the public `Module`.
     pub(super) fn parse_registered(
@@ -1734,6 +1740,7 @@ impl Evaluator {
                 parent_type_identities: Vec::new(),
                 entry_scopes: Vec::new(),
                 evaluated_properties: Vec::new(),
+                entry_names: None,
                 elements: Vec::new(),
                 mapping_value_types: Vec::new(),
                 deprecated,
@@ -4107,6 +4114,7 @@ fn module_source(type_identity: Option<String>) -> Arc<ObjectSource> {
         parent_type_identities: Vec::new(),
         entry_scopes: Vec::new(),
         evaluated_properties: Vec::new(),
+        entry_names: None,
         elements: Vec::new(),
         mapping_value_types: Vec::new(),
         deprecated: IndexMap::new(),
@@ -4185,7 +4193,10 @@ pub(super) fn stdlib_module(name: &str) -> Value {
             );
         }
     }
-    Value::Object(Arc::new(map), None)
+    // The classes of `pkl:base` are not members of its object, which says what
+    // it is for a read of one.
+    let source = (name == "base").then(|| module_binding_source("pkl.base", "pkl:base"));
+    Value::Object(Arc::new(map), source)
 }
 
 /// Late-binding passes re-evaluate every inherited property. They must stop

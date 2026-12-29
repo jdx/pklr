@@ -380,6 +380,9 @@ pub struct ObjectSource {
     /// Kept separate from `scope`, which can contain unrelated same-named
     /// lexical bindings.
     pub(crate) evaluated_properties: Vec<Arc<str>>,
+    /// The names of `evaluated_properties` that are keys of entries of a
+    /// `Dynamic` (`["name"] = 1`) and not properties. `None` when it has none.
+    pub(crate) entry_names: Option<Arc<HashSet<Arc<str>>>>,
     /// Bare element values of a Dynamic body, in source order. These are
     /// distinct from named properties and are consumed by `xml.Element`.
     pub(crate) elements: Vec<Value>,
@@ -1875,6 +1878,7 @@ mod same_data_tests {
                 .cloned()
                 .chain(hidden.iter().map(|name| Arc::from(*name)))
                 .collect(),
+            entry_names: None,
             elements,
             mapping_value_types: Vec::new(),
             deprecated: IndexMap::new(),

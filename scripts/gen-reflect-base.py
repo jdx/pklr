@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 """Generate src/eval/reflect_base.txt, the declarations of the standard
-library's `pkl:base` classes that `pkl:reflect` describes.
+library's `pkl:base` classes and type aliases that `pkl:reflect` describes, and
+src/eval/reflect_mirrors.txt, those of `pkl:reflect` itself.
 
 Usage: scripts/gen-reflect-base.py PATH/TO/stdlib/base.pkl > src/eval/reflect_base.txt
+       scripts/gen-reflect-base.py PATH/TO/stdlib/reflect.pkl > src/eval/reflect_mirrors.txt
 
-The input is Apple's base.pkl at the tag matching the pkl version pklr follows
-(see `PKL_VERSION` in src/eval/reflect_base.rs). The output keeps what
+The input is Apple's source at the tag matching the pkl version pklr follows
+(see the `Library` values in src/eval/reflect_base.rs). The output keeps what
 reflection reports, one record per line, so pklr need not embed or parse the
 whole module. A field never holds a tab or a newline. Records:
 
   C line modifiers name type-parameters extends   a class
   P line modifiers name                           a property of the last class
   M line modifiers name type-parameters params    a method of the last class
+  T line modifiers name type-parameters type      a type alias
   D text                                          a line of the preceding
                                                   record's doc comment
   A name field...                                 an annotation of the
@@ -28,6 +31,7 @@ import re
 import sys
 
 MODS = ("abstract", "external", "open", "local", "hidden", "fixed", "const")
+ALIAS = re.compile(r"^((?:(?:%s) )*)typealias (\w+)(?:<(.*?)>)? =" % "|".join(MODS))
 CLASS = re.compile(r"^((?:(?:%s) )*)class (\w+)" % "|".join(MODS))
 MEMBER = re.compile(r"^  ((?:(?:%s) )*)(function )?(\w+)" % "|".join(MODS))
 
@@ -151,6 +155,17 @@ def main(path):
             m = re.match(r"@(\w+)\s*(\{.*\})?$", text)
             assert m, text
             annotations.append((m.group(1), m.group(2) or "{}"))
+            i = j + 1
+            continue
+        m = ALIAS.match(line)
+        if m:
+            # The type may start on the line after the `=`.
+            j, target = i, line[m.end() :].strip()
+            if not target:
+                j += 1
+                target = lines[j].strip()
+            emit("T", [str(i + 1), ",".join(m.group(1).split()), m.group(2), type_params(m.group(3) or ""), target])
+            doc, annotations = [], []
             i = j + 1
             continue
         m = CLASS.match(line)

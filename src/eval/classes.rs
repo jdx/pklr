@@ -70,7 +70,31 @@ impl Evaluator {
         {
             return Err(Error::eval(message));
         }
+        // `m.A` can be an alias of the module imported as `m`.
+        let imported_alias =
+            parent_name
+                .and_then(|name| name.split_once('.'))
+                .and_then(|(root, member)| {
+                    let declaring = self.module_type_scope(scope.module_identity(root)?)?;
+                    let (name, _) = supertype_through_aliases(&declaring, member);
+                    // Its target can be `base.C`, through an import of `pkl:base`.
+                    let (name, qualified) = match name.split_once('.') {
+                        Some((root, class))
+                            if declaring
+                                .module_identity(root)
+                                .is_some_and(|module| &**module == "pkl:base") =>
+                        {
+                            (class, true)
+                        }
+                        _ => (name, false),
+                    };
+                    let base = super::reflect_base::base_class(name)?;
+                    let is_declared =
+                        !qualified && matches!(declaring.get(name), Some(Value::Object(..)));
+                    (name != member && !is_declared).then(|| format!("pkl:base#{base}"))
+                });
         let (parent_type_names, parent_type_identities) = match &parent_val {
+            _ if imported_alias.is_some() => (Vec::new(), imported_alias.into_iter().collect()),
             Some(Value::Object(_, Some(source))) => {
                 let names = source
                     .type_name
@@ -90,6 +114,15 @@ impl Evaluator {
             // snapshot bound to `module` does not carry; the marker lets
             // `new` accept them.
             _ if parent_name == Some("module") => (vec!["module".to_string()], Vec::new()),
+            // A class of `pkl:base` that has no value of its own, such as
+            // `Annotation`, is still the parent, also when an alias names it.
+            None | Some(Value::String(_)) => {
+                let base = parent_name
+                    .map(|name| name.rsplit('.').next().unwrap_or(name))
+                    .and_then(super::reflect_base::base_class);
+                let identity = base.map(|name| format!("pkl:base#{name}"));
+                (Vec::new(), identity.into_iter().collect())
+            }
             _ => (Vec::new(), Vec::new()),
         };
 
@@ -1006,6 +1039,9 @@ fn check_override_modifiers(body: &[Entry], parent: &ObjectSource) -> Result<()>
 /// definition-site identity (`<module path>.<Class>`).
 pub(super) fn qualified_class_name(identity: Option<&str>, name: &str) -> String {
     let simple = name.rsplit('.').next().unwrap_or(name);
+    if let Some(name) = identity.and_then(stdlib::render::library_class_name) {
+        return name;
+    }
     let module = identity
         .and_then(|identity| identity.strip_suffix(simple))
         .and_then(|path| path.strip_suffix('.'))
@@ -1059,6 +1095,12 @@ pub(super) fn check_supertype(
         )));
     }
     match parent {
+        Some(Value::Object(_, Some(source))) if reflect::is_external_class(source) => {
+            Err(Error::eval(format!(
+                "Cannot extend external class `{}`.",
+                qualified_class_name(source.type_identity.as_deref(), parent_name)
+            )))
+        }
         Some(Value::Object(_, Some(source)))
             if source.type_name.is_some() && !source.is_open && !source.is_abstract =>
         {
@@ -1119,6 +1161,12 @@ pub(super) fn check_instantiable(
                 }
             )
         ))),
+        Some(Value::Object(_, Some(source))) if reflect::is_external_class(source) => {
+            Err(Error::eval(format!(
+                "Cannot instantiate, or amend an instance of, external class `{}`.",
+                qualified_class_name(source.type_identity.as_deref(), type_name)
+            )))
+        }
         // A class is bound under its own name, or under a type alias of it.
         // Any other binding of an object (`local Foo2 = Foo`) is a value.
         Some(Value::Object(_, Some(source)))
