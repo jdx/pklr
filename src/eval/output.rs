@@ -898,6 +898,8 @@ impl Evaluator {
         let mut reads: Vec<super::Name> = Vec::new();
         // So does a member of `output` replace the one of a farther `output`.
         let mut replaced: Vec<super::Name> = Vec::new();
+        // The `local` members of `output`, which count only when they are read.
+        let mut locals: Vec<Arc<Property>> = Vec::new();
         for prop in output {
             let mut prop = module_reads_by_name(prop);
             if let Some(body) = &prop.body {
@@ -910,9 +912,20 @@ impl Evaluator {
                     }
                     _ => None,
                 };
-                let kept = body.iter().filter(
-                    |entry| !matches!(is_given(entry), Some(name) if replaced.contains(&name)),
-                );
+                let local = |entry: &Entry| match entry {
+                    Entry::Property(member)
+                        if !member.is_method
+                            && super::has_modifier(&member.modifiers, Modifier::Local) =>
+                    {
+                        Some(Arc::clone(member))
+                    }
+                    _ => None,
+                };
+                locals.extend(body.iter().filter_map(local));
+                let kept = body.iter().filter(|entry| {
+                    local(entry).is_none()
+                        && !matches!(is_given(entry), Some(name) if replaced.contains(&name))
+                });
                 let given: Vec<_> = body.iter().filter_map(is_given).collect();
                 let kept: Vec<Entry> = kept.cloned().collect();
                 prop.body = Some(kept.into());
@@ -933,6 +946,10 @@ impl Evaluator {
             if !reached.contains(&read) {
                 for prop in members(&read) {
                     reads.extend(super::property_and_type_reference_names(prop));
+                }
+                for prop in locals.iter().filter(|prop| prop.name == read) {
+                    let prop = module_reads_by_name(prop);
+                    reads.extend(super::property_and_type_reference_names(&prop));
                 }
                 reached.push(read);
             }

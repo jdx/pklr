@@ -610,6 +610,8 @@ fn an_output_that_a_nearer_module_replaces_does_not_use_the_module() {
         ("module", "output { value = module.n }", 1),
         ("module", "output { value = -module.n }", -1),
         ("m", "m = 3", 3),
+        ("n; local unused = module", "", 1),
+        ("n; local value2 = module.n", "output { value = 4 }", 4),
     ] {
         let child = format!("amends \"base.pkl\"\n{child}\n");
         assert_eq!(
@@ -621,6 +623,7 @@ fn an_output_that_a_nearer_module_replaces_does_not_use_the_module() {
     for child in [
         "",
         "output { local value = 1 }",
+        "output { local held = module; value = held }",
         "output { value = super.value }",
         "output { renderer = new JsonRenderer {} }",
     ] {
