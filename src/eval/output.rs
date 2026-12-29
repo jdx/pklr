@@ -130,6 +130,82 @@ pub(super) const BUILTIN_CLASS_NAMES: &[&str] = &[
     "PListRenderer",
 ];
 
+/// How an `output` uses the module it belongs to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OutputUse {
+    /// It sets no value, so the module itself is rendered.
+    RendersModule,
+    /// It takes members of the module by name.
+    ReadsMembers,
+    /// It uses the module as a value.
+    HoldsModule,
+}
+
+/// `output` with each `module.name` that one of its members reads replaced with
+/// the bare `name`, for finding what it reads. Any other use of `module` stays.
+fn module_reads_by_name(output: &Property) -> Property {
+    use crate::parser::StringInterpPart;
+    fn by_name(expr: &Expr, own: &[&str]) -> Expr {
+        let boxed = |expr: &Expr| Box::new(by_name(expr, own));
+        match expr {
+            Expr::Field(object, name)
+                if matches!(&**object, Expr::Ident(object) if object == "module")
+                    && !own.contains(&name.as_str()) =>
+            {
+                Expr::Ident(name.clone())
+            }
+            Expr::Field(object, name) => Expr::Field(boxed(object), name.clone()),
+            Expr::Index(object, key) => Expr::Index(boxed(object), boxed(key)),
+            Expr::Binop(op, a, b) => Expr::Binop(*op, boxed(a), boxed(b)),
+            Expr::Call(callee, args) => Expr::Call(
+                match &**callee {
+                    // A method, such as `toMap`, can read every member.
+                    Expr::Field(object, _) if matches!(&**object, Expr::Ident(object) if object == "module") => {
+                        callee.clone()
+                    }
+                    callee => boxed(callee),
+                },
+                args.iter().map(|arg| by_name(arg, own)).collect(),
+            ),
+            Expr::If(condition, yes, no) => Expr::If(boxed(condition), boxed(yes), boxed(no)),
+            Expr::StringInterpolation(parts) => Expr::StringInterpolation(
+                parts
+                    .iter()
+                    .map(|part| match part {
+                        StringInterpPart::Expr(expr) => StringInterpPart::Expr(by_name(expr, own)),
+                        part => part.clone(),
+                    })
+                    .collect(),
+            ),
+            expr => expr.clone(),
+        }
+    }
+    let Some(body) = &output.body else {
+        return output.clone();
+    };
+    let own: Vec<&str> = body
+        .iter()
+        .filter_map(|entry| match entry {
+            Entry::Property(prop) => Some(&*prop.name),
+            _ => None,
+        })
+        .collect();
+    let entries: Vec<Entry> = body
+        .iter()
+        .map(|entry| match entry {
+            Entry::Property(prop) => Entry::Property(Arc::new(Property {
+                value: prop.value.as_ref().map(|value| by_name(value, &own)),
+                ..(**prop).clone()
+            })),
+            entry => entry.clone(),
+        })
+        .collect();
+    Property {
+        body: Some(entries.into()),
+        ..output.clone()
+    }
+}
+
 /// A module that the top-level module amends or extends, for evaluating its
 /// `output`.
 #[derive(Clone)]
@@ -728,73 +804,18 @@ impl Evaluator {
         Ok(Value::String(text.into()))
     }
 
-    /// Whether the `output` of `module` sets a value, and that value and all it
-    /// reads take members of the module by name. A member that failed then only
-    /// matters if it is one of them. An `output` that renders the module, or
-    /// hands it to something, needs every member.
-    #[cold]
-    pub(super) fn output_reads_members_only(
+    /// The modules `module` amends or extends, nearest first, each with the
+    /// path it was loaded from.
+    pub(super) fn base_modules(
         &mut self,
         module: &Module,
         path: &Path,
-        inherited: &[Arc<Property>],
-    ) -> Result<bool> {
-        let own = module.body.iter().filter_map(|entry| match entry {
-            Entry::Property(prop) => Some(prop),
-            _ => None,
-        });
-        let output: Vec<_> = own.clone().filter(|prop| &*prop.name == "output").collect();
-        let sets_value = |prop: &&Arc<Property>| {
-            prop.body.iter().flat_map(|body| body.iter()).any(|entry| {
-                matches!(entry, Entry::Property(member)
-                    if matches!(&*member.name, "value" | "text") && member.value.is_some())
-            })
-        };
-        // An inherited `output` reads names of its own module, not looked up
-        // here.
-        if !output.iter().any(sets_value) || !self.inherited_output_props(module, path)?.is_empty()
-        {
-            return Ok(false);
-        }
-        let members: Vec<_> = own.chain(inherited).collect();
-        let mut reached: Vec<super::Name> = vec!["output".into()];
-        let mut next = 0;
-        while let Some(name) = reached.get(next).cloned() {
-            next += 1;
-            // What a class reads is not looked up here either.
-            if module.body.iter().any(
-                |entry| matches!(entry, Entry::ClassDef(class, ..) if class.as_str() == &*name),
-            ) {
-                return Ok(false);
-            }
-            for prop in members.iter().filter(|prop| prop.name == name) {
-                for read in super::property_and_type_reference_names(prop) {
-                    if matches!(&*read, "module" | "this" | "outer" | "super")
-                        || *read == *super::DYNAMIC_SIBLING_REF
-                    {
-                        return Ok(false);
-                    }
-                    if !reached.contains(&read) {
-                        reached.push(read);
-                    }
-                }
-            }
-        }
-        Ok(true)
-    }
-
-    /// The `output` properties of the modules `module` amends or extends,
-    /// furthest base first, each with the path of the module declaring it.
-    fn inherited_output_props(
-        &mut self,
-        module: &Module,
-        path: &Path,
-    ) -> Result<Vec<(Arc<Property>, Option<BaseModule>)>> {
-        let mut levels = Vec::new();
+    ) -> Result<Vec<(Arc<Module>, PathBuf)>> {
+        let mut bases = Vec::new();
         let mut parent = module.amends.clone().or_else(|| module.extends.clone());
         let mut from = path.to_path_buf();
         while let Some(uri) = parent {
-            if levels.len() > self.max_depth {
+            if bases.len() > self.max_depth {
                 crate::stack::limit_hit();
                 break;
             }
@@ -804,25 +825,90 @@ impl Evaluator {
                 break;
             };
             let base_path = PathBuf::from(&source_path);
-            let base_module = BaseModule {
-                path: base_path.clone(),
-                lexical: lexical_names(&base),
-            };
-            let props: Vec<_> = base
-                .body
+            parent = base.amends.clone().or_else(|| base.extends.clone());
+            from = base_path.clone();
+            bases.push((base, base_path));
+        }
+        Ok(bases)
+    }
+
+    /// How the `output` of `module`, its own or an inherited one, uses the
+    /// module. One that takes members by name only meets a failed member if it
+    /// reads it, directly or through another member. One that uses `module` as
+    /// a value can hold a copy that has lost the failure.
+    #[cold]
+    pub(super) fn output_use(&mut self, module: &Module, path: &Path) -> Result<OutputUse> {
+        let bases = self.base_modules(module, path)?;
+        let entries: Vec<&Entry> = std::iter::once(module)
+            .chain(bases.iter().map(|(base, _)| &**base))
+            .flat_map(|module| module.body.iter())
+            .collect();
+        let members = |name: &str| -> Vec<&Arc<Property>> {
+            entries
                 .iter()
                 .filter_map(|entry| match entry {
-                    Entry::Property(prop) if &*prop.name == "output" => {
-                        Some((Arc::clone(prop), Some(base_module.clone())))
-                    }
+                    Entry::Property(prop) if &*prop.name == name => Some(prop),
                     _ => None,
                 })
-                .collect();
-            levels.push(props);
-            parent = base.amends.clone().or_else(|| base.extends.clone());
-            from = base_path;
+                .collect()
+        };
+        let sets_value = |prop: &Property| {
+            prop.value.is_some()
+                || prop.body.iter().flat_map(|body| body.iter()).any(|entry| {
+                    matches!(entry, Entry::Property(member)
+                        if matches!(&*member.name, "value" | "text"))
+                })
+        };
+        let output = members("output");
+        if !output.iter().any(|prop| sets_value(prop)) {
+            return Ok(OutputUse::RendersModule);
         }
-        Ok(levels.into_iter().rev().flatten().collect())
+        let mut reached: Vec<super::Name> = Vec::new();
+        let mut reads: Vec<super::Name> = output
+            .into_iter()
+            .flat_map(|prop| super::property_and_type_reference_names(&module_reads_by_name(prop)))
+            .collect();
+        while let Some(read) = reads.pop() {
+            if matches!(&*read, "module" | "this" | "outer" | "super" | "output")
+                || *read == *super::DYNAMIC_SIBLING_REF
+                // What a class reads is not looked up here.
+                || entries.iter().any(
+                    |entry| matches!(entry, Entry::ClassDef(class, ..) if class.as_str() == &*read),
+                )
+            {
+                return Ok(OutputUse::HoldsModule);
+            }
+            if !reached.contains(&read) {
+                for prop in members(&read) {
+                    reads.extend(super::property_and_type_reference_names(prop));
+                }
+                reached.push(read);
+            }
+        }
+        Ok(OutputUse::ReadsMembers)
+    }
+
+    /// The `output` properties of the modules `module` amends or extends,
+    /// furthest base first, each with the path of the module declaring it.
+    fn inherited_output_props(
+        &mut self,
+        module: &Module,
+        path: &Path,
+    ) -> Result<Vec<(Arc<Property>, Option<BaseModule>)>> {
+        let mut props = Vec::new();
+        for (base, path) in self.base_modules(module, path)?.into_iter().rev() {
+            let base_module = BaseModule {
+                path,
+                lexical: lexical_names(&base),
+            };
+            props.extend(base.body.iter().filter_map(|entry| match entry {
+                Entry::Property(prop) if &*prop.name == "output" => {
+                    Some((Arc::clone(prop), Some(base_module.clone())))
+                }
+                _ => None,
+            }));
+        }
+        Ok(props)
     }
 
     /// The scope a base module's `output` is evaluated in. Base-module

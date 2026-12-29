@@ -393,3 +393,44 @@ fn a_failed_entry_does_not_rule_out_a_later_alternative_of_a_mapping_union() {
                  output { value = module.m[\"ok\"] }\n";
     assert!(eval(&[("base.pkl", base), ("child.pkl", child)]).is_ok());
 }
+
+#[test]
+fn a_type_names_what_the_module_declaring_it_does_in_a_longer_chain() {
+    let base = "open module base\nlocal typealias T = Int(this > 0)\n\
+                class K { n: Int = 1 }\nx: T = 5\nk: K = new K {}\n";
+    let base = ("base.pkl", base);
+    let middle = (
+        "middle.pkl",
+        "open module middle\nextends \"base.pkl\"\nlocal typealias T = String\n",
+    );
+    for own in ["local typealias T = Boolean", "local class K { z = 1 }"] {
+        let child = format!("extends \"middle.pkl\"\n{own}\n");
+        let json = eval(&[base, middle, ("child.pkl", &child)]).unwrap();
+        assert_eq!(json, serde_json::json!({"x": 5, "k": {"n": 1}}), "{own}");
+    }
+}
+
+#[test]
+fn an_output_that_uses_the_module_meets_an_inherited_value_of_the_wrong_type() {
+    let base = ("base.pkl", "port: UInt16 = 1\nn = 2\n");
+    let values = ("values.pkl", "amends \"base.pkl\"\nport = 99999\n");
+    for value in [
+        "module",
+        "module.port",
+        "m",
+        "List(module)",
+        "module.toMap().keys",
+    ] {
+        let top =
+            format!("amends \"values.pkl\"\nlocal m = module\noutput {{ value = {value} }}\n");
+        fails_with(
+            &[base, values, ("top.pkl", &top)],
+            "Type constraint `isBetween(0, 65535)` violated.",
+        );
+    }
+    for value in ["module.n", "\"\\(module.n)\".toInt()"] {
+        let top = format!("amends \"values.pkl\"\noutput {{ value = {value} }}\n");
+        let json = eval(&[base, values, ("top.pkl", &top)]);
+        assert_eq!(json, Ok(serde_json::json!(2)), "{value}");
+    }
+}

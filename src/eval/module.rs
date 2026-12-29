@@ -1,6 +1,7 @@
 //! Evaluating a module body, including the late-binding passes that settle
 //! properties which read members a later module overrides.
 
+use super::output::OutputUse;
 use super::*;
 
 /// What a module inherits from the module it amends or extends.
@@ -1191,7 +1192,7 @@ impl Evaluator {
             if let Some(message) = failed.get(prop.name.as_ref()) {
                 if rendered
                     && depth == 0
-                    && !self.output_reads_members_only(module, path, &late_inherited_properties)?
+                    && self.output_use(module, path)? != OutputUse::ReadsMembers
                 {
                     return Err(Error::Eval(message.clone()));
                 }
@@ -1417,7 +1418,7 @@ impl Evaluator {
                     &mut inherited_type_failures,
                 );
                 self.inherited_value_type_failures(
-                    body,
+                    module,
                     &late_inherited_properties,
                     path,
                     &all_props,
@@ -1445,6 +1446,17 @@ impl Evaluator {
                     depth,
                 )?;
             }
+            if depth == 0 && !inherited_type_failures.is_empty() {
+                // An `output` reads the module through this binding, where the
+                // scope's record of the failure answers for the member.
+                let members = Arc::make_mut(&mut all_props);
+                for name in inherited_type_failures.keys() {
+                    members.shift_remove(name);
+                }
+                let binding = Value::Object(Arc::clone(&all_props), None);
+                scope.set("this", binding.clone());
+                scope.set("module", binding);
+            }
             for prop in effective_properties {
                 if let Some(message) = inherited_type_failures.get(prop.name.as_ref()) {
                     let rendered = !has_modifier(&prop.modifiers, Modifier::Hidden)
@@ -1455,6 +1467,12 @@ impl Evaluator {
                     // that renders something else does not fail with it.
                     out.shift_remove(prop.name.as_ref());
                     scope.set_member_poison(&prop.name, Some(message.clone()));
+                    if rendered
+                        && depth == 0
+                        && self.output_use(module, path)? == OutputUse::HoldsModule
+                    {
+                        return Err(Error::Eval(message.clone()));
+                    }
                     self.rendered_member_failed |= rendered;
                     poisoned_members.insert(
                         prop.name.clone(),
@@ -1968,14 +1986,15 @@ impl Evaluator {
     #[allow(clippy::too_many_arguments)]
     fn inherited_value_type_failures(
         &mut self,
-        body: &Body,
+        module: &Module,
         inherited: &[Arc<Property>],
         path: &Path,
-        members: &ObjectMap,
+        members: &Arc<ObjectMap>,
         type_scope: &Scope,
         depth: usize,
         failures: &mut IndexMap<Name, String>,
     ) -> Result<()> {
+        let body = &module.body;
         let overridden: HashSet<&str> = body
             .iter()
             .filter_map(|entry| match entry {
@@ -1985,33 +2004,8 @@ impl Evaluator {
                 _ => None,
             })
             .collect();
-        // A type names what the module declaring the property does, not a
-        // class or alias of this module that has the same name.
-        let own_types: Vec<&str> = body
-            .iter()
-            .filter_map(|entry| match entry {
-                Entry::ClassDef(name, ..) | Entry::TypeAlias(name, ..) => Some(name.as_str()),
-                _ => None,
-            })
-            .collect();
-        let declaring_types;
-        let type_scope = match self.inherited_bases.get(path).cloned() {
-            Some(base) if !own_types.is_empty() => {
-                let declaring = self.layered_module_scope(&base);
-                let mut types = type_scope.child();
-                for name in own_types {
-                    if let Some(ty) = declaring.get_type_alias(name) {
-                        types.set_type_alias(name, ty.clone());
-                    }
-                    if let Some(class) = declaring.get(name) {
-                        types.set(name, class.clone());
-                    }
-                }
-                declaring_types = types;
-                &declaring_types
-            }
-            _ => type_scope,
-        };
+        let bases = self.base_modules(module, path)?;
+        let mut declaring_scopes: HashMap<usize, Scope> = HashMap::default();
         for prop in inherited {
             if prop.is_method
                 || has_modifier(&prop.modifiers, Modifier::Local)
@@ -2021,8 +2015,34 @@ impl Evaluator {
                 continue;
             }
             // A `local` of this module can have the name of the member.
-            let (Some(_), Some(value)) = (&prop.type_ann, members.get(&*prop.name)) else {
+            let (Some(ty), Some(value)) = (&prop.type_ann, members.get(&*prop.name)) else {
                 continue;
+            };
+            // A type names what the module declaring the property does, not a
+            // class or alias of the same name in a module nearer to this one.
+            let declaring = bases.iter().position(|(base, _)| {
+                base.body.iter().any(|entry| {
+                    matches!(entry, Entry::Property(own)
+                        if own.name == prop.name
+                            && own.type_ann.is_some()
+                            && !has_modifier(&own.modifiers, Modifier::Local))
+                })
+            });
+            let type_scope = match declaring {
+                Some(level) if redeclares_a_type(ty, body, &bases[..level]) => {
+                    &*declaring_scopes.entry(level).or_insert_with(|| {
+                        let mut types = self.layered_module_scope(&bases[level].1).child();
+                        // A constraint reads the members as they are here.
+                        for (name, value) in members.iter() {
+                            types.set(name, value.clone());
+                        }
+                        let binding = Value::Object(Arc::clone(members), None);
+                        types.set("this", binding.clone());
+                        types.set("module", binding);
+                        types
+                    })
+                }
+                _ => type_scope,
             };
             match self.check_declared_property_type(prop, value, type_scope, depth) {
                 Ok(()) => {}
@@ -4342,6 +4362,25 @@ mod late_binding_pass_tests {
         assert_eq!(longest_chain("o = new { v = outer.x }\nx = 1\n"), 1);
         assert_eq!(longest_chain("o = new { v = 1 }\nx = 1\n"), 0);
     }
+}
+
+/// Whether `body`, or a module of `nearer`, declares a class or alias with a
+/// name `ty` uses.
+fn redeclares_a_type(
+    ty: &crate::parser::TypeExpr,
+    body: &Body,
+    nearer: &[(Arc<Module>, PathBuf)],
+) -> bool {
+    let mut names = None;
+    std::iter::once(body)
+        .chain(nearer.iter().map(|(module, _)| &module.body))
+        .flat_map(|body| body.iter())
+        .any(|entry| match entry {
+            Entry::ClassDef(name, ..) | Entry::TypeAlias(name, ..) => names
+                .get_or_insert_with(|| super::analysis::type_reference_names(ty))
+                .contains(name.as_str()),
+            _ => false,
+        })
 }
 
 /// Whether the inherited property `name` reads, directly or through other
