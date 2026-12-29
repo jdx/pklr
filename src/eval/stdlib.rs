@@ -335,10 +335,26 @@ pub(super) fn get_class(value: &Value) -> Result<Value> {
         },
         other => (other.type_name(), None),
     };
-    Ok(class_value(
-        name,
-        identity.unwrap_or_else(|| format!("pkl:base#{name}")),
-    ))
+    let class = class_value(name, identity.unwrap_or_else(|| format!("pkl:base#{name}")));
+    Ok(with_definition(class, value))
+}
+
+/// The class of `instance`, keeping the class as its module declares it, which
+/// `pkl:reflect` and `toTyped()` read.
+fn with_definition(class: Value, instance: &Value) -> Value {
+    let Value::Object(_, Some(instance)) = instance else {
+        return class;
+    };
+    let Value::Object(members, Some(mut source)) = class else {
+        return class;
+    };
+    if let Some(definition @ Value::Object(_, Some(declared))) = &instance.prototype
+        && declared.kind == ObjectKind::Class
+        && declared.type_identity == source.type_identity
+    {
+        Arc::make_mut(&mut source).prototype = Some(definition.clone());
+    }
+    Value::Object(members, Some(source))
 }
 
 /// The error printing `value` raises. Pkl evaluates every member, however

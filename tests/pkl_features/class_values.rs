@@ -1,4 +1,4 @@
-//! Methods that take a class as a value: `filterIsInstance`.
+//! Methods that take a class as a value: `filterIsInstance` and `toTyped`.
 //! Expected results are what `pkl` 0.33.2 gives for the same source.
 
 use super::*;
@@ -165,4 +165,150 @@ instance = new C {}
     assert_eq!(result["early"], json!(3));
     assert_eq!(result["object"]["early"], json!(5));
     assert_eq!(result["instance"]["early"], json!(7));
+}
+
+const TYPED: &str = r#"
+class Props { name: String; port: Int(this > 0) = 8080 }
+open class Op { a: Int = 1; b: Int = a + 1 }
+class Sub extends Op { c: Int = b * 2 }
+abstract class Abs { z: Int = 0 }
+class Url { name: String; url: String = "http://\(name)" }
+class Hid { hidden h: Int = 1; v: Int = h + 1; fixed fx: Int = 3 }
+class Meth { a: Int = 1; function f() = a + 1 }
+class Nest { p: Props }
+typealias Alias = Props
+"#;
+
+#[test]
+fn to_typed_makes_an_instance_from_a_map_or_a_dynamic() {
+    check(
+        TYPED,
+        &[
+            (
+                r#"Map("name", "app").toTyped(Props)"#,
+                json!({"name": "app", "port": 8080}),
+            ),
+            (
+                r#"new Dynamic { name = "app"; port = 3 }.toTyped(Props)"#,
+                json!({"name": "app", "port": 3}),
+            ),
+            (r#"Map("name", "a").toTyped(Props) is Props"#, json!(true)),
+            (
+                r#"Map("name", "a").toTyped(Props) == new Props { name = "a" }"#,
+                json!(true),
+            ),
+            (
+                r#"Map("name", "a").toTyped(new Props { name = "q"; port = 7 }.getClass())"#,
+                json!({"name": "a", "port": 8080}),
+            ),
+            (
+                r#"(Map("name", "a").toTyped(Props)) { port = 1 }"#,
+                json!({"name": "a", "port": 1}),
+            ),
+            (r#"Map("a", 5).toTyped(Meth).f()"#, json!(6)),
+            (r#"Map("fx", 1).toTyped(Hid).fx"#, json!(1)),
+            (
+                r#"new Dynamic { p = new Props { name = "n" } }.toTyped(Nest).p.name"#,
+                json!("n"),
+            ),
+        ],
+    );
+}
+
+#[test]
+fn to_typed_takes_defaults_from_the_class() {
+    check(
+        TYPED,
+        &[
+            // The default of `b` reads the default of `a`, not the given value.
+            (
+                r#"Map("a", 5).toTyped(Sub)"#,
+                json!({"a": 5, "b": 2, "c": 4}),
+            ),
+            (
+                r#"test.catch(() -> Map("name", "x").toTyped(Url).url)"#,
+                json!("Tried to read property `name` but its value is undefined."),
+            ),
+            (r#"Map("name", "x").toTyped(Url).name"#, json!("x")),
+            // A hidden property is not set.
+            (r#"Map("h", 5).toTyped(Hid).h"#, json!(1)),
+        ],
+    );
+}
+
+#[test]
+fn to_typed_ignores_what_is_no_property_of_the_class() {
+    check(
+        TYPED,
+        &[
+            (
+                r#"Map("name", "a", "other", 1, 2, 3).toTyped(Props)"#,
+                json!({"name": "a", "port": 8080}),
+            ),
+            (
+                r#"new Dynamic { name = "a"; other = 1; 5; ["port"] = 3 }.toTyped(Props)"#,
+                json!({"name": "a", "port": 8080}),
+            ),
+            (r#"new Dynamic { 1 }.toTyped(Op).a"#, json!(1)),
+            (r#"Map("f", 1).toTyped(Meth).f()"#, json!(2)),
+        ],
+    );
+}
+
+#[test]
+fn to_typed_checks_a_property_when_it_is_read() {
+    check(
+        TYPED,
+        &[
+            (
+                r#"test.catch(() -> Map("name", "a", "port", -1).toTyped(Props).port)"#,
+                json!("Type constraint `this > 0` violated. Value: -1"),
+            ),
+            (
+                r#"Map("name", "a", "port", -1).toTyped(Props).name"#,
+                json!("a"),
+            ),
+            (
+                r#"test.catch(() -> Map("name", 1).toTyped(Props).name)"#,
+                json!("Expected value of type `String`, but got type `Int`. Value: 1"),
+            ),
+            (
+                r#"test.catch(() -> Map().toTyped(Props).name)"#,
+                json!("Tried to read property `name` but its value is undefined."),
+            ),
+            (r#"Map().toTyped(Props).port"#, json!(8080)),
+        ],
+    );
+}
+
+#[test]
+fn to_typed_rejects_what_has_no_instances() {
+    let error = |argument: &str| {
+        let source = format!(
+            "import \"pkl:test\"\n{TYPED}\nr = test.catch(() -> Map(\"a\", 1).toTyped({argument}))"
+        );
+        eval(&source)["r"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(
+        error("Abs"),
+        "Cannot instantiate abstract class `test#Abs`."
+    );
+    assert_eq!(error("Typed"), "Cannot instantiate abstract class `Typed`.");
+    assert_eq!(
+        error("Dynamic"),
+        "Class `Dynamic` is not a subtype of `Typed`."
+    );
+    assert_eq!(
+        error("String"),
+        "Class `String` is not a subtype of `Typed`."
+    );
+    assert_eq!(
+        error("Alias"),
+        "Expected value of type `Class`, but got type `TypeAlias`. Value: test#Alias"
+    );
+    assert_eq!(
+        error("3"),
+        "Expected value of type `Class`, but got type `Int`. Value: 3"
+    );
+    assert_eq!(error(""), "Expected 1 function argument but got 0.");
 }
