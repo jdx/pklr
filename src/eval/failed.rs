@@ -808,9 +808,17 @@ pub(super) struct LateFailures {
     module: Value,
 }
 
-/// The names a function captured from scopes inside the module's, which has
-/// members of those names too.
+/// The names a function or an object captured from scopes inside the module's,
+/// which has members of those names too. Only the scope of the module being
+/// output has it from the start, empty: no other module is asked for it.
 pub(super) const INNER_BINDINGS: &str = "\0pklr:inner.bindings";
+
+fn inner_bindings(captured: &ScopeMap) -> Option<&Arc<ObjectMap>> {
+    match captured.get(INNER_BINDINGS) {
+        Some(Value::Object(names, _)) => Some(names),
+        _ => None,
+    }
+}
 
 impl LateFailures {
     fn is_copy(&self, value: &Value) -> bool {
@@ -974,10 +982,7 @@ impl LateFailures {
                 scope.set(name, value);
             }
         }
-        let inner = match captured.get(INNER_BINDINGS) {
-            Some(Value::Object(names, _)) => Some(names),
-            _ => None,
-        };
+        let inner = inner_bindings(captured);
         for (name, message) in &self.members {
             scope.set_member_poison(name, Some(message.clone()));
             if captured.contains_key(&**name)
@@ -1016,8 +1021,7 @@ impl Scope {
         let mut level = Some(self);
         while let Some(scope) = level {
             if scope.vars.contains_key("module") {
-                return matches!(scope.vars.get(INNER_BINDINGS),
-                    Some(Value::Object(names, _)) if names.contains_key(name));
+                return inner_bindings(&scope.vars).is_some_and(|names| names.contains_key(name));
             }
             if scope.binds_inside(name) {
                 return true;
@@ -1030,66 +1034,76 @@ impl Scope {
     /// Records which names are bound inside the module's scope in this one, which
     /// holds the bindings of `inner` over those of `outer`.
     pub(super) fn merge_inner_bindings(&mut self, inner: &ScopeMap, outer: &ScopeMap) {
-        let names = |values: &ScopeMap| match values.get(INNER_BINDINGS) {
-            Some(Value::Object(names, _)) => Some(Arc::clone(names)),
-            _ => None,
-        };
-        let (own, other) = (names(inner), names(outer));
-        if own.is_none() && other.is_none() {
+        let (own, other) = (inner_bindings(inner), inner_bindings(outer));
+        if own.or(other).is_none() {
             return;
         }
-        let mut merged = own.map_or_else(ObjectMap::default, |names| ObjectMap::clone(&names));
-        if let Some(other) = other {
-            merged.extend(
-                other
-                    .iter()
-                    .filter(|(name, _)| !inner.contains_key(&***name))
-                    .map(|(name, value)| (name.clone(), value.clone())),
-            );
+        let mut names = own.map_or_else(ObjectMap::default, |names| ObjectMap::clone(names));
+        for (name, value) in other.into_iter().flat_map(|names| names.iter()) {
+            if !inner.contains_key(&**name) {
+                names.insert(name.clone(), value.clone());
+            }
         }
-        self.set(INNER_BINDINGS, Value::Object(Arc::new(merged), None));
+        self.set(INNER_BINDINGS, Value::Object(Arc::new(names), None));
     }
 
-    /// Records in `captured` which of its names are bound inside the module's
-    /// scope while the module binds them too.
+    /// Marks this scope as the one of the module being output.
+    pub(super) fn track_inner_bindings(&mut self) {
+        self.set(INNER_BINDINGS, Value::Object(Arc::default(), None));
+    }
+
+    /// Records in `captured`, the bindings of this scope, which of its names are
+    /// bound inside the scope of the module while that binds them too, if it is
+    /// the one being output.
+    pub(super) fn record_inner_bindings(&self, captured: &mut ScopeMap) {
+        // Flattened from this scope, so it has the mark too.
+        if captured.contains_key(INNER_BINDINGS) {
+            self.capture_inner_bindings(captured);
+        }
+    }
+
+    /// [`Scope::record_inner_bindings`] for a function of the module being
+    /// output, which captures only the names it reads.
     pub(super) fn capture_inner_bindings(&self, captured: &mut ScopeMap) {
         let mut inside = Vec::new();
         let mut module = self;
         while !module.vars.contains_key("module") {
-            if !module.vars.is_empty() {
-                inside.push(module);
-            }
+            inside.push(module);
             let Some(parent) = module.parent.as_deref() else {
                 return;
             };
             module = parent;
         }
-        // The function being called had captured some already.
-        let known = match module.vars.get(INNER_BINDINGS) {
-            Some(Value::Object(names, _)) => Some(names),
-            _ => None,
-        };
-        if inside.is_empty() && known.is_none() {
-            return;
-        }
+        // The function being called, or the object around this one, had recorded
+        // some already.
+        let known = inner_bindings(&module.vars);
         let bound = inside
-            .iter()
-            .flat_map(|scope| scope.vars.keys().filter(|name| scope.binds_inside(name)));
-        let names: ObjectMap = known
             .into_iter()
-            .flat_map(|names| names.keys())
-            .chain(bound)
-            .filter(|name| !matches!(&***name, "this" | "module" | "super"))
+            .flat_map(|scope| scope.vars.keys().filter(|name| scope.binds_inside(name)))
+            .filter(|name| !matches!(&***name, "this" | "super" | "outer"))
             // A member that failed has no value there.
             .filter(|name| {
-                (module.vars.contains_key(&***name) || module.poisoned.contains_key(&***name))
+                module.vars.contains_key(&***name) || module.poisoned.contains_key(&***name)
+            })
+            .filter(|name| {
+                !known.is_some_and(|known| known.contains_key(&***name))
                     && captured.contains_key(&***name)
             })
-            .map(|name| (name.clone(), Value::Null))
-            .collect();
-        if !names.is_empty() {
-            captured.insert(nm(INNER_BINDINGS), Value::Object(Arc::new(names), None));
+            .collect::<Vec<_>>();
+        let names = match known {
+            Some(known) if bound.is_empty() => Arc::clone(known),
+            None if bound.is_empty() => return,
+            _ => {
+                let mut names =
+                    known.map_or_else(ObjectMap::default, |names| ObjectMap::clone(names));
+                names.extend(bound.into_iter().map(|name| (name.clone(), Value::Null)));
+                Arc::new(names)
+            }
+        };
+        if names.is_empty() {
+            return;
         }
+        captured.insert(nm(INNER_BINDINGS), Value::Object(names, None));
     }
 }
 
