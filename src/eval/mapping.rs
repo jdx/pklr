@@ -1560,8 +1560,9 @@ impl Evaluator {
                                     entry_scope,
                                     depth,
                                 )?
-                            } else if let Some(Value::Object(explicit_map, _)) =
-                                explicit_default.as_ref()
+                            } else if !is_typed_new
+                                && let Some(Value::Object(explicit_map, _)) =
+                                    explicit_default.as_ref()
                                 && type_default.is_some()
                             {
                                 ev.eval_object_body_over_template(

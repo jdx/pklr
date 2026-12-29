@@ -1350,3 +1350,24 @@ fn a_typed_new_in_a_mapping_has_the_defaults_of_its_class_only() {
         );
     }
 }
+
+#[test]
+fn a_typed_new_in_a_mapping_computes_its_class_defaults_from_its_own_members() {
+    for default in [
+        "default { d = 9; m = \"z\" }",
+        "default = new Step { d = 9 }",
+        "default = other",
+        "default = (other) { m = \"y\" }",
+    ] {
+        let main = format!(
+            "class Step {{ n: Int = 1; d: Int = 2; m: String = \"x\\(n)\" }}\n\
+             hidden other = new Step {{ d = 8 }}\n\
+             r = new Mapping<String, Step> {{ {default}; [\"a\"] = new Step {{ n = 5 }} }}\n"
+        );
+        assert_eq!(
+            eval(&[("main.pkl", &main)]),
+            Ok(serde_json::json!({"r": {"a": {"n": 5, "d": 2, "m": "x5"}}})),
+            "{default}"
+        );
+    }
+}
