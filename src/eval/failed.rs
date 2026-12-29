@@ -807,8 +807,9 @@ pub(super) fn is_unresolved_name(message: &str) -> bool {
 pub(super) struct LateFailures {
     /// Each failed member with its error.
     members: Vec<(Name, EvalError)>,
-    /// The failed members that a function can read another binding for.
-    shadowed: HashMap<Name, Shadowed>,
+    /// The names of failed members that are a `local` of the module, which is
+    /// what its functions read by that name.
+    locals: HashSet<Name>,
     /// The copies of the module made while it was evaluated.
     copies: HashSet<usize>,
     /// Keeps the addresses in `copies` from being used again.
@@ -823,15 +824,6 @@ pub(super) struct LateFailures {
 /// The names a function captured from scopes inside the module's, which has
 /// members of those names too.
 const INNER_BINDINGS: &str = "\0pklr:inner.bindings";
-
-/// What else than a failed member its name can mean in a function.
-enum Shadowed {
-    /// A `local` of the module, which its functions read.
-    ByLocal,
-    /// A `local` of a module it amends or extends, which only the functions of
-    /// that module read. The others captured the value the member had.
-    ByInherited(Option<Value>),
-}
 
 impl LateFailures {
     fn is_copy(&self, value: &Value) -> bool {
@@ -959,17 +951,10 @@ impl LateFailures {
         };
         for (name, message) in &self.members {
             scope.set_member_poison(name, Some(message.clone()));
-            let Some(held) = captured.get(&**name) else {
-                continue;
-            };
-            let is_other = match self.shadowed.get(name) {
-                Some(Shadowed::ByLocal) => true,
-                Some(Shadowed::ByInherited(value)) => {
-                    !value.as_ref().is_some_and(|value| value.same_data(held))
-                }
-                None => false,
-            };
-            if !is_other && !inner.is_some_and(|names| names.contains_key(&**name)) {
+            if captured.contains_key(&**name)
+                && !self.locals.contains(name)
+                && !inner.is_some_and(|names| names.contains_key(&**name))
+            {
                 scope.poison(name.clone(), message.clone());
             }
         }
@@ -1008,7 +993,8 @@ impl Scope {
             .keys()
             .filter(|name| !matches!(&***name, "this" | "module" | "super"))
             .filter(|name| {
-                module.vars.contains_key(&***name)
+                // A member that failed has no value there.
+                (module.vars.contains_key(&***name) || module.poisoned.contains_key(&***name))
                     && (known.is_some_and(|known| known.contains_key(&***name))
                         || inside.iter().any(|scope| scope.vars.contains_key(&***name)))
             })
@@ -1049,7 +1035,6 @@ impl Evaluator {
         &mut self,
         failed: IndexMap<Name, PoisonedMember>,
         module: &Module,
-        path: &Path,
         scope: &mut Scope,
         all_props: &mut Arc<ObjectMap>,
     ) -> Result<()> {
@@ -1065,20 +1050,16 @@ impl Evaluator {
                     && has_modifier(&prop.modifiers, Modifier::Local))
             })
         };
-        let bases = self.base_modules(module, path)?;
-        let mut shadowed = HashMap::default();
+        let mut locals = HashSet::default();
         let mut members = ObjectMap::clone(all_props);
         for (name, member) in &failed {
-            let value = members.shift_remove(name);
+            members.shift_remove(name);
             // A `local` of the same name is a binding of its own.
             if has_local(module, name) {
-                shadowed.insert(name.clone(), Shadowed::ByLocal);
+                locals.insert(name.clone());
                 continue;
             }
             scope.poison(name.clone(), member.message.clone());
-            if bases.iter().any(|(base, _)| has_local(base, name)) {
-                shadowed.insert(name.clone(), Shadowed::ByInherited(value));
-            }
         }
         let mut source = match self.module_with_class(all_props, scope) {
             Value::Object(_, Some(source)) => ObjectSource::clone(&source),
@@ -1106,7 +1087,7 @@ impl Evaluator {
         copies.insert(map_address(all_props));
         let mut failures = LateFailures {
             members: late,
-            shadowed,
+            locals,
             copies,
             _held: held,
             settled: ObjectMap::default(),
