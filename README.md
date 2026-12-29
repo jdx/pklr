@@ -13,7 +13,7 @@ No external binary or CLI required.
 - Concurrent prefetching of remote `http(s)://` and `package://` imports
 - Module and resource readers for custom URI schemes, including Pkl's external reader processes
 - String interpolation, lambdas, higher-order methods
-- Rich error diagnostics via [miette](https://crates.io/crates/miette)
+- Rich error diagnostics via [jdx-err](https://crates.io/crates/jdx-err)
 
 ## Usage
 
@@ -46,7 +46,7 @@ results and errors are the same as fetching one module at a time.
 | `http` | yes | HTTP imports and package downloads through ureq and rustls. |
 | `reqwest` | no | HTTP imports and package downloads through a caller-supplied reqwest client on Tokio; does not include ureq. |
 | `package-zip` | yes | `package://` zip archives. |
-| `miette-diagnostics` | yes | Rich error diagnostics. |
+| `diagnostics` | yes | Rich error diagnostics via `jdx-err`. |
 | `async` | no | Backwards-compatible additive feature: ureq, reqwest, and async evaluation entry points. |
 | `external-readers` | no | Pkl's external reader protocol: `EvaluatorBuilder::external_module_reader`, `external_resource_reader`, and the `external_reader` message codec. |
 

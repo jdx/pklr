@@ -1,16 +1,12 @@
-// The Lex/Parse variant fields are read by miette's Diagnostic derive macro,
-// but rustc can't see through the proc-macro expansion.
-#![allow(unused_assignments)]
-
 use std::path::PathBuf;
 use std::sync::Arc;
 
-#[cfg(feature = "miette-diagnostics")]
-use miette::NamedSource;
+#[cfg(feature = "diagnostics")]
+use jdx_err::{Source, Span};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-#[cfg_attr(feature = "miette-diagnostics", derive(miette::Diagnostic))]
+#[cfg_attr(feature = "diagnostics", derive(jdx_err::Diagnostic))]
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -18,39 +14,37 @@ pub enum Error {
     Io(PathBuf, #[source] std::io::Error),
 
     #[error("{message}")]
-    #[cfg_attr(feature = "miette-diagnostics", diagnostic())]
     Lex {
-        #[cfg(feature = "miette-diagnostics")]
+        #[cfg(feature = "diagnostics")]
         #[source_code]
-        src: NamedSource<String>,
-        #[cfg(feature = "miette-diagnostics")]
+        src: Source,
+        #[cfg(feature = "diagnostics")]
         #[label("{message}")]
-        span: miette::SourceOffset,
-        #[cfg(not(feature = "miette-diagnostics"))]
+        span: Span,
+        #[cfg(not(feature = "diagnostics"))]
         source_name: String,
-        #[cfg(not(feature = "miette-diagnostics"))]
+        #[cfg(not(feature = "diagnostics"))]
         offset: usize,
         message: String,
     },
 
     #[error("{message}")]
-    #[cfg_attr(feature = "miette-diagnostics", diagnostic())]
     Parse {
-        #[cfg(feature = "miette-diagnostics")]
+        #[cfg(feature = "diagnostics")]
         #[source_code]
-        src: NamedSource<String>,
-        #[cfg(feature = "miette-diagnostics")]
+        src: Source,
+        #[cfg(feature = "diagnostics")]
         #[label("{message}")]
-        span: miette::SourceOffset,
-        #[cfg(not(feature = "miette-diagnostics"))]
+        span: Span,
+        #[cfg(not(feature = "diagnostics"))]
         source_name: String,
-        #[cfg(not(feature = "miette-diagnostics"))]
+        #[cfg(not(feature = "diagnostics"))]
         offset: usize,
         message: String,
     },
 
     #[error("Eval error: {0}")]
-    #[cfg_attr(feature = "miette-diagnostics", diagnostic(transparent))]
+    #[cfg_attr(feature = "diagnostics", diagnostic(transparent))]
     Eval(EvalError),
 
     #[error("Import not found: {0}")]
@@ -61,10 +55,24 @@ pub enum Error {
 }
 
 /// The text of a module, and the name it was loaded under: a path or a URI.
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SourceText {
-    pub(crate) name: String,
-    pub(crate) text: String,
+    name: Arc<str>,
+    text: Arc<str>,
+    /// The same, for a diagnostic to lend out.
+    #[cfg(feature = "diagnostics")]
+    source: Source,
+}
+
+impl SourceText {
+    pub(crate) fn new(name: &str, text: &str) -> Self {
+        let (name, text): (Arc<str>, Arc<str>) = (name.into(), text.into());
+        Self {
+            #[cfg(feature = "diagnostics")]
+            source: Source::new(Arc::clone(&name), Arc::clone(&text)),
+            name,
+            text,
+        }
+    }
 }
 
 /// A place in the source of a module.
@@ -114,7 +122,7 @@ impl EvalError {
         self.0
             .location
             .as_ref()
-            .map(|location| location.source.name.as_str())
+            .map(|location| &*location.source.name)
     }
 
     /// The byte offset in that module's source where what failed starts.
@@ -230,42 +238,17 @@ impl From<&str> for EvalError {
     }
 }
 
-#[cfg(feature = "miette-diagnostics")]
-impl miette::Diagnostic for EvalError {
-    fn source_code(&self) -> Option<&dyn miette::SourceCode> {
-        let location = self.0.location.as_ref()?;
-        Some(&*location.source)
+#[cfg(feature = "diagnostics")]
+impl jdx_err::Diagnostic for EvalError {
+    fn source_code(&self) -> Option<&Source> {
+        Some(&self.0.location.as_ref()?.source.source)
     }
 
-    fn labels(&self) -> Option<Box<dyn Iterator<Item = miette::LabeledSpan> + '_>> {
-        let offset = self.source_offset()?;
-        Some(Box::new(std::iter::once(miette::LabeledSpan::new(
-            Some(self.0.message.clone()),
-            offset,
-            0,
-        ))))
-    }
-}
-
-#[cfg(feature = "miette-diagnostics")]
-impl miette::SourceCode for SourceText {
-    fn read_span<'a>(
-        &'a self,
-        span: &miette::SourceSpan,
-        context_lines_before: usize,
-        context_lines_after: usize,
-    ) -> std::result::Result<Box<dyn miette::SpanContents<'a> + 'a>, miette::MietteError> {
-        let contents = self
-            .text
-            .read_span(span, context_lines_before, context_lines_after)?;
-        Ok(Box::new(miette::MietteSpanContents::new_named(
-            self.name.clone(),
-            contents.data(),
-            *contents.span(),
-            contents.line(),
-            contents.column(),
-            contents.line_count(),
-        )))
+    fn labels(&self) -> Vec<jdx_err::Label> {
+        self.source_offset()
+            .map(|offset| jdx_err::Label::primary(Span::at(offset), self.message()))
+            .into_iter()
+            .collect()
     }
 }
 
@@ -299,15 +282,15 @@ impl Error {
     }
 
     pub fn lex(source_name: &str, source: &str, offset: usize, message: String) -> Self {
-        #[cfg(feature = "miette-diagnostics")]
+        #[cfg(feature = "diagnostics")]
         {
             Self::Lex {
-                src: NamedSource::new(source_name, source.to_string()),
-                span: miette::SourceOffset::from(offset),
+                src: Source::new(source_name, source),
+                span: Span::at(offset),
                 message,
             }
         }
-        #[cfg(not(feature = "miette-diagnostics"))]
+        #[cfg(not(feature = "diagnostics"))]
         {
             let _ = source;
             Self::Lex {
@@ -319,15 +302,15 @@ impl Error {
     }
 
     pub fn parse(source_name: &str, source: &str, offset: usize, message: String) -> Self {
-        #[cfg(feature = "miette-diagnostics")]
+        #[cfg(feature = "diagnostics")]
         {
             Self::Parse {
-                src: NamedSource::new(source_name, source.to_string()),
-                span: miette::SourceOffset::from(offset),
+                src: Source::new(source_name, source),
+                span: Span::at(offset),
                 message,
             }
         }
-        #[cfg(not(feature = "miette-diagnostics"))]
+        #[cfg(not(feature = "diagnostics"))]
         {
             let _ = source;
             Self::Parse {
@@ -342,9 +325,9 @@ impl Error {
     /// was loaded under.
     pub fn source_name(&self) -> Option<&str> {
         match self {
-            #[cfg(feature = "miette-diagnostics")]
+            #[cfg(feature = "diagnostics")]
             Self::Lex { src, .. } | Self::Parse { src, .. } => Some(src.name()),
-            #[cfg(not(feature = "miette-diagnostics"))]
+            #[cfg(not(feature = "diagnostics"))]
             Self::Lex { source_name, .. } | Self::Parse { source_name, .. } => Some(source_name),
             Self::Eval(error) => error.source_name(),
             _ => None,
@@ -355,11 +338,44 @@ impl Error {
     pub fn source_offset(&self) -> Option<usize> {
         match self {
             Self::Eval(error) => error.source_offset(),
-            #[cfg(feature = "miette-diagnostics")]
-            Self::Lex { span, .. } | Self::Parse { span, .. } => Some(span.offset()),
-            #[cfg(not(feature = "miette-diagnostics"))]
+            #[cfg(feature = "diagnostics")]
+            Self::Lex { span, .. } | Self::Parse { span, .. } => Some(span.offset),
+            #[cfg(not(feature = "diagnostics"))]
             Self::Lex { offset, .. } | Self::Parse { offset, .. } => Some(*offset),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Error;
+
+    #[test]
+    fn source_offset_matches_lex_and_parse_errors() {
+        let lex = Error::lex("config.pkl", "a = 1", 4, "bad token".into());
+        assert_eq!(lex.source_offset(), Some(4));
+
+        let parse = Error::parse("config.pkl", "a = ", 3, "unexpected eof".into());
+        assert_eq!(parse.source_offset(), Some(3));
+
+        assert_eq!(Error::Eval("boom".into()).source_offset(), None);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn diagnostic_exposes_source_and_label() {
+        use jdx_err::Diagnostic;
+
+        let err = Error::parse("config.pkl", "a = ", 3, "unexpected eof".into());
+        let src = err.source_code().expect("expected source_code");
+        assert_eq!(src.name(), "config.pkl");
+        assert_eq!(src.text(), "a = ");
+
+        let labels = err.labels();
+        assert_eq!(labels.len(), 1);
+        assert_eq!(labels[0].span.offset, 3);
+        assert_eq!(labels[0].span.len, 0);
+        assert_eq!(labels[0].message.as_deref(), Some("unexpected eof"));
     }
 }

@@ -5,12 +5,7 @@ use super::*;
 impl<'a> Parser<'a> {
     pub(super) fn new(tokens: &'a [Token], source: &'a str, name: &'a str) -> Self {
         // Tokens can be parsed without the source they came from.
-        let text = (!source.is_empty()).then(|| {
-            std::sync::Arc::new(SourceText {
-                name: name.to_string(),
-                text: source.to_string(),
-            })
-        });
+        let text = (!source.is_empty()).then(|| std::sync::Arc::new(SourceText::new(name, source)));
         Self::for_text(tokens, source, name, text)
     }
 

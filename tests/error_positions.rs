@@ -182,25 +182,25 @@ fn an_error_a_host_makes_has_no_place() {
     assert_eq!(error.source_offset(), None);
 }
 
-#[cfg(feature = "miette-diagnostics")]
+#[cfg(feature = "diagnostics")]
 #[test]
 fn a_diagnostic_shows_the_source() {
-    use miette::Diagnostic;
+    use jdx_err::DiagnosticExt;
 
+    let text = "a = 1\nb = \"x\".missing\n";
     let mut evaluator = pklr::EvaluatorBuilder::new().build();
     let error = evaluator
-        .eval_source("a = 1\nb = \"x\".missing\n", Path::new("main.pkl"))
+        .eval_source(text, Path::new("main.pkl"))
         .unwrap_err();
-    let label = error.labels().unwrap().next().unwrap();
-    assert_eq!(label.offset(), 10);
-    let contents = error
-        .source_code()
-        .unwrap()
-        .read_span(label.inner(), 1, 1)
-        .unwrap();
-    let shown = std::str::from_utf8(contents.data()).unwrap();
-    assert!(shown.contains("b = \"x\".missing"), "{shown:?}");
-    assert_eq!(contents.name(), Some("main.pkl"));
+    let message = error.to_string();
+    let report = error.into_report();
+    let source = report.get_source_code().unwrap();
+    assert_eq!((source.name(), source.text()), ("main.pkl", text));
+    let [label] = report.labels() else {
+        panic!("not one label: {:?}", report.labels());
+    };
+    assert_eq!(label.span.offset, 10);
+    assert!(message.ends_with(label.message.as_deref().unwrap()));
 }
 
 #[test]
