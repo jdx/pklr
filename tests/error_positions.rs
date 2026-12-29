@@ -358,6 +358,23 @@ fn an_argument_of_the_wrong_type_is_located_at_the_call() {
 }
 
 #[test]
+fn a_mistyped_member_of_an_argument_is_located_at_the_call() {
+    fails_in_function(
+        "module lib\n\nfunction f() = takes(new Listing { \"bad\" })\n\nfunction takes(xs: Listing<Int>) = xs.first\n",
+        "Expected value of type `Int`",
+        3,
+        16,
+    );
+    // The innermost call, also after an argument that is a call itself.
+    fails_in_function(
+        "module lib\n\nfunction f() = id(\n  takes(id(new Listing { \"bad\" })))\n\nfunction id(x) = x\n\nfunction takes(xs: Listing<Int>) = xs.first\n",
+        "Expected value of type `Int`",
+        4,
+        3,
+    );
+}
+
+#[test]
 fn amending_a_failed_member_in_a_generator_keeps_its_place() {
     // `p` is not rendered, so only `r` reports the failure.
     fails_at(

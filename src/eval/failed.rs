@@ -479,7 +479,7 @@ impl Evaluator {
 
     /// [`coerce_lazy`](Self::coerce_lazy) for a value written or declared at
     /// `location`, which the members that fail the check are said to be at.
-    /// Without one they are at the property being evaluated.
+    /// Without one they are at the call or property being evaluated.
     pub(super) fn coerce_lazy_at(
         &mut self,
         val: Value,

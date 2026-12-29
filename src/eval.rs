@@ -115,8 +115,8 @@ pub struct Evaluator {
     /// The constraint (its source text) and the value that failed the last
     /// type check, for the error that reports it.
     type_violation: Option<TypeViolation>,
-    /// Where the value whose members are being checked is declared, for the
-    /// error of a member that is not of its type.
+    /// Where the value whose members are being checked is written or declared,
+    /// for the error of a member that is not of its type.
     checked_at: At,
     /// How many constraint bodies are being evaluated, and the value a nested
     /// constraint last bound `this` to. pkl leaks that binding to the
