@@ -25,7 +25,7 @@ impl Evaluator {
         }
         // A module body binds `this` to a source-less object that does not
         // name its class; the module does.
-        let receiver = if matches!(scope.get("this"), Some(Value::Object(_, None)) | None) {
+        let receiver = if scope.get("this").is_none_or(Value::has_no_source) {
             "module"
         } else {
             "this"
@@ -172,10 +172,14 @@ impl Evaluator {
             }
             if method == "getClass" && evaled_args.is_empty() {
                 // The module's value names its class only here, where it is asked.
-                if let (Expr::Ident(name), Value::Object(props, None)) = (obj_expr.as_ref(), &obj)
+                if let (Expr::Ident(name), Value::Object(props, _)) = (obj_expr.as_ref(), &obj)
                     && name == "module"
+                    && obj.has_no_source()
                 {
                     return stdlib::get_class(&self.module_with_class(props, scope));
+                }
+                if let Some(module) = self.module_value_with_class(&obj) {
+                    return stdlib::get_class(&module);
                 }
                 return stdlib::get_class(&obj);
             }
@@ -225,10 +229,14 @@ impl Evaluator {
                 return Ok(result);
             }
             if method == "getClass" && evaled_args.is_empty() {
-                if let (Expr::Ident(name), Value::Object(props, None)) = (obj_expr.as_ref(), &obj)
+                if let (Expr::Ident(name), Value::Object(props, _)) = (obj_expr.as_ref(), &obj)
                     && name == "module"
+                    && obj.has_no_source()
                 {
                     return stdlib::get_class(&self.module_with_class(props, scope));
+                }
+                if let Some(module) = self.module_value_with_class(&obj) {
+                    return stdlib::get_class(&module);
                 }
                 return stdlib::get_class(&obj);
             }
@@ -1086,7 +1094,7 @@ impl Evaluator {
             }
             // A module's `super` is a plain view of its base's members.
             None => {
-                if !matches!(scope.get("this"), Some(Value::Object(_, None)))
+                if !scope.get("this").is_some_and(Value::has_no_source)
                     && (map.is_empty() || scope.get(SUPER_MODULE_NAME).is_none())
                 {
                     return Ok(None);
@@ -1372,12 +1380,13 @@ fn dynamic_elements_method(
 fn without_class_members(map: &Arc<ObjectMap>, source: Option<&ObjectSource>) -> Arc<ObjectMap> {
     let marked =
         |value: &Value| matches!(value, Value::Object(_, Some(s)) if s.declared_as.is_some());
-    if !map.values().any(marked) {
+    let hides = |key: &str| source.is_some_and(|source| source.hides(key));
+    if !map.values().any(marked) && !map.keys().any(|key| hides(key)) {
         return map.clone();
     }
     Arc::new(
         map.iter()
-            .filter(|(key, value)| !value.is_class_member(key, source))
+            .filter(|(key, value)| !value.is_class_member(key, source) && !hides(key))
             .map(|(key, value)| (key.clone(), value.clone().into_entry_value()))
             .collect(),
     )
@@ -1493,11 +1502,11 @@ impl Evaluator {
             {
                 stdlib::render::class_display_name(source)
             }
+            obj if receiver == "this" && obj.has_no_source() => "Dynamic".to_string(),
             Value::Object(_, source @ Some(_)) => {
                 object_class_name(source.as_deref(), Some(&self.module_names))
             }
             // An object that is still being built has no source yet.
-            Value::Object(_, None) if receiver == "this" => "Dynamic".to_string(),
             obj => pkl_class_name(obj),
         };
         Error::Eval(format!("Cannot find method `{method}` in class `{class}`."))
@@ -1583,9 +1592,7 @@ impl Evaluator {
 /// module that declared it.
 #[inline(never)]
 fn rebind_module_this(call_scope: &mut Scope, this: &Value, captured: &ScopeMap) {
-    if matches!(this, Value::Object(_, None))
-        && matches!(captured.get("this"), Some(Value::Object(_, None)))
-    {
+    if this.has_no_source() && captured.get("this").is_some_and(Value::has_no_source) {
         call_scope.set("this", this.clone());
     }
 }

@@ -1757,9 +1757,9 @@ fn is_mapping_object(val: &Value) -> bool {
 fn is_untyped_dynamic(val: &Value) -> bool {
     match val {
         // An object without a source is a `Map`.
-        Value::Object(_, source) => source
-            .as_deref()
-            .is_some_and(|source| source.type_name.is_none() && source.type_identity.is_none()),
+        Value::Object(_, source) => source.as_deref().is_some_and(|source| {
+            !source.is_module && source.type_name.is_none() && source.type_identity.is_none()
+        }),
         Value::List(items) => items.kind() == ListKind::Dynamic,
         _ => false,
     }

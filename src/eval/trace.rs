@@ -280,6 +280,7 @@ mod tests {
                 kind: crate::value::ObjectKind::Dynamic,
                 is_parsed_json: false,
                 is_module: false,
+                hidden_members: None,
                 prototype: None,
             };
             Value::Object(Arc::new(members), Some(Arc::new(source)))

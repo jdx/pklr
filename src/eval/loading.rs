@@ -6,7 +6,9 @@ impl Evaluator {
     /// The local file a `file:` or relative module URI in the module at
     /// `current_path` names.
     pub(super) fn local_file_path(&mut self, current_path: &Path, uri: &str) -> Result<PathBuf> {
-        if uri.starts_with("file:") {
+        if let Some((_, path)) = self.module_value_base(uri) {
+            Ok(path)
+        } else if uri.starts_with("file:") {
             file_uri_path(uri)
         } else if self.is_path_scheme(uri) {
             self.module_path_file(uri, false)
@@ -412,7 +414,7 @@ impl Evaluator {
 
     /// [`Self::check_module_allowed`] for the module at `path`.
     pub(super) fn check_module_path_allowed(&mut self, path: &Path) -> Result<()> {
-        if self.allowed_modules.is_none() {
+        if self.allowed_modules.is_none() || self.is_module_value_path(path) {
             return Ok(());
         }
         if !self.module_path_admitted.is_empty() {
@@ -480,6 +482,9 @@ impl Evaluator {
     /// file: against a remote module's URL, or against a module path module's
     /// `modulepath:` URI, as Pkl does. `None` when the import stays local.
     pub(super) fn resolve_relative(&mut self, current_path: &Path, uri: &str) -> Option<String> {
+        if self.module_value_base(uri).is_some() {
+            return None;
+        }
         if let Some(remote) = resolve_remote_relative(current_path, uri) {
             return Some(remote);
         }
@@ -682,6 +687,9 @@ impl Evaluator {
         uri: &str,
         path: &Path,
     ) -> Result<Option<(Arc<Module>, String)>> {
+        if let Some((module, path)) = self.module_value_base(uri) {
+            return Ok(Some((module, path.display().to_string())));
+        }
         let Some((source, source_path)) = self.load_module_source(uri, path)? else {
             return Ok(None);
         };

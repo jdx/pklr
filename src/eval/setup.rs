@@ -169,6 +169,7 @@ impl Evaluator {
             external_properties: BTreeMap::default(),
             module_scopes: HashMap::default(),
             inherited_bases: HashMap::default(),
+            module_values: Default::default(),
             scope_keys: HashMap::default(),
             layered_scopes: HashMap::default(),
             rendered_member_failed: false,
@@ -432,6 +433,7 @@ impl Evaluator {
         clear_names();
         self.module_scopes.clear();
         self.inherited_bases.clear();
+        self.module_values = Default::default();
         self.scope_keys.clear();
         self.layered_scopes.clear();
         self.rendered_member_failed = false;
@@ -545,6 +547,7 @@ impl Evaluator {
             std::mem::take(&mut self.resource_cache),
             std::mem::take(&mut self.module_scopes),
             std::mem::take(&mut self.layered_scopes),
+            std::mem::take(&mut self.module_values),
             (
                 std::mem::take(&mut self.module_methods),
                 std::mem::take(&mut self.reflected_modules),

@@ -654,7 +654,8 @@ impl Evaluator {
         let mut props = self.inherited_output_props(module, path)?;
         props.extend(own.into_iter().map(|prop| (prop, None)));
         self.output_sets_value = false;
-        if props.is_empty() {
+        // Only a module that is a value is asked for the output it leaves alone.
+        if props.is_empty() && depth == 0 {
             self.module_output = None;
             return Ok(());
         }
@@ -677,6 +678,14 @@ impl Evaluator {
             let map = Arc::make_mut(map);
             map.insert("value".into(), default_value.clone());
             map.insert("renderer".into(), renderer);
+        }
+        if props.is_empty() {
+            output = self.eval_value_amendment(output, &Default::default(), scope, depth)?;
+            if let Value::Object(map, _) = &mut output {
+                let map = Arc::make_mut(map);
+                map.insert("value".into(), default_value.clone());
+                map.insert("renderer".into(), default_renderer.clone());
+            }
         }
         for (prop, base) in &props {
             let base_scope;
@@ -1408,6 +1417,7 @@ fn module_object(
         kind: crate::value::ObjectKind::Object,
         is_parsed_json: false,
         is_module: false,
+        hidden_members: None,
         prototype: None,
     };
     Value::Object(Arc::clone(map), Some(Arc::new(source)))

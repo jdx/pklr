@@ -39,7 +39,13 @@ pub(super) fn module_props_insert(
         if scope.vars.contains_key(name)
             && let Some(slot) = Arc::make_mut(&mut scope.vars).get_mut(name)
         {
-            *slot = Value::Null;
+            match slot {
+                // The next snapshot takes its source from this one.
+                Value::Object(members, Some(source)) if source.is_module_binding() => {
+                    *members = Arc::default();
+                }
+                slot => *slot = Value::Null,
+            }
         }
     }
     Arc::make_mut(properties).insert(key.into(), value);
@@ -672,6 +678,7 @@ pub(super) fn mapping_source() -> ObjectSource {
         kind: ObjectKind::Mapping,
         is_parsed_json: false,
         is_module: false,
+        hidden_members: None,
         prototype: None,
     }
 }
@@ -1557,6 +1564,7 @@ impl Evaluator {
                                         kind: ObjectKind::Object,
                                         is_parsed_json: false,
                                         is_module: false,
+                                        hidden_members: None,
                                         prototype: None,
                                     },
                                 };

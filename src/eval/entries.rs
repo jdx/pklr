@@ -1065,6 +1065,7 @@ impl Evaluator {
             kind: ObjectKind::Object,
             is_parsed_json: false,
             is_module: false,
+            hidden_members: None,
             prototype: None,
         };
         Ok(Value::Object(Arc::new(st.map), Some(Arc::new(source))))
@@ -2115,6 +2116,7 @@ impl Evaluator {
                         kind: ObjectKind::Object,
                         is_parsed_json: false,
                         is_module: false,
+                        hidden_members: None,
                         prototype: None,
                     },
                 };

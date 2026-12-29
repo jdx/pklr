@@ -1111,6 +1111,9 @@ pub(super) fn check_instantiable(
         Some(Value::Object(_, Some(source)))
             if !type_name.contains('.')
                 && source.type_name.as_deref() != Some(type_name)
+                // The name an import binds is the type of that module.
+                && !source.is_module
+                && !super::module_value::is_private_name(type_name)
                 && scope.get_type_alias(type_name).is_none()
                 && scope.get(&type_alias_marker(type_name)).is_none()
                 // Module metadata is carried on a source without entries,
