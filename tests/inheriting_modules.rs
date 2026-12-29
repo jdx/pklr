@@ -936,3 +936,34 @@ fn a_base_local_equal_to_a_failed_member_stays_readable() {
     let error = run("module.member.apply()").unwrap_err();
     assert!(error.contains("Expected value of type `Int`"), "{error}");
 }
+
+#[test]
+fn a_function_made_in_a_call_keeps_what_the_call_binds_over_a_failed_member() {
+    let base = "open module base\nx: UInt16 = 5\n\
+                function param(x) = () -> x\n\
+                hidden held = List(param(3), (let (x = 3) () -> x))\n";
+    let run = |value: &str| {
+        let child = format!(
+            "extends \"base.pkl\"\nx = 99999\n\
+             function own(x) = () -> x\n\
+             function bound() = let (x = 3) () -> x\n\
+             function member() = () -> x\n\
+             function named() = () -> let (all = module) x\n\
+             hidden lambda = (x) -> () -> x\n\
+             function deep(x) = () -> () -> x\n\
+             hidden made = List(own(3), bound(), lambda.apply(3), deep(3).apply(), param(3), member(), \
+             module.member(), module.named())\n\
+             output {{ value = module.{value}.apply() }}\n"
+        );
+        eval(&[("base.pkl", base), ("child.pkl", &child)])
+    };
+    for value in [
+        "made[0]", "made[1]", "made[2]", "made[3]", "made[4]", "held[0]", "held[1]",
+    ] {
+        assert_eq!(run(value), Ok(serde_json::json!(3)), "{value}");
+    }
+    for value in ["made[5]", "made[6]", "made[7]"] {
+        let error = run(value).unwrap_err();
+        assert!(error.contains("`isBetween(0, 65535)` violated"), "{error}");
+    }
+}

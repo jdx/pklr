@@ -150,6 +150,9 @@ pub(crate) struct Scope {
     /// body never names it can leave it out of what it captures.
     pub(super) this_aliases: Arc<FxHashSet<Name>>,
     pub(super) type_namespace: Option<String>,
+    /// Whether this level holds what a call binds: its arguments, which are
+    /// declared, and the members of its receiver, which are not.
+    pub(super) is_call: bool,
     /// The module whose type aliases this scope holds, when it was built to
     /// walk one (see `alias_in_module`). An alias that module inherits is
     /// walked in the module that declares it.
@@ -242,6 +245,7 @@ impl Default for Scope {
             declared: Arc::clone(&empty.declared),
             this_aliases: Arc::clone(&empty.this_aliases),
             type_namespace: None,
+            is_call: false,
             alias_module: None,
             receiver_entries: None,
             receiver_list_base: None,
@@ -277,6 +281,7 @@ impl Scope {
             }
         }
         let mut call = scope.child();
+        call.is_call = true;
         if let Some(this) = refreshed_listing_this(captured) {
             for name in listing_aliases(captured) {
                 call.set(name, this.clone());
@@ -461,6 +466,7 @@ impl Scope {
     pub(super) fn child(&self) -> Self {
         Self {
             type_namespace: self.type_namespace.clone(),
+            is_call: false,
             alias_module: self.alias_module.clone(),
             receiver_entries: self.receiver_entries.clone(),
             receiver_list_base: self.receiver_list_base,
