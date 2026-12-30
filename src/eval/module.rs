@@ -1325,10 +1325,9 @@ impl Evaluator {
             .filter_map(|prop| {
                 let inherited = late_inherited_properties.iter().rfind(|inherited| {
                     inherited.name == prop.name
+                        && !partial_bodies.contains(&inherited.name)
                         && (inherited.value.is_some()
-                            || inherited.body.is_some()
-                                && !partial_bodies.contains(&inherited.name)
-                                && !reads_itself(inherited))
+                            || inherited.body.is_some() && !reads_itself(inherited))
                 })?;
                 let composed = compose_amended_object(inherited, prop, None, &[], &scope);
                 composed.value.is_some().then_some(composed)
@@ -1794,7 +1793,24 @@ impl Evaluator {
                             .flatten()
                             .any(|body| entries_add_elements(body)) =>
                 {
-                    prop.clone()
+                    let refs = property_reference_names(prop);
+                    match &prop.body {
+                        // It still reads the `local`s that a module further
+                        // down can change.
+                        Some(body) if dynamic.iter().any(|local| refs.contains(&local.name)) => {
+                            Arc::new(Property {
+                                value: Some(with_template_locals(
+                                    locals,
+                                    dynamic,
+                                    prop,
+                                    Expr::ObjectBody(body.clone()),
+                                )),
+                                body: None,
+                                ..(**prop).clone()
+                            })
+                        }
+                        _ => prop.clone(),
+                    }
                 }
                 Some(base) => compose_amended_object(base, prop, locals, dynamic, &scope),
                 None => match (&prop.value, &prop.body) {

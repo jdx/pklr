@@ -131,7 +131,15 @@ impl Evaluator {
             // module locals in the outer module scope, then runs the normal
             // `prop.body` path unchanged.
             if let Some((body, layers)) = peel_overlay_body(expr) {
-                let overlay_scope = self.eval_local_layers(&layers, scope, depth)?;
+                let mut overlay_scope = self.eval_local_layers(&layers, scope, depth)?;
+                // The body amends what `scope` itself holds under its name,
+                // which the scope of the `local`s only encloses.
+                if let Some(overlay) = &mut overlay_scope
+                    && !overlay.vars.contains_key(prop.name.as_ref())
+                    && let Some(base) = scope.vars.get(prop.name.as_ref())
+                {
+                    overlay.set(&prop.name, base.clone());
+                }
                 let body_scope = overlay_scope.as_ref().unwrap_or(scope);
                 let unwrapped = Property {
                     value: None,

@@ -1813,3 +1813,43 @@ fn a_local_does_not_change_what_an_amended_member_keeps() {
         }
     }
 }
+
+// The kept body still reads the `local`s of the module that declares it, as
+// the members they depend on are bound in the end.
+#[test]
+fn an_amended_member_reads_the_locals_of_the_module_that_amends_it() {
+    use serde_json::json;
+    let first = "open module first\nextends \"base.pkl\"\nmade { when (true) { b = 2 } }\n";
+    for made in [
+        "other = new Dynamic { a = 1 }\nmade = other",
+        "made { a = 1 }",
+        "local class C { a: Int = 1; b: Int = 0; c: Int = 0 }\nmade: C",
+    ] {
+        let base = format!("open module base\nx: Int = 1\n{made}\n");
+        for body in ["c = used", "when (true) { c = used }"] {
+            let second = format!(
+                "open module second\nextends \"first.pkl\"\nlocal used = x\nmade {{ {body} }}\n"
+            );
+            for (own, expected) in [
+                ("", json!({"a": 1, "b": 2, "c": 1})),
+                ("x = 2\n", json!({"a": 1, "b": 2, "c": 2})),
+                (
+                    "made { when (true) { a = 4 } }\n",
+                    json!({"a": 4, "b": 2, "c": 1}),
+                ),
+            ] {
+                let main = format!("extends \"second.pkl\"\n{own}");
+                assert_eq!(
+                    late_made(&[
+                        ("base.pkl", &base),
+                        ("first.pkl", first),
+                        ("second.pkl", &second),
+                        ("main.pkl", &main)
+                    ]),
+                    expected,
+                    "{made} {body} {own}"
+                );
+            }
+        }
+    }
+}
