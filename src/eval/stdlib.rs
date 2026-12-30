@@ -68,6 +68,7 @@ pub(super) fn typed_object(type_name: &str, members: ObjectMap) -> Value {
         kind: ObjectKind::Object,
         is_parsed_json: false,
         is_module: false,
+        hidden_members: None,
         prototype: None,
     };
     Value::Object(Arc::new(members), Some(Arc::new(source)))

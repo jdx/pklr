@@ -1423,6 +1423,9 @@ impl Evaluator {
                 source.type_identity.as_deref().unwrap_or_default()
             )));
         }
+        if let Some(amended) = self.amend_module_value(&base, overlay_entries, scope, depth) {
+            return amended;
+        }
         // `(Mapping) { ... }`, `(Listing) { ... }` and `(Dynamic) { ... }` amend an empty one.
         if let Value::Object(_, Some(source)) = &base
             && source.kind == ObjectKind::Class

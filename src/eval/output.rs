@@ -676,7 +676,8 @@ impl Evaluator {
         let mut props = self.inherited_output_props(module, path)?;
         props.extend(own.into_iter().map(|prop| (prop, None)));
         self.output_sets_value = false;
-        if props.is_empty() {
+        // Only a module that is a value is asked for the output it leaves alone.
+        if props.is_empty() && depth == 0 {
             self.module_output = None;
             return Ok(());
         }
@@ -692,13 +693,21 @@ impl Evaluator {
             .module_scopes
             .get(path)
             .and_then(|snapshot| snapshot.annotations.clone());
-        let default_value = module_object(module_map, path, annotations);
+        let default_value = module_object(module_map, path, annotations, scope);
         let default_renderer = renderer.clone();
         let mut output_value_is_explicit = false;
         if let Value::Object(map, _) = &mut output {
             let map = Arc::make_mut(map);
             map.insert("value".into(), default_value.clone());
             map.insert("renderer".into(), renderer);
+        }
+        if props.is_empty() {
+            output = self.eval_value_amendment(output, &Default::default(), scope, depth)?;
+            if let Value::Object(map, _) = &mut output {
+                let map = Arc::make_mut(map);
+                map.insert("value".into(), default_value.clone());
+                map.insert("renderer".into(), default_renderer.clone());
+            }
         }
         for (prop, base) in &props {
             let base_scope;
@@ -1269,7 +1278,10 @@ impl Evaluator {
         if !self.failed_seen || !renderer_converters(renderer)?.is_empty() {
             return Ok(());
         }
-        self.raise_deep_failed(value)
+        match super::failed::rendered_failure(value) {
+            Some(message) => Err(Error::eval(message.clone())),
+            None => Ok(()),
+        }
     }
 
     /// The value the module renders: `output.value`, or the module itself.
@@ -1444,7 +1456,9 @@ fn unconverted_member_failure_in<'a>(
                 .iter()
                 .filter(|source| source.kind == crate::value::ObjectKind::Dynamic)
                 .flat_map(|source| source.elements.iter());
-            map.values()
+            map.iter()
+                .filter(|(name, _)| !source.as_ref().is_some_and(|source| source.hides(name)))
+                .map(|(_, value)| value)
                 .chain(elements)
                 .find_map(|value| unconverted_member_failure_in(value, None, converters, seen))
         }
@@ -1526,7 +1540,22 @@ fn module_object(
     map: &Arc<ObjectMap>,
     path: &Path,
     annotations: Option<Arc<crate::value::ModuleAnnotations>>,
+    scope: &Scope,
 ) -> Value {
+    // An imported module keeps its `hidden` members, which `module` names.
+    let hidden_members = match scope.get("module") {
+        Some(Value::Object(_, Some(binding))) => binding
+            .hidden_members
+            .as_ref()
+            .filter(|hidden| hidden.names.iter().any(|name| map.contains_key(name)))
+            .map(|hidden| {
+                Arc::new(crate::value::HiddenMembers {
+                    names: hidden.names.clone(),
+                    is_binding: false,
+                })
+            }),
+        _ => None,
+    };
     let name = path
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
@@ -1553,6 +1582,7 @@ fn module_object(
         kind: crate::value::ObjectKind::Object,
         is_parsed_json: false,
         is_module: false,
+        hidden_members,
         prototype: None,
     };
     Value::Object(Arc::clone(map), Some(Arc::new(source)))

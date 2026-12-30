@@ -2915,12 +2915,12 @@ fn imported_class_reading_missing_module_property_reports_error() {
     .unwrap();
     std::fs::write(
         dir.join("amend.pkl"),
-        "import \"depx.pkl\" as dep\nresult = (dep) { y = 2 }\nr2 = (dep) { y = 3 }\n",
+        "import \"depx.pkl\" as dep\nresult = (dep) { x = 2 }\nr2 = (dep) { x = 3 }\n",
     )
     .unwrap();
     let val = pklr::eval_to_json(&dir.join("amend.pkl")).unwrap();
-    assert_eq!(val["result"], serde_json::json!({"x": 1, "y": 2}));
-    assert_eq!(val["r2"], serde_json::json!({"x": 1, "y": 3}));
+    assert_eq!(val["result"], serde_json::json!({"x": 2}));
+    assert_eq!(val["r2"], serde_json::json!({"x": 3}));
     // Null-safe and index reads report the saved error too.
     std::fs::write(
         dir.join("nullsafe.pkl"),

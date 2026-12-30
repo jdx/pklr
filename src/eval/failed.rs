@@ -317,6 +317,16 @@ fn is_untyped_dynamic(source: Option<&ObjectSource>) -> bool {
 /// through another path is not walked twice. The walk keeps its own stack, so
 /// it reaches a failure however deeply it is nested.
 fn deep_failed(value: &Value) -> Option<&EvalError> {
+    failed_within(value, false)
+}
+
+/// The first failed member rendering `value` reads, which leaves out the
+/// `hidden` members of a module.
+pub(super) fn rendered_failure(value: &Value) -> Option<&EvalError> {
+    failed_within(value, true)
+}
+
+fn failed_within(value: &Value, rendering: bool) -> Option<&EvalError> {
     let mut seen = HashSet::default();
     let mut pending = vec![value];
     while let Some(value) = pending.pop() {
@@ -349,7 +359,10 @@ fn deep_failed(value: &Value) -> Option<&EvalError> {
                 {
                     return Some(&member.message);
                 }
-                pending.extend(map.values());
+                match source {
+                    Some(source) if rendering => pending.extend(source.shown_members(map)),
+                    _ => pending.extend(map.values()),
+                }
                 pending.extend(source.iter().flat_map(|source| source.elements.iter()));
             }
             _ => {}
@@ -1241,6 +1254,18 @@ impl Evaluator {
             .collect();
         // Rendering the binding, or reading all of it, reports them.
         source.poisoned_members = Some(Arc::new(failed));
+        // It is still what `module` names here.
+        let names = match scope.get("module") {
+            Some(Value::Object(_, Some(source))) => source
+                .hidden_members
+                .as_ref()
+                .map(|hidden| hidden.names.clone()),
+            _ => None,
+        };
+        source.hidden_members = Some(Arc::new(crate::value::HiddenMembers {
+            names: names.unwrap_or_default(),
+            is_binding: true,
+        }));
         self.failed_seen = true;
         copies.insert(map_address(all_props));
         let mut failures = LateFailures {

@@ -69,15 +69,15 @@ pub(super) fn resolve_inherited_names(
             .filter(|name| !is_own(name, is_method))
             .collect::<HashSet<&str>>()
     };
-    let resolver = Resolver {
-        properties: names(false),
-        methods: names(true),
-        module: &module.body,
-        lambdas: Default::default(),
-    };
-    if resolver.properties.is_empty() && resolver.methods.is_empty() {
+    let (properties, methods) = (names(false), names(true));
+    if properties.is_empty() && methods.is_empty() {
         return None;
     }
+    let names = Names::Inherited {
+        properties,
+        methods,
+    };
+    let resolver = Resolver::new(names, &module.body);
     let at_module = Position {
         this_is_module: true,
         bound: Vec::new(),
@@ -99,9 +99,35 @@ pub(super) fn resolve_inherited_names(
     })
 }
 
+/// The amendment `entries` with each name it does not bind itself replaced by
+/// what `rename` gives for it, told whether it is called. `None` when nothing
+/// is replaced.
+pub(super) fn rename_surrounding_names(entries: &Body, rename: &Rename) -> Option<Body> {
+    let mut own = Vec::new();
+    bind_members(entries.iter(), &mut own);
+    let at_module = Position {
+        this_is_module: true,
+        bound: own,
+        inherits: Inherits::Nothing,
+    };
+    Resolver::new(Names::Surrounding(rename), entries).entries(entries, &at_module, &at_module)
+}
+
+/// The same for the constraints of the type `ty`.
+pub(super) fn rename_names_in_type(ty: &TypeExpr, rename: &Rename) -> Option<TypeExpr> {
+    let at_module = Position {
+        this_is_module: true,
+        bound: Vec::new(),
+        inherits: Inherits::Nothing,
+    };
+    Resolver::new(Names::Surrounding(rename), &Body::default()).ty(ty, &at_module)
+}
+
+type Rename<'a> = dyn Fn(&str, bool) -> Option<String> + 'a;
+
 /// Whether `pkl:base`, which a bare name is looked up in ahead of `this`,
 /// declares `name`.
-fn is_base_name(name: &str) -> bool {
+pub(super) fn is_base_name(name: &str) -> bool {
     matches!(name, "NaN" | "Infinity" | "TODO" | "Undefined")
         || super::reflect_base::find(&super::reflect_base::BASE, name).is_some()
 }
@@ -175,14 +201,92 @@ fn bind_members<'a>(entries: impl IntoIterator<Item = &'a Entry>, names: &mut Ve
 /// Each method returns `None` when what it was given stays as it is, so an
 /// unchanged body keeps its identity.
 struct Resolver<'a> {
-    properties: HashSet<&'a str>,
-    methods: HashSet<&'a str>,
+    names: Names<'a>,
+    /// The body that declares the classes a class may extend.
     module: &'a Body,
     /// The lambda bodies that changed, before and after.
     lambdas: std::cell::RefCell<Vec<(Arc<Expr>, Arc<Expr>)>>,
 }
 
-impl Resolver<'_> {
+/// The names a [`Resolver`] replaces.
+enum Names<'a> {
+    /// Reads these inherited members through `this` where it is not the module.
+    Inherited {
+        properties: HashSet<&'a str>,
+        methods: HashSet<&'a str>,
+    },
+    /// Renames what an amendment reads from the scope around it.
+    Surrounding(&'a Rename<'a>),
+}
+
+impl<'a> Resolver<'a> {
+    fn new(names: Names<'a>, module: &'a Body) -> Self {
+        Resolver {
+            names,
+            module,
+            lambdas: Default::default(),
+        }
+    }
+
+    /// What the bare `name` written at `at` becomes, or `None` if it stays.
+    fn name(&self, name: &SourceStr, is_call: bool, at: &Position) -> Option<Expr> {
+        let place = name.location();
+        let name = name.as_str();
+        // A call finds a method only, not a property or a variable that holds
+        // a function. One that pklr calls all the same is not renamed.
+        let is_method = is_call && at.binds(&crate::parser::method_key(name));
+        let is_variable =
+            (!is_call || matches!(self.names, Names::Surrounding(_))) && at.binds(name);
+        if is_method || is_variable {
+            return None;
+        }
+        match &self.names {
+            Names::Inherited {
+                properties,
+                methods,
+            } => {
+                let names = if is_call { methods } else { properties };
+                (!at.this_is_module && names.contains(name) && !is_base_name(name)).then(|| {
+                    // An error of the read is one at the name.
+                    let this = ExprBox::at(Expr::Ident("this".into()), place.into());
+                    Expr::Field(this, name.into())
+                })
+            }
+            Names::Surrounding(rename) => {
+                let stays = match name {
+                    "this" | "super" => true,
+                    // Deeper, `outer` is an object of the amendment itself.
+                    "outer" => !at.this_is_module,
+                    _ => false,
+                };
+                (!stays)
+                    .then(|| rename(name, is_call))
+                    .flatten()
+                    .map(|private| Expr::Ident(SourceStr::at(private, place.into())))
+            }
+        }
+    }
+
+    /// The class `name` that `new` instantiates, when it is renamed.
+    fn class(&self, name: &str, at: &Position) -> Option<String> {
+        let Names::Surrounding(rename) = self.names else {
+            return None;
+        };
+        let root = name.split('.').next().unwrap_or(name);
+        if at.binds(root) || root == "module" {
+            return None;
+        }
+        Some(format!("{}{}", rename(root, false)?, &name[root.len()..]))
+    }
+
+    /// `read`, which a bare name became, as the expression that stands for it.
+    fn bare(&self, read: Expr) -> Expr {
+        match &self.names {
+            Names::Inherited { .. } => Expr::Constraint(ExprBox::new(read), BARE_NAME.into()),
+            Names::Surrounding(_) => read,
+        }
+    }
+
     /// The entries of a body whose members are at `inside`. Its entry keys,
     /// spreads, conditions and collections are at `around`.
     fn entries(&self, entries: &Body, around: &Position, inside: &Position) -> Option<Body> {
@@ -206,11 +310,13 @@ impl Resolver<'_> {
             Entry::Property(prop) => {
                 let value = prop.value.as_ref().map(|value| self.expr(value, inside));
                 let body = prop.body.as_ref().map(|body| self.object(body, inside));
-                let (value, body) = (value.flatten(), body.flatten());
-                (value.is_some() || body.is_some()).then(|| {
+                let ty = prop.type_ann.as_ref().map(|ty| self.ty(ty, inside));
+                let (value, body, ty) = (value.flatten(), body.flatten(), ty.flatten());
+                (value.is_some() || body.is_some() || ty.is_some()).then(|| {
                     Entry::Property(Arc::new(Property {
                         value: value.or_else(|| prop.value.clone()),
                         body: body.or_else(|| prop.body.clone()),
+                        type_ann: ty.or_else(|| prop.type_ann.clone()),
                         ..(**prop).clone()
                     }))
                 })
@@ -341,6 +447,68 @@ impl Resolver<'_> {
         ))
     }
 
+    /// `value` and the type `ty` written with it, when either changes.
+    fn typed(&self, value: &ExprBox, ty: &TypeExpr, at: &Position) -> Option<(ExprBox, TypeExpr)> {
+        let (new_value, new_ty) = (self.boxed(value, at), self.ty(ty, at));
+        (new_value.is_some() || new_ty.is_some()).then(|| {
+            (
+                new_value.unwrap_or_else(|| value.clone()),
+                new_ty.unwrap_or_else(|| ty.clone()),
+            )
+        })
+    }
+
+    /// `ty` with the names its constraints read around an amendment renamed.
+    /// The names of types stay.
+    fn ty(&self, ty: &TypeExpr, at: &Position) -> Option<TypeExpr> {
+        if matches!(self.names, Names::Inherited { .. }) {
+            return None;
+        }
+        let all = |types: &[TypeExpr]| {
+            let changed: Vec<_> = types.iter().map(|ty| self.ty(ty, at)).collect();
+            changed.iter().any(Option::is_some).then(|| {
+                let types = types.iter().zip(changed);
+                types
+                    .map(|(ty, changed)| changed.unwrap_or_else(|| ty.clone()))
+                    .collect()
+            })
+        };
+        match ty {
+            TypeExpr::Named(_) => None,
+            TypeExpr::Nullable(inner) => self
+                .ty(inner, at)
+                .map(|inner| TypeExpr::Nullable(Box::new(inner))),
+            TypeExpr::Union(members) => all(members).map(TypeExpr::Union),
+            TypeExpr::Generic(name, args) => {
+                all(args).map(|args| TypeExpr::Generic(name.clone(), args))
+            }
+            // `this`, which is the value that is checked, is never renamed.
+            TypeExpr::Constrained(base, constraint, form) => self
+                .constraint(constraint, at)
+                .map(|constraint| TypeExpr::Constrained(base.clone(), constraint, *form)),
+        }
+    }
+
+    /// The constraints of a type, each with its source text.
+    fn constraint(&self, constraint: &ExprBox, at: &Position) -> Option<ExprBox> {
+        let changed = match &**constraint {
+            Expr::Constraint(inner, text) => Expr::Constraint(self.boxed(inner, at)?, text.clone()),
+            Expr::Binop(op, left, right) => {
+                let changed = (self.constraint(left, at), self.constraint(right, at));
+                if changed.0.is_none() && changed.1.is_none() {
+                    return None;
+                }
+                Expr::Binop(
+                    *op,
+                    changed.0.unwrap_or_else(|| left.clone()),
+                    changed.1.unwrap_or_else(|| right.clone()),
+                )
+            }
+            inner => self.expr(inner, at)?,
+        };
+        Some(constraint.with(changed))
+    }
+
     fn boxed(&self, expr: &ExprBox, at: &Position) -> Option<ExprBox> {
         self.expr(expr, at).map(|resolved| expr.with(resolved))
     }
@@ -351,25 +519,11 @@ impl Resolver<'_> {
             crate::stack::limit_hit();
             return None;
         }
-        // An error of the read is one at the name.
-        let on_this = |name: &SourceStr| {
-            let this = ExprBox::at(Expr::Ident("this".into()), name.location().into());
-            Expr::Field(this, name.to_string())
-        };
         match expr {
-            Expr::Ident(name) => {
-                (!at.this_is_module && self.properties.contains(name.as_str()) && !at.binds(name))
-                    .then(|| Expr::Constraint(ExprBox::new(on_this(name)), BARE_NAME.into()))
-            }
+            Expr::Ident(name) => self.name(name, false, at).map(|read| self.bare(read)),
             Expr::Call(callee, args) => {
                 let resolved_callee = match &**callee {
-                    Expr::Ident(name) => (!at.this_is_module
-                        && self.methods.contains(name.as_str())
-                        // A call finds a method only, not a property or a
-                        // variable that holds a function.
-                        && !at.binds(&crate::parser::method_key(name))
-                        && !is_base_name(name))
-                    .then(|| callee.with(on_this(name))),
+                    Expr::Ident(name) => self.name(name, true, at).map(|read| callee.with(read)),
                     _ => self.boxed(callee, at),
                 };
                 let resolved: Vec<Option<Expr>> =
@@ -384,14 +538,16 @@ impl Resolver<'_> {
                     .collect();
                 let bare = resolved_callee.is_some() && matches!(**callee, Expr::Ident(_));
                 let call = Expr::Call(resolved_callee.unwrap_or_else(|| callee.clone()), args);
-                Some(match bare {
-                    true => Expr::Constraint(ExprBox::new(call), BARE_NAME.into()),
-                    false => call,
+                Some(if bare { self.bare(call) } else { call })
+            }
+            Expr::New(name, body, params) => {
+                let class = name.as_deref().and_then(|name| self.class(name, at));
+                let resolved = self.object(body, at);
+                (class.is_some() || resolved.is_some()).then(|| {
+                    let body = resolved.unwrap_or_else(|| body.clone());
+                    Expr::New(class.or_else(|| name.clone()), body, params.clone())
                 })
             }
-            Expr::New(name, body, params) => self
-                .object(body, at)
-                .map(|body| Expr::New(name.clone(), body, params.clone())),
             Expr::InferredNew(ty, body) => self
                 .object(body, at)
                 .map(|body| Expr::InferredNew(ty.clone(), body)),
@@ -430,9 +586,11 @@ impl Resolver<'_> {
                     self.lambdas.borrow_mut().push(changed);
                     Expr::Lambda(params.clone(), resolved)
                 }),
-            Expr::Is(value, ty) => self.boxed(value, at).map(|v| Expr::Is(v, ty.clone())),
-            Expr::As(value, ty) => self.boxed(value, at).map(|v| Expr::As(v, ty.clone())),
-            Expr::Checked(value, ty) => self.boxed(value, at).map(|v| Expr::Checked(v, ty.clone())),
+            Expr::Is(value, ty) => self.typed(value, ty, at).map(|(v, ty)| Expr::Is(v, ty)),
+            Expr::As(value, ty) => self.typed(value, ty, at).map(|(v, ty)| Expr::As(v, ty)),
+            Expr::Checked(value, ty) => self
+                .typed(value, ty, at)
+                .map(|(v, ty)| Expr::Checked(v, ty)),
             Expr::Unop(op, value) => self.boxed(value, at).map(|v| Expr::Unop(*op, v)),
             Expr::Throw(value) => self.boxed(value, at).map(Expr::Throw),
             Expr::Trace(value, site) => self.boxed(value, at).map(|v| Expr::Trace(v, site.clone())),
@@ -463,6 +621,20 @@ impl Resolver<'_> {
                         .collect(),
                 ))
             }
+            // An earlier rewrite of this body already bound these.
+            Expr::Constraint(read, text) if text == BARE_NAME => self
+                .boxed(read, at)
+                .map(|read| Expr::Constraint(read, text.clone())),
+            Expr::TemplateLocals(locals, value) => {
+                let inner = at.binding(locals.0.iter().map(|(name, _)| &**name));
+                self.boxed(value, &inner)
+                    .map(|value| Expr::TemplateLocals(locals.clone(), value))
+            }
+            Expr::LateLocals(locals, value) => {
+                let inner = at.binding(locals.0.iter().map(|local| &*local.name));
+                self.boxed(value, &inner)
+                    .map(|value| Expr::LateLocals(locals.clone(), value))
+            }
             // The rest hold no expression a module's author wrote outside a
             // type, whose constraints are not resolved here.
             Expr::Null
@@ -472,9 +644,7 @@ impl Resolver<'_> {
             | Expr::String(_)
             | Expr::Constraint(..)
             | Expr::Import(..)
-            | Expr::ImportGlob(..)
-            | Expr::TemplateLocals(..)
-            | Expr::LateLocals(..) => None,
+            | Expr::ImportGlob(..) => None,
         }
     }
 }

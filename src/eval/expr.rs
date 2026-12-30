@@ -394,6 +394,7 @@ impl Evaluator {
                             kind: ObjectKind::Mapping,
                             is_parsed_json: false,
                             is_module: false,
+                            hidden_members: None,
                             prototype: None,
                         };
                         Ok(Value::Object(Arc::new(map), Some(Arc::new(source))))
@@ -460,6 +461,14 @@ impl Evaluator {
                             return Err(Error::eval(message));
                         }
                         check_instantiable(scope, type_name.as_deref(), base.as_ref())?;
+                        // A module is a class, of which `new` makes an
+                        // instance as amending the module does.
+                        if let Some(module) = &base
+                            && let Some(instance) =
+                                self.amend_module_value(module, entries, scope, depth)
+                        {
+                            return instance;
+                        }
                         if let Some(Value::Object(ref base_map, Some(ref base_src))) = base {
                             check_no_elements(base_src, entries)?;
                             // Enforce open modifier: non-open classes reject new properties
@@ -550,6 +559,7 @@ impl Evaluator {
                                         kind: ObjectKind::Object,
                                         is_parsed_json: false,
                                         is_module: false,
+                                        hidden_members: None,
                                         prototype: None,
                                     }
                                 };
@@ -596,6 +606,7 @@ impl Evaluator {
                                 kind: ObjectKind::Object,
                                 is_parsed_json: false,
                                 is_module: false,
+                                hidden_members: None,
                                 prototype: None,
                             };
                             if let Value::Object(overlay_map, overlay_src) = &overlay {
@@ -663,9 +674,10 @@ impl Evaluator {
                 }
                 // An object that is still being built has no source yet; it is
                 // not a `Map`, and its members may still be coming.
-                let pending = matches!(&obj, Value::Object(members, None)
+                let pending = obj.has_no_source()
+                    && matches!(&obj, Value::Object(members, _)
                     if !matches!(scope.get(CONSTRAINED_VALUE),
-                        Some(Value::Object(checked, None)) if Arc::ptr_eq(checked, members)))
+                        Some(Value::Object(checked, _)) if Arc::ptr_eq(checked, members)))
                     && (is_this_expr(obj_expr, scope)
                         || matches!(obj_expr.as_ref(), Expr::Ident(name)
                             if name == "module" || name == "outer"));
@@ -765,6 +777,12 @@ impl Evaluator {
                         }
                         if let Some(message) = member_read_error(source.as_deref(), field) {
                             return Err(Error::eval(message));
+                        }
+                        if field == "output"
+                            && !map.contains_key("output")
+                            && let Some(output) = self.module_value_output(&obj, depth)
+                        {
+                            return output;
                         }
                         let hidden = || {
                             let source = source.as_ref()?;

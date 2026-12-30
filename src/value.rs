@@ -420,10 +420,22 @@ pub struct ObjectSource {
     /// entries; a `Dynamic` or `Mapping` entry that holds a class is data even
     /// when its key matches the class's name.
     pub(crate) is_module: bool,
+    /// The `hidden` properties a module object holds among its members. An
+    /// instance of a class keeps its own out of its member map instead.
+    pub(crate) hidden_members: Option<Arc<HiddenMembers>>,
     /// For an instance of a class, the class's default object. An untyped
     /// `new { ... }` assigned to one of the instance's properties amends the
     /// class default of that property, not the receiver's current value.
     pub(crate) prototype: Option<Value>,
+}
+
+/// The names of a module object's `hidden` members.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct HiddenMembers {
+    pub(crate) names: HashSet<Arc<str>>,
+    /// Whether the object is what `module` names inside the module itself,
+    /// which has no source when the module hides nothing.
+    pub(crate) is_binding: bool,
 }
 
 /// What an object with an [`ObjectSource`] is, beyond its members. Objects
@@ -465,6 +477,38 @@ pub(crate) struct PoisonedMember {
 }
 
 impl ObjectSource {
+    /// Whether the member `name` of this module object is `hidden`.
+    pub(crate) fn hides(&self, name: &str) -> bool {
+        self.hidden_members
+            .as_deref()
+            .is_some_and(|hidden| hidden.names.contains(name))
+    }
+
+    /// The values of `map`, this object's members, without the `hidden` ones.
+    pub(crate) fn shown_members<'a>(
+        &'a self,
+        map: &'a ObjectMap,
+    ) -> impl Iterator<Item = &'a Value> {
+        map.iter()
+            .filter(|(name, _)| !self.hides(name))
+            .map(|(_, value)| value)
+    }
+
+    /// The names of this module object's `hidden` members, if it has any.
+    pub(crate) fn hidden_names(&self) -> Option<&HashSet<Arc<str>>> {
+        self.hidden_members
+            .as_deref()
+            .map(|hidden| &hidden.names)
+            .filter(|names| !names.is_empty())
+    }
+
+    /// Whether this is the source of what `module` names inside the module.
+    pub(crate) fn is_module_binding(&self) -> bool {
+        self.hidden_members
+            .as_deref()
+            .is_some_and(|hidden| hidden.is_binding)
+    }
+
     /// The object's original body entries.
     pub fn entries(&self) -> &[crate::parser::Entry] {
         &self.entries
@@ -1110,7 +1154,9 @@ fn same_source_data(
         (None, None) => return true,
         (Some(a), Some(b)) => (a, b),
         (Some(only), None) | (None, Some(only)) => {
-            return only.elements.is_empty() && only.poisoned_members.is_none();
+            return only.elements.is_empty()
+                && only.poisoned_members.is_none()
+                && only.hidden_names().is_none();
         }
     };
     if Arc::ptr_eq(a, b) {
@@ -1122,7 +1168,10 @@ fn same_source_data(
         (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
         _ => false,
     };
-    if !poisoned || a.evaluated_properties != b.evaluated_properties {
+    if !poisoned
+        || a.evaluated_properties != b.evaluated_properties
+        || a.hidden_names() != b.hidden_names()
+    {
         return false;
     }
     if a.elements.is_empty() || b.elements.is_empty() {
@@ -1333,7 +1382,9 @@ impl Value {
                     if unrenderable.is_some() {
                         break;
                     }
-                    if v.is_class_member(k, source.as_deref()) {
+                    if v.is_class_member(k, source.as_deref())
+                        || source.as_deref().is_some_and(|source| source.hides(k))
+                    {
                         continue;
                     }
                     obj.insert(
@@ -1445,7 +1496,10 @@ impl Value {
                     })
                 };
                 for (k, v) in map.iter() {
-                    if !keep_classes && v.is_class_member(k, source.as_deref()) {
+                    if !keep_classes
+                        && (v.is_class_member(k, source.as_deref())
+                            || source.as_deref().is_some_and(|source| source.hides(k)))
+                    {
                         continue;
                     }
                     if matches!(v, Value::Lambda(..)) && is_method(k) {
@@ -1495,7 +1549,20 @@ impl Value {
     /// out of the rendered object: a method (stored as a function) or a
     /// declared class.
     pub(crate) fn is_unrendered_member(&self, key: &str, container: Option<&ObjectSource>) -> bool {
-        matches!(self, Value::Lambda(..)) || self.is_class_member(key, container)
+        matches!(self, Value::Lambda(..))
+            || self.is_class_member(key, container)
+            || container.is_some_and(|container| container.hides(key))
+    }
+
+    /// Whether this is an object without a source: a `Map`, an object still
+    /// being built, or what `module` names inside the module itself.
+    pub(crate) fn has_no_source(&self) -> bool {
+        match self {
+            Value::Object(_, source) => source
+                .as_deref()
+                .is_none_or(|source| source.is_module_binding()),
+            _ => false,
+        }
     }
 
     /// This class as the member `name` of a module.
@@ -1836,6 +1903,7 @@ mod same_data_tests {
             kind: ObjectKind::Object,
             is_parsed_json: false,
             is_module: false,
+            hidden_members: None,
             prototype: None,
         };
         Value::Object(Arc::new(map), Some(Arc::new(source)))

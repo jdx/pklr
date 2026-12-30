@@ -37,6 +37,7 @@ mod loading;
 mod mapping;
 mod members;
 mod module;
+mod module_value;
 mod output;
 mod package;
 mod parsers;
@@ -306,6 +307,8 @@ pub struct Evaluator {
     converters: Vec<(String, Value)>,
     /// Cached templates for the built-in classes used by module output.
     builtin_classes: HashMap<&'static str, Value>,
+    /// The modules held as values, and the unnamed ones that amend them.
+    module_values: module_value::ModuleValues,
     /// Referent types of `pkl:ref` references.
     refs: reference::RefState,
     /// `output` declarations belonging to the module being evaluated.

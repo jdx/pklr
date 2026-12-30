@@ -3,6 +3,7 @@
 
 use super::output::OutputUse;
 use super::*;
+use crate::value::HiddenMembers;
 
 /// What a module inherits from the module it amends or extends.
 #[derive(Default)]
@@ -39,11 +40,12 @@ impl Evaluator {
     /// has no source and would pass for a `Map`, becomes a module value. A
     /// `this` bound to something else (a constraint's receiver) is untouched.
     pub(super) fn module_for_type_check(&self, val: &Value, scope: &Scope) -> Option<Value> {
-        let Value::Object(props, None) = val else {
+        let Value::Object(props, _) = val else {
             return None;
         };
         match scope.get("module") {
-            Some(Value::Object(module, None)) if Arc::ptr_eq(props, module) => {}
+            Some(binding @ Value::Object(module, _))
+                if Arc::ptr_eq(props, module) && binding.has_no_source() => {}
             _ => return None,
         }
         Some(match self.module_with_class(props, scope) {
@@ -860,6 +862,7 @@ impl Evaluator {
         requested_fields: Option<HashSet<Name>>,
     ) -> Result<Value> {
         self.check_cancelled()?;
+        let wants_output = self.take_wants_output();
         self.check_module_path_allowed(path)?;
         self.prefetch_remote_imports(module, path);
         if let Some(name) = &module.name {
@@ -902,6 +905,7 @@ impl Evaluator {
                 scope.set_module_identity(key, identity);
             }
         }
+        self.bind_surroundings(path, &mut scope);
         let mut inherited_type_names = HashSet::default();
         let inherited_references =
             self.inherited_reference_roots(module, path, depth + 1, &mut inherited_type_names)?;
@@ -1094,8 +1098,13 @@ impl Evaluator {
         for (k, v) in &base_obj {
             scope.set(k, v.clone());
         }
-        scope.set("this", Value::Object(Arc::clone(&all_props), None));
-        scope.set("module", Value::Object(Arc::clone(&all_props), None));
+        let hidden_members = hidden_member_names(body, &late_inherited_properties);
+        let snapshot = Value::Object(
+            Arc::clone(&all_props),
+            module_binding_hiding(&hidden_members),
+        );
+        scope.set("this", snapshot.clone());
+        scope.set("module", snapshot);
         self.keep_module_copy(depth, &all_props);
         if depth == 0 {
             self.output_namespace = scope.type_namespace.clone();
@@ -1208,7 +1217,7 @@ impl Evaluator {
             if has_modifier(&prop.modifiers, Modifier::Local) {
                 continue;
             }
-            let rendered = !has_modifier(&prop.modifiers, Modifier::Hidden)
+            let rendered = !hidden_members.contains(&prop.name)
                 && requested_output_fields
                     .as_ref()
                     .is_none_or(|fields| fields.contains(&prop.name));
@@ -1237,7 +1246,7 @@ impl Evaluator {
                 continue;
             }
             if let Some(value) = evaluated.remove(prop.name.as_ref())
-                && rendered
+                && (rendered || (depth > 0 && hidden_members.contains(&prop.name)))
                 && (depth > 0 || should_render_property_value(prop, &value))
             {
                 out.insert(prop.name.as_ref().into(), value);
@@ -1524,7 +1533,7 @@ impl Evaluator {
             }
             for prop in effective_properties {
                 if let Some(message) = inherited_type_failures.get(prop.name.as_ref()) {
-                    let rendered = !has_modifier(&prop.modifiers, Modifier::Hidden)
+                    let rendered = !hidden_members.contains(&prop.name)
                         && requested_output_fields
                             .as_ref()
                             .is_none_or(|fields| fields.contains(&prop.name));
@@ -1646,7 +1655,7 @@ impl Evaluator {
             for name in &class_names {
                 out.shift_remove(name.as_ref());
             }
-            out.retain(|_, v| !matches!(v, Value::Lambda(..)));
+            out.retain(|name, v| !matches!(v, Value::Lambda(..)) && !hidden_members.contains(name));
         }
         if let Some(fields) = &requested_output_fields {
             out.retain(|name, _| fields.contains(crate::parser::method_name(name)));
@@ -1708,10 +1717,12 @@ impl Evaluator {
                 parent: inherited_annotations,
             }))
         };
+        let hides_member = depth > 0 && hidden_members.iter().any(|name| out.contains_key(name));
         let source = if deprecated.is_empty()
             && poisoned_members.is_empty()
             && !is_abstract
             && module_annotations.is_none()
+            && !hides_member
         {
             None
         } else {
@@ -1739,6 +1750,12 @@ impl Evaluator {
                 kind: ObjectKind::Object,
                 is_parsed_json: false,
                 is_module: true,
+                hidden_members: hides_member.then(|| {
+                    Arc::new(HiddenMembers {
+                        names: hidden_members,
+                        is_binding: false,
+                    })
+                }),
                 prototype: None,
             }))
         };
@@ -1879,6 +1896,34 @@ impl Evaluator {
         // An imported module whose failed property this output renders fails
         // the output, as rendering that property directly would.
         let module_map = Arc::new(out);
+        if !evaluated_as_base {
+            let origin = Arc::new(module.clone());
+            self.record_module_value(&module_map, &origin, path);
+            self.record_module_value(&all_props, &origin, path);
+            if let Some(namespace) = &scope.type_namespace {
+                self.record_finished_module(namespace, &all_props);
+            }
+        }
+        if wants_output {
+            self.output_props = module
+                .body
+                .iter()
+                .filter_map(|entry| match entry {
+                    Entry::Property(prop) if &*prop.name == "output" => Some(Arc::clone(prop)),
+                    _ => None,
+                })
+                .collect();
+            // The classes an importer reads by name are not members to render.
+            let is_class = |name: &Arc<str>, value: &Value| value.is_class_member(name, None);
+            let rendered = if module_map.iter().any(|(name, value)| is_class(name, value)) {
+                let mut members = (*module_map).clone();
+                members.retain(|name, value| !is_class(name, value));
+                Arc::new(members)
+            } else {
+                Arc::clone(&module_map)
+            };
+            self.eval_module_output(module, &rendered, &scope, path, depth)?;
+        }
         if depth == 0 {
             self.eval_module_output(module, &module_map, &scope, path, depth)?;
             // A member of a `Listing` or `Mapping` that failed is read by
@@ -2467,7 +2512,7 @@ impl Evaluator {
                         );
                         scope.set(&prop.name, value.clone());
                         self.set_module_member(scope, all_props, prop.name.clone(), value.clone());
-                        if !has_modifier(&prop.modifiers, Modifier::Hidden)
+                        if (depth > 0 || !has_modifier(&prop.modifiers, Modifier::Hidden))
                             && (depth > 0 || should_render_property_value(prop, &value))
                             && requested_output_fields
                                 .as_ref()
@@ -2475,7 +2520,7 @@ impl Evaluator {
                         {
                             out.insert(prop.name.as_ref().into(), value);
                         }
-                        let snapshot = Value::Object(Arc::clone(all_props), None);
+                        let snapshot = module_snapshot(scope, all_props);
                         scope.set("this", snapshot.clone());
                         scope.set("module", snapshot);
                         self.keep_module_copy(depth, all_props);
@@ -2488,7 +2533,10 @@ impl Evaluator {
                     {
                         errored = true;
                     }
-                    Err(Error::Eval(message)) if message.ends_with(NO_SELECTED_DEFAULT) => {
+                    // A module that is a value fails where the member is read.
+                    Err(Error::Eval(message))
+                        if depth > 0 || message.ends_with(NO_SELECTED_DEFAULT) =>
+                    {
                         deferred.insert(prop.name.clone(), message);
                     }
                     Err(error) => return Err(error),
@@ -2556,7 +2604,7 @@ impl Evaluator {
                         }
                         change = change.then(all_props.get(prop.name.as_ref()), &value, can_stop);
                         self.set_module_member(scope, all_props, prop.name.clone(), value.clone());
-                        if !has_modifier(&prop.modifiers, Modifier::Hidden)
+                        if (depth > 0 || !has_modifier(&prop.modifiers, Modifier::Hidden))
                             && (depth > 0 || should_render_property_value(prop, &value))
                             && requested_output_fields
                                 .as_ref()
@@ -2564,7 +2612,7 @@ impl Evaluator {
                         {
                             out.insert(prop.name.as_ref().into(), value);
                         }
-                        let snapshot = Value::Object(Arc::clone(all_props), None);
+                        let snapshot = module_snapshot(scope, all_props);
                         scope.set("this", snapshot.clone());
                         scope.set("module", snapshot);
                         self.keep_module_copy(depth, all_props);
@@ -2577,7 +2625,10 @@ impl Evaluator {
                     {
                         errored = true;
                     }
-                    Err(Error::Eval(message)) if message.ends_with(NO_SELECTED_DEFAULT) => {
+                    // A module that is a value fails where the member is read.
+                    Err(Error::Eval(message))
+                        if depth > 0 || message.ends_with(NO_SELECTED_DEFAULT) =>
+                    {
                         deferred.insert(prop.name.clone(), message);
                     }
                     Err(error) => return Err(error),
@@ -2783,7 +2834,7 @@ impl Evaluator {
                                         name.clone(),
                                         defaults.declared_as_member(name),
                                     );
-                                    let snapshot = Value::Object(Arc::clone(all_props), None);
+                                    let snapshot = module_snapshot(scope, all_props);
                                     scope.set("this", snapshot.clone());
                                     scope.set("module", snapshot);
                                     self.keep_module_copy(depth, all_props);
@@ -2905,7 +2956,7 @@ impl Evaluator {
                         {
                             scope.declare(&prop.name, partial.clone());
                             self.set_module_member(scope, all_props, prop.name.clone(), partial);
-                            let snapshot = Value::Object(Arc::clone(all_props), None);
+                            let snapshot = module_snapshot(scope, all_props);
                             scope.set("this", snapshot.clone());
                             scope.set("module", snapshot);
                             self.keep_module_copy(depth, all_props);
@@ -2954,7 +3005,7 @@ impl Evaluator {
                             // Track in all_props (including hidden) for `this`/`module`
                             self.set_module_member(scope, all_props, prop.name.clone(), v.clone());
                             // Update `this` and `module` with all properties (including hidden)
-                            let snapshot = Value::Object(Arc::clone(all_props), None);
+                            let snapshot = module_snapshot(scope, all_props);
                             scope.set("this", snapshot.clone());
                             scope.set("module", snapshot);
                             self.keep_module_copy(depth, all_props);
@@ -3036,7 +3087,21 @@ impl Evaluator {
             // A relative amends inside a remote module resolves against that URL.
             let resolved_amends = self.resolve_relative(path, amends_uri);
             let uri: &str = resolved_amends.as_deref().unwrap_or(amends_uri);
-            if uri.starts_with("https://") || uri.starts_with("http://") {
+            if let Some((base_module, base_path)) = self.module_value_base(amends_uri) {
+                let base_val = self.eval_module_with_scope(
+                    &base_module,
+                    &base_path,
+                    depth + 1,
+                    Some(scope.clone()),
+                    None,
+                )?;
+                self.layer_inherited_scope(module, path, &base_path, scope);
+                late_inherited_properties.extend(self.inherited_late_properties(&base_path));
+                if let Value::Object(m, _) = base_val {
+                    *base_obj = (*m).clone();
+                }
+                *super_members = Some(self.module_super_members(&base_path, base_obj, false));
+            } else if uri.starts_with("https://") || uri.starts_with("http://") {
                 // HTTP amends
                 self.check_not_self(module, path, Path::new(uri), "amend")?;
                 let source = self.fetch_source(uri)?;
@@ -3180,14 +3245,23 @@ impl Evaluator {
                     if let Entry::ClassDef(name, class_mods, parent, body) = entry
                         && !class_mods.contains(&Modifier::Local)
                     {
-                        let defaults = self.eval_class_def(
+                        let defaults = match self.eval_class_def(
                             name,
                             class_mods,
                             parent.as_deref(),
                             body,
                             &base_scope,
                             depth,
-                        )?;
+                        ) {
+                            Ok(defaults) => defaults,
+                            // Only a module that uses the class fails.
+                            Err(Error::Eval(message)) => {
+                                base_obj.shift_remove(name.as_str());
+                                scope.poison(nm(name), message);
+                                continue;
+                            }
+                            Err(error) => return Err(error),
+                        };
                         scope.set(name, defaults.clone());
                         if depth == 0 {
                             base_obj.shift_remove(name.as_str());
@@ -3991,8 +4065,44 @@ pub(super) fn settled_eq(old: Option<&Value>, new: Option<&Value>) -> bool {
 
 /// The source that names a module's class, so `module.getClass()` can tell
 /// which module the value is.
-fn module_binding_source(name: &str, namespace: &str) -> Arc<ObjectSource> {
+pub(super) fn module_binding_source(name: &str, namespace: &str) -> Arc<ObjectSource> {
     module_source(Some(stdlib::module_class_identity(name, namespace)))
+}
+
+/// The names of the module's `hidden` properties: its own, and those of the
+/// modules it amends or extends, which stay hidden when it replaces them.
+fn hidden_member_names(body: &Body, inherited: &[Arc<Property>]) -> HashSet<Name> {
+    let own = body.iter().filter_map(|entry| match entry {
+        Entry::Property(prop) if !has_modifier(&prop.modifiers, Modifier::Local) => Some(prop),
+        _ => None,
+    });
+    own.chain(inherited)
+        .filter(|prop| has_modifier(&prop.modifiers, Modifier::Hidden))
+        .map(|prop| prop.name.clone())
+        .collect()
+}
+
+/// The source of what `module` names inside a module with these `hidden`
+/// members: none when it has none.
+fn module_binding_hiding(names: &HashSet<Name>) -> Option<Arc<ObjectSource>> {
+    if names.is_empty() {
+        return None;
+    }
+    let mut source = Arc::unwrap_or_clone(module_source(None));
+    source.hidden_members = Some(Arc::new(HiddenMembers {
+        names: names.clone(),
+        is_binding: true,
+    }));
+    Some(Arc::new(source))
+}
+
+/// What `module` names once the module of `scope` holds `members`.
+fn module_snapshot(scope: &Scope, members: &Arc<ObjectMap>) -> Value {
+    let source = match scope.get("module") {
+        Some(Value::Object(_, source)) => source.clone(),
+        _ => None,
+    };
+    Value::Object(Arc::clone(members), source)
 }
 
 pub(super) fn module_source(type_identity: Option<String>) -> Arc<ObjectSource> {
@@ -4018,6 +4128,7 @@ pub(super) fn module_source(type_identity: Option<String>) -> Arc<ObjectSource> 
         kind: ObjectKind::Object,
         is_parsed_json: false,
         is_module: true,
+        hidden_members: None,
         prototype: None,
     })
 }
