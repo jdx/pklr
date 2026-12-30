@@ -1784,3 +1784,32 @@ fn an_untyped_new_output_value_reads_a_late_bound_body() {
         Ok(serde_json::json!({"made": [2]}))
     );
 }
+
+// A module between keeps the member as it was made, whatever `local`s it has.
+#[test]
+fn a_local_does_not_change_what_an_amended_member_keeps() {
+    use serde_json::json;
+    let base = "open module base\nx: Int = 1\nother = new Dynamic { a = 1 }\nmade = other\n";
+    let first = "open module first\nextends \"base.pkl\"\nmade { when (true) { b = 2 } }\n";
+    for local in ["", "local unused = x\n"] {
+        let second =
+            format!("open module second\nextends \"first.pkl\"\n{local}made {{ c = 3 }}\n");
+        for (own, expected) in [
+            ("", json!({"a": 1, "b": 2, "c": 3})),
+            ("x = 2\n", json!({"a": 1, "b": 2, "c": 3})),
+            ("made { d = 4 }\n", json!({"a": 1, "b": 2, "c": 3, "d": 4})),
+        ] {
+            let main = format!("extends \"second.pkl\"\n{own}");
+            assert_eq!(
+                late_made(&[
+                    ("base.pkl", base),
+                    ("first.pkl", first),
+                    ("second.pkl", &second),
+                    ("main.pkl", &main)
+                ]),
+                expected,
+                "{local}{own}"
+            );
+        }
+    }
+}

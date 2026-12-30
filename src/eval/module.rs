@@ -1789,8 +1789,6 @@ impl Evaluator {
                         && (partial_bodies.contains(&prop.name) || reads_itself(base))
                         && base.value.is_none()
                         && prop.value.is_none()
-                        && prop.type_ann.is_none()
-                        && dynamic.is_empty()
                         && ![&base.body, &prop.body]
                             .into_iter()
                             .flatten()
