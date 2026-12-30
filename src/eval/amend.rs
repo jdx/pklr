@@ -2981,10 +2981,7 @@ pub(super) fn shadow_local_reads(entry: &Entry, shadowed: &[(Name, Value)]) -> E
 /// `body` with each expression and type in it naming `classes`. It stays a
 /// body, so it still amends what the member it belongs to was before.
 pub(super) fn bind_classes_in_body(body: &Body, classes: &[(Name, Value)]) -> Body {
-    let bound = shadow_body(body, classes, true);
-    // A member's type is resolved in the scope of the body, not in that of the
-    // expressions wrapped above.
-    let mut entries: Vec<Entry> = Vec::with_capacity(bound.len() + classes.len());
+    let mut entries: Vec<Entry> = Vec::with_capacity(body.len() + classes.len());
     for (key, class) in classes {
         let Some(name) = crate::parser::alias_class_name(key) else {
             continue;
@@ -3005,12 +3002,82 @@ pub(super) fn bind_classes_in_body(body: &Body, classes: &[(Name, Value)]) -> Bo
         let class = TypeExpr::Named(key.to_string());
         entries.push(Entry::TypeAlias(name.into(), class, None));
     }
-    entries.extend(bound.iter().cloned());
+    // An element can read the members of the body, which hide a class.
+    let mut members = classes.to_vec();
+    members.retain(|(name, _)| !declares_member(body, name));
+    entries.extend(
+        body.iter()
+            .map(|entry| bind_classes_around(entry, classes, &members)),
+    );
     entries.into()
 }
 
-fn is_class(value: &Value) -> bool {
-    matches!(value, Value::Object(_, Some(source)) if source.kind == ObjectKind::Class)
+fn declares_member(body: &[Entry], name: &str) -> bool {
+    body.iter().any(|entry| match entry {
+        Entry::Property(prop) => &*prop.name == name,
+        Entry::ForGenerator(generator) => declares_member(&generator.body, name),
+        Entry::WhenGenerator(generator) => {
+            declares_member(&generator.body, name)
+                || generator
+                    .else_body
+                    .as_ref()
+                    .is_some_and(|body| declares_member(body, name))
+        }
+        _ => false,
+    })
+}
+
+/// `entry` with what is not evaluated in the scope of the body holding it
+/// naming the classes: its key, spread, condition or collection those of
+/// `around`, and an element those of `members`.
+fn bind_classes_around(
+    entry: &Entry,
+    around: &[(Name, Value)],
+    members: &[(Name, Value)],
+) -> Entry {
+    let wrap = |expr: &Expr, classes: &[(Name, Value)]| {
+        Expr::TemplateLocals(
+            LocalBindings(Arc::new(classes.to_vec())),
+            ExprBox::new(expr.clone()),
+        )
+    };
+    let all = |body: &Body, around: &[(Name, Value)], members: &[(Name, Value)]| -> Body {
+        body.iter()
+            .map(|entry| bind_classes_around(entry, around, members))
+            .collect::<Vec<_>>()
+            .into()
+    };
+    match entry {
+        Entry::DynProperty(key, value) => Entry::DynProperty(wrap(key, around), value.clone()),
+        Entry::Spread(expr) => Entry::Spread(wrap(expr, around)),
+        Entry::Elem(expr) => Entry::Elem(wrap(expr, members)),
+        Entry::Predicate(test, value) => Entry::Predicate(wrap(test, members), value.clone()),
+        Entry::ForGenerator(generator) => {
+            let mut generator = generator.clone();
+            generator.collection = wrap(&generator.collection, around);
+            // The loop's own variables hide a class of the same name.
+            let unbound = |classes: &[(Name, Value)]| {
+                let mut classes = classes.to_vec();
+                classes.retain(|(name, _)| {
+                    **name != *generator.val_var && generator.key_var.as_deref() != Some(&**name)
+                });
+                classes
+            };
+            generator.body = all(&generator.body, &unbound(around), &unbound(members));
+            Entry::ForGenerator(generator)
+        }
+        Entry::WhenGenerator(generator) => {
+            let mut generator = generator.clone();
+            generator.condition = wrap(&generator.condition, around);
+            generator.body = all(&generator.body, around, members);
+            generator.else_body = generator
+                .else_body
+                .as_ref()
+                .map(|body| all(body, around, members));
+            Entry::WhenGenerator(generator)
+        }
+        _ => entry.clone(),
+    }
 }
 
 /// [`shadow_local_reads`] of an entry, whose key, spread, condition or
@@ -3069,11 +3136,7 @@ fn shadow_entry_reads(entry: &Entry, shadowed: &[(Name, Value)], nested: bool) -
     let reads = property_reference_names(prop);
     let seen: Vec<(Name, Value)> = shadowed
         .iter()
-        .filter(|(name, value)| {
-            // A class can be named (`new C`) without being read.
-            (is_class(value) || reads.contains(crate::parser::method_name(name)))
-                && *name != prop.name
-        })
+        .filter(|(name, _)| reads.contains(crate::parser::method_name(name)) && *name != prop.name)
         .cloned()
         .collect();
     let type_ann = prop

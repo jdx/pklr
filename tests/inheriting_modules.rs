@@ -2374,3 +2374,38 @@ fn a_local_of_an_amended_body_is_still_checked() {
         "Expected value of type `String`",
     );
 }
+
+#[test]
+fn the_names_a_body_declares_hide_a_class_an_alias_hides() {
+    use serde_json::json;
+    let top = "open module top\nx: Int = 1\nderived = x\n\
+               class C { a: Int = 0; b: Int = 0 }\nmade: Dynamic\n";
+    for (body, made) in [
+        (
+            "C = 7; b = C + 1; a = module.derived",
+            json!({"C": 7, "b": 8, "a": 2, "q": 1}),
+        ),
+        (
+            "[\"n\"] { C = 7; b = C + module.derived }",
+            json!({"n": {"C": 7, "b": 9}, "q": 1}),
+        ),
+        (
+            "for (C in List(1, 2)) { [\"k\\(C)\"] = C + module.derived }",
+            json!({"k1": 3, "k2": 4, "q": 1}),
+        ),
+        // What is evaluated around the body still names the class.
+        (
+            "when (new C { a = module.derived }.a == 2) { [\"w\"] = new C { a = 5 } }",
+            json!({"w": {"a": 5, "b": 0}, "q": 1}),
+        ),
+    ] {
+        let base = format!("open module base\nextends \"top.pkl\"\nmade {{ {body} }}\n");
+        let main = "extends \"base.pkl\"\nclass D { z: Int = 1 }\ntypealias C = D\n\
+                    x = 2\nmade { [\"q\"] = 1 }\n";
+        assert_eq!(
+            late_made(&[("top.pkl", top), ("base.pkl", &base), ("main.pkl", main)]),
+            made,
+            "{base}"
+        );
+    }
+}
