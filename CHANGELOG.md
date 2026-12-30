@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [9.0.0](https://github.com/jdx/pklr/compare/v8.0.0...v9.0.0) - 2026-12-30
+
+### Added
+
+- *(eval)* [**breaking**] add filterIsInstance and toTyped, and complete pkl:reflect mirrors ([#613](https://github.com/jdx/pklr/pull/613))
+- *(error)* [**breaking**] report where evaluation errors were raised ([#610](https://github.com/jdx/pklr/pull/610))
+
+### Fixed
+
+- *(eval)* [**breaking**] keep an amended module value a module, and hide its hidden members ([#614](https://github.com/jdx/pklr/pull/614))
+- *(eval)* accept `new { }` for a property typed with an alias of an imported class ([#591](https://github.com/jdx/pklr/pull/591))
+
+### Other
+
+- [**breaking**] migrate from miette to jdx-err ([#605](https://github.com/jdx/pklr/pull/605))
+
 ## [8.0.0](https://github.com/jdx/pklr/compare/v7.1.0...v8.0.0) - 2026-12-23
 
 ### Added
