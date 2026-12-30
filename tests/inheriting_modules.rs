@@ -2191,3 +2191,32 @@ fn an_amended_member_of_a_local_class_keeps_its_defaults() {
         }
     }
 }
+
+#[test]
+fn an_amendment_of_an_inherited_null_through_super_makes_what_its_body_does() {
+    use serde_json::json;
+    let class = "class C { a: Int = 1; b: Int = 0 }\n";
+    let own = "made = (super.made) { b = 3 }\n";
+    for kind in ["extends", "amends"] {
+        let main = format!("{kind} \"base.pkl\"\n{own}");
+        let base = format!("{LATE}made: Dynamic? = null\n");
+        assert_eq!(
+            late_made(&[("base.pkl", &base), ("main.pkl", &main)]),
+            json!({"b": 3}),
+            "{kind}"
+        );
+        // It is a `Dynamic`, not a `C`.
+        let base = format!("{LATE}{class}made: C? = null\n");
+        fails_with(
+            &[("base.pkl", &base), ("main.pkl", &main)],
+            "but got type `Dynamic`",
+        );
+    }
+    // Without a value there is no such null: it amends the type's default.
+    let base = format!("{LATE}{class}made: C?\n");
+    let main = format!("amends \"base.pkl\"\n{own}");
+    assert_eq!(
+        late_made(&[("base.pkl", &base), ("main.pkl", &main)]),
+        json!({"a": 1, "b": 3})
+    );
+}

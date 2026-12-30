@@ -5223,7 +5223,11 @@ fn amend_super_nulls(
         if let Entry::Property(prop) = entry
             && matches!(base_members.get(&*prop.name), Some(Value::Null))
             && let Some(amended) = super_amendment(prop)
-            && inherited.iter().any(|base| base.name == prop.name)
+            // Without a value the body amends the default of the declared
+            // type, which only an amending module's body takes on.
+            && inherited.iter().any(|base| {
+                base.name == prop.name && (module.amends.is_some() || base.value.is_some())
+            })
         {
             body.get_or_insert_with(|| (*module.body).clone())[index] =
                 Entry::Property(Arc::new(amended));
