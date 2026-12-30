@@ -697,9 +697,16 @@ impl Evaluator {
         let default_renderer = renderer.clone();
         let mut output_value_is_explicit = false;
         if let Value::Object(map, _) = &mut output {
-            let map = Arc::make_mut(map);
-            map.insert("value".into(), default_value.clone());
-            map.insert("renderer".into(), renderer);
+            Arc::make_mut(map).insert("renderer".into(), renderer);
+        }
+        // `value = new { ... }` makes a `Dynamic`, as the class has no `value`
+        // for it to amend: the module is the value of this output only.
+        let prototype = output.clone();
+        if let Value::Object(map, source) = &mut output {
+            Arc::make_mut(map).insert("value".into(), default_value.clone());
+            if let Some(source) = source {
+                Arc::make_mut(source).prototype = Some(prototype);
+            }
         }
         if props.is_empty() {
             output = self.eval_value_amendment(output, &Default::default(), scope, depth)?;
