@@ -2331,3 +2331,46 @@ fn a_body_keeps_the_classes_an_alias_hides_and_what_it_amends() {
         );
     }
 }
+
+#[test]
+fn the_types_in_a_body_keep_the_classes_an_alias_hides() {
+    use serde_json::json;
+    let new_c = "new C { a = module.derived }";
+    for body in [
+        format!("local c: C = {new_c}; d = c.a"),
+        format!("local f = (c: C) -> c.a; d = f.apply({new_c})"),
+        format!("local function g(c: C): C = c; d = g({new_c}).a"),
+    ] {
+        let base = format!("open module base\nextends \"top.pkl\"\nmade {{ {body} }}\n");
+        for hidden in ["", "class D { z: Int = 1 }\ntypealias C = D\n"] {
+            let mid = format!("open module mid\nextends \"base.pkl\"\n{hidden}");
+            for main in ["", "class E { y: Int = 1 }\ntypealias C = E\n"] {
+                let main = format!("extends \"mid.pkl\"\n{main}x = 2\nmade {{ [\"q\"] = 1 }}\n");
+                assert_eq!(
+                    late_made(&[
+                        (
+                            "top.pkl",
+                            "open module top\nx: Int = 1\nderived = x\n\
+                             class C { a: Int = 0; b: Int = 0 }\nmade: Dynamic\n",
+                        ),
+                        ("base.pkl", &base),
+                        ("mid.pkl", &mid),
+                        ("main.pkl", &main),
+                    ]),
+                    json!({"d": 2, "q": 1}),
+                    "{base}{mid}{main}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_local_of_an_amended_body_is_still_checked() {
+    let base = format!("{LATE}made {{ local c: String = module.derived; d = c }}\n");
+    let main = "extends \"base.pkl\"\nx = 2\nmade { [\"q\"] = 1 }\n";
+    fails_with(
+        &[("base.pkl", &base), ("main.pkl", main)],
+        "Expected value of type `String`",
+    );
+}

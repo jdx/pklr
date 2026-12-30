@@ -697,11 +697,15 @@ impl Evaluator {
                 let Some(type_ann) = &prop.type_ann else {
                     continue;
                 };
+                // A `local` can't be amended, and was checked as it was made.
+                if has_modifier(&prop.modifiers, Modifier::Local) {
+                    continue;
+                }
                 if prop.value.is_none()
                     && prop.body.is_none()
                     && !assigned_property_names.contains(prop.name.as_ref())
                     && !map.contains_key(prop.name.as_ref())
-                    && ![Modifier::Hidden, Modifier::Local, Modifier::Abstract]
+                    && ![Modifier::Hidden, Modifier::Abstract]
                         .into_iter()
                         .any(|m| has_modifier(&prop.modifiers, m))
                     && type_lacks_default(type_ann, &eval_scope)
@@ -2974,10 +2978,35 @@ pub(super) fn shadow_local_reads(entry: &Entry, shadowed: &[(Name, Value)]) -> E
     shadow_entry_reads(entry, shadowed, false)
 }
 
-/// `body` with each expression in it naming `classes`. It stays a body, so it
-/// still amends what the member it belongs to was before.
+/// `body` with each expression and type in it naming `classes`. It stays a
+/// body, so it still amends what the member it belongs to was before.
 pub(super) fn bind_classes_in_body(body: &Body, classes: &[(Name, Value)]) -> Body {
-    shadow_body(body, classes, true)
+    let bound = shadow_body(body, classes, true);
+    // A member's type is resolved in the scope of the body, not in that of the
+    // expressions wrapped above.
+    let mut entries: Vec<Entry> = Vec::with_capacity(bound.len() + classes.len());
+    for (key, class) in classes {
+        let Some(name) = crate::parser::alias_class_name(key) else {
+            continue;
+        };
+        let bindings = LocalBindings(Arc::new(vec![(key.clone(), class.clone())]));
+        let read = Expr::Ident(key.to_string().into());
+        entries.push(Entry::Property(Arc::new(Property {
+            annotations: Vec::new(),
+            doc: None,
+            modifiers: vec![Modifier::Local],
+            name: key.clone(),
+            type_ann: None,
+            value: Some(Expr::TemplateLocals(bindings, ExprBox::new(read))),
+            body: None,
+            is_method: false,
+            at: Default::default(),
+        })));
+        let class = TypeExpr::Named(key.to_string());
+        entries.push(Entry::TypeAlias(name.into(), class, None));
+    }
+    entries.extend(bound.iter().cloned());
+    entries.into()
 }
 
 fn is_class(value: &Value) -> bool {
