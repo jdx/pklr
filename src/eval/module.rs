@@ -1325,9 +1325,15 @@ impl Evaluator {
             .filter_map(|prop| {
                 let inherited = late_inherited_properties.iter().rfind(|inherited| {
                     inherited.name == prop.name
-                        && !partial_bodies.contains(&inherited.name)
-                        && (inherited.value.is_some()
-                            || inherited.body.is_some() && !reads_itself(inherited))
+                        && match partial_bodies.get(&inherited.name) {
+                            // A value amends nothing made further up, or the
+                            // member is more than what it makes.
+                            Some(amends_a_value) => inherited.value.is_some() && !amends_a_value,
+                            None => {
+                                inherited.value.is_some()
+                                    || inherited.body.is_some() && !reads_itself(inherited)
+                            }
+                        }
                 })?;
                 let composed = compose_amended_object(inherited, prop, None, &[], &scope);
                 composed.value.is_some().then_some(composed)
@@ -1785,7 +1791,7 @@ impl Evaluator {
                 // lost is composed all the same.
                 Some(base)
                     if !inherited
-                        && (partial_bodies.contains(&prop.name) || reads_itself(base))
+                        && (partial_bodies.contains_key(&prop.name) || reads_itself(base))
                         && base.value.is_none()
                         && prop.value.is_none()
                         && ![&base.body, &prop.body]
@@ -2372,7 +2378,8 @@ impl Evaluator {
     /// here: it amends what a module further up gave the member, or the
     /// member's declared type names something else, or nothing, in this module.
     /// So does one with a declared type that reads the member itself.
-    /// Only the value the base module made has all of it.
+    /// Only the value the base module made has all of it. Each comes with
+    /// whether it amends a value made further up.
     #[inline(never)]
     fn partial_inherited_bodies(
         &mut self,
@@ -2380,8 +2387,8 @@ impl Evaluator {
         path: &Path,
         inherited: &[Arc<Property>],
         scope: &Scope,
-    ) -> Result<HashSet<Name>> {
-        let mut partial = HashSet::default();
+    ) -> Result<HashMap<Name, bool>> {
+        let mut partial = HashMap::default();
         let is_amended = |name: &Name| {
             module.body.iter().any(|entry| {
                 matches!(entry, Entry::Property(own)
@@ -2426,7 +2433,7 @@ impl Evaluator {
             // Only an untyped body can read what it made before while it is
             // made anew.
             if made_by > 1 || foreign_type || prop.type_ann.is_some() && reads_itself(prop) {
-                partial.insert(prop.name.clone());
+                partial.insert(prop.name.clone(), made_by > 1);
             }
         }
         Ok(partial)
@@ -2448,7 +2455,7 @@ impl Evaluator {
         out: &mut ObjectMap,
         late_inherited_properties: &[Arc<Property>],
         late_child_properties: &[&Property],
-        partial_bodies: &HashSet<Name>,
+        partial_bodies: &HashMap<Name, bool>,
         child_property_names: &HashSet<&str>,
         super_bound: bool,
         requested_eval_fields: &Option<HashSet<Name>>,
@@ -2573,7 +2580,7 @@ impl Evaluator {
                 };
                 if let Some(body) = amendment_body
                     && (entries_add_elements(body)
-                        || entries_vary(body) && !partial_bodies.contains(&prop.name))
+                        || entries_vary(body) && !partial_bodies.contains_key(&prop.name))
                     && scope.vars.contains_key(prop.name.as_ref())
                 {
                     let reads = property_reference_names(prop);
@@ -2653,9 +2660,19 @@ impl Evaluator {
                 // A body amends the base's member, or its declared type's
                 // default when there is none, not what an earlier pass made of
                 // it, which already holds what that pass added.
-                let base_scope = (prop.value.is_none() && prop.body.is_some())
-                    .then(|| self.base_amendment_scope(prop, scope, depth))
-                    .flatten();
+                let base_scope = match &prop.value {
+                    None => self.base_amendment_scope(prop, scope, depth),
+                    // Composed of all the bodies that make the member.
+                    Some(value)
+                        if super::entries::starts_with_overlay_body(value)
+                            && scope.vars.contains_key(prop.name.as_ref()) =>
+                    {
+                        let mut fresh = scope.clone();
+                        Arc::make_mut(&mut fresh.vars).shift_remove(prop.name.as_ref());
+                        Some(fresh)
+                    }
+                    Some(_) => None,
+                };
                 let eval_scope = base_scope.as_ref().unwrap_or(scope);
                 // What it reads through `super` is the base's member as this
                 // module's members late bind it.

@@ -1864,3 +1864,17 @@ fn an_amended_member_reads_the_locals_of_the_module_that_amends_it() {
         }
     }
 }
+
+// A type that names no one class gives the member no default, so the nearest
+// body is all of it.
+#[test]
+fn an_amended_member_of_a_nullable_union_drops_what_is_no_longer_made() {
+    let base = "open module base\nx: Int = 1\nmade: (Dynamic|Int)?\n";
+    let first = "open module first\nextends \"base.pkl\"\nlocal used = x\n\
+                 made { when (used == 1) { stale = 1 } }\n";
+    let main = "extends \"first.pkl\"\nx = 2\nmade { c = 5 }\n";
+    assert_eq!(
+        late_made(&[("base.pkl", base), ("first.pkl", first), ("main.pkl", main)]),
+        serde_json::json!({"c": 5})
+    );
+}

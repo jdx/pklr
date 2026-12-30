@@ -3754,7 +3754,7 @@ fn restore_this_order(cx: &BodyContext, st: &mut BodyState, before: &BodyState) 
 
 /// The failed members of the receiver of a generator body written in `scope`:
 /// those already kept, and those still waiting for a retry.
-fn starts_with_overlay_body(expr: &Expr) -> bool {
+pub(super) fn starts_with_overlay_body(expr: &Expr) -> bool {
     match expr {
         Expr::Binop(BinOp::Add, left, right) => {
             peel_overlay_body(right).is_some() && starts_with_overlay_body(left)
