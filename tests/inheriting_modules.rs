@@ -1676,6 +1676,17 @@ fn an_amended_member_keeps_its_class_when_a_nearer_module_redeclares_the_type() 
             "{own}"
         );
     }
+    // The default alternative of a union names the class as well.
+    let union = base.replace("made: T", "made: *K | Int");
+    let main = "extends \"first.pkl\"\nclass K { q: Int = 1 }\nmade { b = 3 }\n";
+    assert_eq!(
+        late_made(&[
+            ("base.pkl", &union),
+            ("first.pkl", first),
+            ("main.pkl", main)
+        ]),
+        json!({"a": 2, "b": 3})
+    );
     let second =
         "open module second\nextends \"first.pkl\"\nlocal typealias T = Int\nmade { b = 3 }\n";
     let main = "extends \"second.pkl\"\nx = 2\n";

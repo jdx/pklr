@@ -4832,7 +4832,7 @@ fn redeclares_a_reached_type(
     nearer: &[(Arc<Module>, PathBuf)],
     declaring: &[(Arc<Module>, PathBuf)],
 ) -> bool {
-    let mut names = super::analysis::type_reference_names(ty);
+    let mut names = super::analysis::type_reference_names(&without_default_marks(ty));
     loop {
         let before = names.len();
         for (base, _) in declaring {
@@ -4840,7 +4840,9 @@ fn redeclares_a_reached_type(
                 if let Entry::TypeAlias(name, target, ..) = entry
                     && names.contains(name.as_str())
                 {
-                    names.extend(super::analysis::type_reference_names(target));
+                    names.extend(super::analysis::type_reference_names(
+                        &without_default_marks(target),
+                    ));
                 }
             }
         }
