@@ -1615,6 +1615,10 @@ fn a_late_bound_body_can_read_its_own_member() {
             json!({"a": [2], "b": 2}),
         ),
         ("module.derived; made[0]", json!([2, 2])),
+        (
+            "a = module.derived; b = made.a; when (module.derived == 1) { stale = 1 }",
+            json!({"a": 2, "b": 2}),
+        ),
         // The body has a member of that name, which it reads instead.
         (
             "made = 1; when (module.derived == 1) { stale = made }",
