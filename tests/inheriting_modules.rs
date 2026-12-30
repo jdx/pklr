@@ -1371,3 +1371,88 @@ fn a_typed_new_in_a_mapping_computes_its_class_defaults_from_its_own_members() {
         );
     }
 }
+
+// The module is the default `output.value`, but not a parent that an untyped
+// `new` amends.
+#[test]
+fn an_untyped_new_output_value_is_a_dynamic() {
+    let plain = |value: &str| eval(&[("main.pkl", &format!("x = 1\noutput {{ {value} }}\n"))]);
+    for (value, expected) in [
+        ("value = new { made = 2 }", serde_json::json!({"made": 2})),
+        ("value = new {}", serde_json::json!({})),
+        ("value = new { 1; x }", serde_json::json!([1, 1])),
+        (
+            "value = new { x = 2; y = x; z = module.x }",
+            serde_json::json!({"x": 2, "y": 2, "z": 1}),
+        ),
+        (
+            "value = if (x == 1) new { made = 2 } else new { made = 3 }",
+            serde_json::json!({"made": 2}),
+        ),
+        (
+            "value = let (q = 3) new { made = q }",
+            serde_json::json!({"made": 3}),
+        ),
+        (
+            "value = new { a = 1 }; renderer { converters { [Int] = (i) -> i + 10 } }",
+            serde_json::json!({"a": 11}),
+        ),
+        // Amending the default still amends the module.
+        ("value { x = 2 }", serde_json::json!({"x": 2})),
+        (
+            "value = (super.value) { x = 4 }",
+            serde_json::json!({"x": 4}),
+        ),
+    ] {
+        assert_eq!(plain(value), Ok(expected), "{value}");
+    }
+}
+
+#[test]
+fn an_untyped_new_output_value_does_not_hold_the_members_of_an_inherited_module() {
+    let base = "open module base\nx: Int = 1\nderived = x\n";
+    for header in ["amends", "extends"] {
+        for (value, expected) in [
+            (
+                "new { made = module.derived }",
+                serde_json::json!({"made": 2}),
+            ),
+            (
+                "new { x = 7; made = module.x }",
+                serde_json::json!({"x": 7, "made": 2}),
+            ),
+        ] {
+            let main = format!("{header} \"base.pkl\"\nx = 2\noutput {{ value = {value} }}\n");
+            assert_eq!(
+                eval(&[("base.pkl", base), ("main.pkl", &main)]),
+                Ok(expected),
+                "{main}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_inherited_untyped_new_output_value_is_amended_or_replaced() {
+    let base = "open module base\nx: Int = 1\noutput { value = new { made = x; late = made } }\n";
+    for header in ["amends", "extends"] {
+        for (output, expected) in [
+            ("", serde_json::json!({"made": 5, "late": 5})),
+            (
+                "output { value { made = 9; extra = 1 } }",
+                serde_json::json!({"made": 9, "late": 9, "extra": 1}),
+            ),
+            (
+                "output { value = new { extra = 1 } }",
+                serde_json::json!({"extra": 1}),
+            ),
+        ] {
+            let main = format!("{header} \"base.pkl\"\nx = 5\n{output}\n");
+            assert_eq!(
+                eval(&[("base.pkl", base), ("main.pkl", &main)]),
+                Ok(expected),
+                "{main}"
+            );
+        }
+    }
+}
