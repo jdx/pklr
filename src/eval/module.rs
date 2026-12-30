@@ -1323,6 +1323,14 @@ impl Evaluator {
             .collect::<HashSet<_>>();
         let partial_bodies =
             self.partial_inherited_bodies(module, path, &late_inherited_properties, &scope)?;
+        let shadowed_classes = self.shadowed_base_classes(module, path);
+        if !shadowed_classes.is_empty() {
+            for prop in &mut late_inherited_properties {
+                if !partial_bodies.contains_key(&prop.name) && !reads_itself(prop) {
+                    bind_base_classes(prop, &shadowed_classes);
+                }
+            }
+        }
         let super_values = match scope.get("super") {
             Some(Value::Object(members, _)) => Some(Arc::clone(members)),
             _ => None,
@@ -2901,13 +2909,9 @@ impl Evaluator {
                         }
                         _ => None,
                     });
+                let eval_scope = super_scope.as_ref().unwrap_or(eval_scope);
                 match self
-                    .eval_property_with(
-                        prop,
-                        super_scope.as_ref().unwrap_or(eval_scope),
-                        depth,
-                        true,
-                    )
+                    .eval_property_with(prop, eval_scope, depth, true)
                     .and_then(|value| {
                         if synthesized_inherited_types.contains(prop.name.as_ref())
                             && let (Some(value), Some(ty)) = (&value, &prop.type_ann)
@@ -5115,6 +5119,48 @@ fn with_base_classes(scope: &Scope, classes: &[(String, Value)]) -> Scope {
         scope.set_type_alias(name.as_str(), crate::parser::TypeExpr::Named(unshadowed));
     }
     scope
+}
+
+/// Keep `classes`, which the inherited `prop` names, with its expression: this
+/// module and those further down can evaluate it where the names stand for
+/// something else.
+#[cold]
+fn bind_base_classes(prop: &mut Arc<Property>, classes: &[(String, Value)]) {
+    fn bind(expr: &Expr, bindings: &LocalBindings) -> Expr {
+        match expr {
+            // Each body that makes the member stays a layer of its own.
+            Expr::Binop(BinOp::Add, left, right)
+                if super::entries::overlay_bodies(expr).is_some() =>
+            {
+                Expr::Binop(
+                    BinOp::Add,
+                    ExprBox::new(bind(left, bindings)),
+                    ExprBox::new(bind(right, bindings)),
+                )
+            }
+            _ => Expr::TemplateLocals(bindings.clone(), ExprBox::new(expr.clone())),
+        }
+    }
+    let bindings = classes
+        .iter()
+        .flat_map(|(name, class)| {
+            [
+                (nm(name), class.clone()),
+                (nm(alias_class_key(name)), class.clone()),
+            ]
+        })
+        .collect();
+    let bindings = LocalBindings(Arc::new(bindings));
+    let value = match (&prop.value, &prop.body, &prop.type_ann) {
+        (Some(value), ..) => bind(value, &bindings),
+        (None, Some(body), None) => bind(&Expr::New(None, body.clone(), Vec::new()), &bindings),
+        _ => return,
+    };
+    *prop = Arc::new(Property {
+        value: Some(value),
+        body: None,
+        ..(**prop).clone()
+    });
 }
 
 /// Whether the inherited property `name` reads, directly or through other

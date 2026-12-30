@@ -2243,3 +2243,51 @@ fn a_fixed_member_stays_fixed_when_its_override_fails_until_all_is_bound() {
         );
     }
 }
+
+#[test]
+fn an_amended_member_keeps_the_classes_an_alias_hides() {
+    use serde_json::json;
+    let base = |made: &str| format!("{LATE}class C {{ a: Int = 0; b: Int = 0 }}\n{made}\n");
+    let hidden = "class D { z: Int = 1 }\ntypealias C = D\n";
+    let early = "if (module.derived == 1) throw(\"early\") else 4";
+    let untyped = base("made = new C { a = derived }");
+    let nested = base("made { c = new C { a = module.derived } }");
+    for (base, body, made) in [
+        (&untyped, "b = 3".to_string(), json!({"a": 2, "b": 3})),
+        (&untyped, format!("b = {early}"), json!({"a": 2, "b": 4})),
+        // What this module writes names its own alias.
+        (
+            &untyped,
+            "b = new C { z = module.derived }.z".to_string(),
+            json!({"a": 2, "b": 2}),
+        ),
+        (
+            &nested,
+            format!("q = {early}"),
+            json!({"c": {"a": 2, "b": 0}, "q": 4}),
+        ),
+    ] {
+        let main = format!("extends \"base.pkl\"\n{hidden}x = 2\nmade {{ {body} }}\n");
+        assert_eq!(
+            late_made(&[("base.pkl", base), ("main.pkl", &main)]),
+            made,
+            "{base}{main}"
+        );
+        // The alias of a module in between hides it as well.
+        if !body.contains("throw") {
+            let mid = format!("open module mid\nextends \"base.pkl\"\n{hidden}made {{ {body} }}\n");
+            let main = "extends \"mid.pkl\"\nx = 2\n";
+            assert_eq!(
+                late_made(&[("base.pkl", base), ("mid.pkl", &mid), ("main.pkl", main)]),
+                made,
+                "{base}{mid}{main}"
+            );
+        }
+    }
+    let mid = format!("open module mid\nextends \"base.pkl\"\n{hidden}");
+    let main = "extends \"mid.pkl\"\nx = 2\nmade { q = 1 }\n";
+    assert_eq!(
+        late_made(&[("base.pkl", &nested), ("mid.pkl", &mid), ("main.pkl", main)]),
+        json!({"c": {"a": 2, "b": 0}, "q": 1})
+    );
+}
