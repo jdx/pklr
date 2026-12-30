@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [9.0.1](https://github.com/jdx/pklr/compare/v9.0.0...v9.0.1) - 2026-12-30
+
+### Fixed
+
+- *(eval)* apply overrides to what an amended member inherits ([#618](https://github.com/jdx/pklr/pull/618))
+- *(eval)* stop repeating elements of an object body that reads an overridden member ([#615](https://github.com/jdx/pklr/pull/615))
+- *(eval)* render an untyped `new` assigned to `output.value` ([#616](https://github.com/jdx/pklr/pull/616))
+
 ## [9.0.0](https://github.com/jdx/pklr/compare/v8.0.0...v9.0.0) - 2026-12-30
 
 ### Added
