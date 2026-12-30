@@ -27,12 +27,14 @@ jobs:
           persist-credentials: false
       # Restores target/ and the registry from the last push to main, and saves
       # only on pushes to main. Each job has its own cache-generation because
-      # the generated key does not name the job. test-v2 leaves behind the
-      # test-v1 entry, which grew to 7 GB before the action dropped unused
-      # build units and took longer to restore and save than the job has.
+      # the generated key does not name the job. Here it also names the
+      # dependency files, so a change to them builds from scratch rather than
+      # on top of the entry it replaces. Nothing removes old build units from an
+      # entry when the build calls cargo and not mbx, and each change to those
+      # files left another 1 GB, until saving took longer than the job has.
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
-          cache-generation: test-v2
+          cache-generation: test-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
       - run: cargo test
       - run: cargo test --all-features
       - run: cargo test --no-default-features --features native-io
