@@ -2291,3 +2291,43 @@ fn an_amended_member_keeps_the_classes_an_alias_hides() {
         json!({"c": {"a": 2, "b": 0}, "q": 1})
     );
 }
+
+#[test]
+fn a_body_keeps_the_classes_an_alias_hides_and_what_it_amends() {
+    use serde_json::json;
+    let class = "class C { a: Int = 0; b: Int = 0 }\n";
+    let hidden = "class D { z: Int = 1 }\ntypealias C = D\n";
+    let hidden_again = "class E { y: Int = 1 }\ntypealias C = E\n";
+    let main = |own: &str| format!("extends \"mid.pkl\"\n{hidden_again}x = 2\n{own}\n");
+    for (top, own, made) in [
+        // The type comes from a module further up.
+        ("made: Dynamic", "", json!({"c": {"a": 2, "b": 0}, "m": 1})),
+        (
+            "made: Mapping",
+            "made { [\"q\"] = 1 }",
+            json!({"c": {"a": 2, "b": 0}, "m": 1, "q": 1}),
+        ),
+        // The body amends a value made further up.
+        (
+            "made = new Dynamic { t = derived }",
+            "made { [\"q\"] = 1 }",
+            json!({"t": 2, "c": {"a": 2, "b": 0}, "m": 1, "q": 1}),
+        ),
+    ] {
+        let top = format!("open module top\nx: Int = 1\nderived = x\n{class}{top}\n");
+        let base = "open module base\nextends \"top.pkl\"\n\
+                    made { [\"c\"] = new C { a = module.derived } }\n";
+        let mid =
+            format!("open module mid\nextends \"base.pkl\"\n{hidden}made {{ [\"m\"] = 1 }}\n");
+        assert_eq!(
+            late_made(&[
+                ("top.pkl", &top),
+                ("base.pkl", base),
+                ("mid.pkl", &mid),
+                ("main.pkl", &main(own)),
+            ]),
+            made,
+            "{top}{own}"
+        );
+    }
+}

@@ -2974,6 +2974,16 @@ pub(super) fn shadow_local_reads(entry: &Entry, shadowed: &[(Name, Value)]) -> E
     shadow_entry_reads(entry, shadowed, false)
 }
 
+/// `body` with each expression in it naming `classes`. It stays a body, so it
+/// still amends what the member it belongs to was before.
+pub(super) fn bind_classes_in_body(body: &Body, classes: &[(Name, Value)]) -> Body {
+    shadow_body(body, classes, true)
+}
+
+fn is_class(value: &Value) -> bool {
+    matches!(value, Value::Object(_, Some(source)) if source.kind == ObjectKind::Class)
+}
+
 /// [`shadow_local_reads`] of an entry, whose key, spread, condition or
 /// collection reads the locals too when the body holding it is `nested` in the
 /// base's: those of the base's own body read the scope around it.
@@ -3030,7 +3040,11 @@ fn shadow_entry_reads(entry: &Entry, shadowed: &[(Name, Value)], nested: bool) -
     let reads = property_reference_names(prop);
     let seen: Vec<(Name, Value)> = shadowed
         .iter()
-        .filter(|(name, _)| reads.contains(crate::parser::method_name(name)) && *name != prop.name)
+        .filter(|(name, value)| {
+            // A class can be named (`new C`) without being read.
+            (is_class(value) || reads.contains(crate::parser::method_name(name)))
+                && *name != prop.name
+        })
         .cloned()
         .collect();
     let type_ann = prop

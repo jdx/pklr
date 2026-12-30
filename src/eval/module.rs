@@ -1326,9 +1326,8 @@ impl Evaluator {
         let shadowed_classes = self.shadowed_base_classes(module, path);
         if !shadowed_classes.is_empty() {
             for prop in &mut late_inherited_properties {
-                if !partial_bodies.contains_key(&prop.name) && !reads_itself(prop) {
-                    bind_base_classes(prop, &shadowed_classes);
-                }
+                let whole = !partial_bodies.contains_key(&prop.name) && !reads_itself(prop);
+                bind_base_classes(prop, &shadowed_classes, whole);
             }
         }
         let super_values = match scope.get("super") {
@@ -5123,9 +5122,9 @@ fn with_base_classes(scope: &Scope, classes: &[(String, Value)]) -> Scope {
 
 /// Keep `classes`, which the inherited `prop` names, with its expression: this
 /// module and those further down can evaluate it where the names stand for
-/// something else.
+/// something else. A body becomes a value if it is the `whole` member.
 #[cold]
-fn bind_base_classes(prop: &mut Arc<Property>, classes: &[(String, Value)]) {
+fn bind_base_classes(prop: &mut Arc<Property>, classes: &[(String, Value)], whole: bool) {
     fn bind(expr: &Expr, bindings: &LocalBindings) -> Expr {
         match expr {
             // Each body that makes the member stays a layer of its own.
@@ -5141,7 +5140,7 @@ fn bind_base_classes(prop: &mut Arc<Property>, classes: &[(String, Value)]) {
             _ => Expr::TemplateLocals(bindings.clone(), ExprBox::new(expr.clone())),
         }
     }
-    let bindings = classes
+    let bindings: Vec<(Name, Value)> = classes
         .iter()
         .flat_map(|(name, class)| {
             [
@@ -5153,7 +5152,17 @@ fn bind_base_classes(prop: &mut Arc<Property>, classes: &[(String, Value)]) {
     let bindings = LocalBindings(Arc::new(bindings));
     let value = match (&prop.value, &prop.body, &prop.type_ann) {
         (Some(value), ..) => bind(value, &bindings),
-        (None, Some(body), None) => bind(&Expr::New(None, body.clone(), Vec::new()), &bindings),
+        (None, Some(body), None) if whole => {
+            bind(&Expr::New(None, body.clone(), Vec::new()), &bindings)
+        }
+        (None, Some(body), _) => {
+            let body = super::amend::bind_classes_in_body(body, &bindings.0);
+            *prop = Arc::new(Property {
+                body: Some(body),
+                ..(**prop).clone()
+            });
+            return;
+        }
         _ => return,
     };
     *prop = Arc::new(Property {
