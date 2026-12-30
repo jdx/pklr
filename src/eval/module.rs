@@ -2609,13 +2609,6 @@ impl Evaluator {
         scope: &Scope,
         depth: usize,
     ) -> Result<Option<EvalError>> {
-        if let Some(message) = inherited
-            .iter()
-            .filter(|base| base.name == prop.name)
-            .find_map(|base| immutable_member_error(prop, base))
-        {
-            return Ok(Some(message));
-        }
         let mut fresh = scope.clone();
         Arc::make_mut(&mut fresh.vars).shift_remove(prop.name.as_ref());
         if rebuilt
@@ -3348,6 +3341,15 @@ impl Evaluator {
                                 None
                             }
                             Err(Error::Eval(message)) => {
+                                // A late-binding pass can still give it a value,
+                                // which a `fixed` member must not get.
+                                if let Some(message) = late_inherited_properties
+                                    .iter()
+                                    .filter(|inherited| inherited.name == prop.name)
+                                    .find_map(|inherited| immutable_member_error(prop, inherited))
+                                {
+                                    return Err(Error::eval(message));
+                                }
                                 scope.declare_poisoned(prop.name.clone(), message.clone());
                                 if !has_modifier(&prop.modifiers, Modifier::Local) {
                                     scope.record_this_failure(&prop.name, &message);

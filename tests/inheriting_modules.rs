@@ -2220,3 +2220,26 @@ fn an_amendment_of_an_inherited_null_through_super_makes_what_its_body_does() {
         json!({"a": 1, "b": 3})
     );
 }
+
+#[test]
+fn a_fixed_member_stays_fixed_when_its_override_fails_until_all_is_bound() {
+    let early = "if (module.derived == 1) throw(\"early\") else";
+    for (base, own) in [
+        (
+            "class C { b: Int = 0 }\nfixed made: C",
+            format!("made {{ when ({early} true) {{}}; b = 4 }}"),
+        ),
+        (
+            "fixed made { a = 1 }",
+            format!("made = (super.made) {{ b = {early} 4 }}"),
+        ),
+        ("fixed made: Int = 3", format!("made = {early} 4")),
+    ] {
+        let base = format!("{LATE}{base}\n");
+        let main = format!("extends \"base.pkl\"\nx = 2\n{own}\n");
+        fails_with(
+            &[("base.pkl", &base), ("main.pkl", &main)],
+            "fixed property `made`",
+        );
+    }
+}
