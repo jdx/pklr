@@ -2397,13 +2397,17 @@ impl Evaluator {
         };
         let mut bases = None;
         for prop in inherited {
-            let body = match &prop.value {
-                None => prop.body.as_ref(),
-                Some(value) => peel_overlay_body(value).map(|(body, _)| body),
+            let bodies = match &prop.value {
+                None => prop.body.as_ref().map(|body| vec![body]),
+                Some(value) => super::entries::overlay_bodies(value),
             };
-            if !body.is_some_and(|body| entries_vary(body) || is_amended(&prop.name)) {
+            let Some(bodies) = bodies.filter(|bodies| {
+                bodies.len() > 1
+                    || bodies.iter().any(|body| entries_vary(body))
+                    || is_amended(&prop.name)
+            }) else {
                 continue;
-            }
+            };
             if bases.is_none() {
                 bases = Some(self.base_modules(module, path)?);
             }
@@ -2432,8 +2436,9 @@ impl Evaluator {
             });
             // Only an untyped body can read what it made before while it is
             // made anew.
-            if made_by > 1 || foreign_type || prop.type_ann.is_some() && reads_itself(prop) {
-                partial.insert(prop.name.clone(), made_by > 1);
+            let amends_a_value = made_by > bodies.len();
+            if amends_a_value || foreign_type || prop.type_ann.is_some() && reads_itself(prop) {
+                partial.insert(prop.name.clone(), amends_a_value);
             }
         }
         Ok(partial)
@@ -2570,6 +2575,17 @@ impl Evaluator {
                 // defines, directly or through an inherited one, can change
                 // what the body makes.
                 let mut fresh_scope = None;
+                // Composed of all the bodies that make the member, which is
+                // then made anew. They still read what the last pass made.
+                if !partial_bodies.contains_key(&prop.name)
+                    && prop
+                        .value
+                        .as_ref()
+                        .and_then(super::entries::overlay_bodies)
+                        .is_some_and(|bodies| bodies.len() > 1)
+                {
+                    fresh_scope = Some(scope.child());
+                }
                 let amendment_body = if prop.value.is_none() {
                     prop.body.as_ref()
                 } else {
@@ -2664,7 +2680,7 @@ impl Evaluator {
                     None => self.base_amendment_scope(prop, scope, depth),
                     // Composed of all the bodies that make the member.
                     Some(value)
-                        if super::entries::starts_with_overlay_body(value)
+                        if super::entries::overlay_bodies(value).is_some()
                             && scope.vars.contains_key(prop.name.as_ref()) =>
                     {
                         // They still read what the last pass made of it.

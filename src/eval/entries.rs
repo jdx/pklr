@@ -3752,17 +3752,26 @@ fn restore_this_order(cx: &BodyContext, st: &mut BodyState, before: &BodyState) 
     }
 }
 
-/// The failed members of the receiver of a generator body written in `scope`:
-/// those already kept, and those still waiting for a retry.
-pub(super) fn starts_with_overlay_body(expr: &Expr) -> bool {
+fn starts_with_overlay_body(expr: &Expr) -> bool {
+    overlay_bodies(expr).is_some()
+}
+
+/// The bodies of a value composed of nothing else, in order. The first amends
+/// what the member holds where the value is evaluated.
+pub(super) fn overlay_bodies(expr: &Expr) -> Option<Vec<&Body>> {
     match expr {
         Expr::Binop(BinOp::Add, left, right) => {
-            peel_overlay_body(right).is_some() && starts_with_overlay_body(left)
+            let (last, _) = peel_overlay_body(right)?;
+            let mut bodies = overlay_bodies(left)?;
+            bodies.push(last);
+            Some(bodies)
         }
-        other => peel_overlay_body(other).is_some(),
+        other => peel_overlay_body(other).map(|(body, _)| vec![body]),
     }
 }
 
+/// The failed members of the receiver of a generator body written in `scope`:
+/// those already kept, and those still waiting for a retry.
 fn receiver_failures(scope: &Scope, members: &ReceiverMembers<'_>) -> ObjectMap {
     let mut failures = scope.this_failures();
     failures.retain(|name, _| !members.own.contains_key(&**name));

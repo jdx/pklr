@@ -1921,3 +1921,77 @@ fn an_amended_member_of_a_nullable_union_reads_itself() {
         );
     }
 }
+
+// However many modules amend it after one whose body reads a `local`, a member
+// keeps what the modules further up gave it.
+#[test]
+fn a_member_amended_by_many_modules_keeps_what_the_first_ones_made() {
+    use serde_json::json;
+    let first = "open module first\nextends \"base.pkl\"\nmade { when (true) { b = 2 } }\n";
+    let third = "open module third\nextends \"second.pkl\"\nmade { d = 4 }\n";
+    for made in [
+        "other = new Dynamic { a = 1 }\nmade = other",
+        "made { a = 1 }",
+    ] {
+        let base = format!("open module base\nx: Int = 1\n{made}\n");
+        for body in ["c = used", "when (true) { c = used }"] {
+            let second = format!(
+                "open module second\nextends \"first.pkl\"\nlocal used = x\nmade {{ {body} }}\n"
+            );
+            for (own, expected) in [
+                ("", json!({"a": 1, "b": 2, "c": 1, "d": 4})),
+                ("x = 2\n", json!({"a": 1, "b": 2, "c": 2, "d": 4})),
+                (
+                    "made { e = 5 }\n",
+                    json!({"a": 1, "b": 2, "c": 1, "d": 4, "e": 5}),
+                ),
+            ] {
+                let main = format!("extends \"third.pkl\"\n{own}");
+                assert_eq!(
+                    late_made(&[
+                        ("base.pkl", &base),
+                        ("first.pkl", first),
+                        ("second.pkl", &second),
+                        ("third.pkl", third),
+                        ("main.pkl", &main)
+                    ]),
+                    expected,
+                    "{made} {body} {own}"
+                );
+            }
+            // `c` may keep the value it had before `x` changed.
+            let main = "extends \"third.pkl\"\nx = 2\nmade { e = 5 }\n";
+            let made_here = late_made(&[
+                ("base.pkl", &base),
+                ("first.pkl", first),
+                ("second.pkl", &second),
+                ("third.pkl", third),
+                ("main.pkl", main),
+            ]);
+            for (name, value) in [("a", 1), ("b", 2), ("d", 4), ("e", 5)] {
+                assert_eq!(made_here[name], json!(value), "{made} {body} {name}");
+            }
+        }
+    }
+}
+
+// A member that several bodies make in full is made anew from all of them.
+#[test]
+fn a_nullable_union_amended_by_many_modules_drops_what_is_no_longer_made() {
+    let base = "open module base\nx: Int = 1\nmade: (Dynamic|Int)?\n";
+    let first = "open module first\nextends \"base.pkl\"\nlocal used = x\nmade { b = used }\n";
+    let second = "open module second\nextends \"first.pkl\"\nlocal used = x\n\
+                  made { when (used == 1) { stale = 1 } }\n";
+    let third = "open module third\nextends \"second.pkl\"\nmade { d = 4 }\n";
+    let main = "extends \"third.pkl\"\nx = 2\n";
+    assert_eq!(
+        late_made(&[
+            ("base.pkl", base),
+            ("first.pkl", first),
+            ("second.pkl", second),
+            ("third.pkl", third),
+            ("main.pkl", main)
+        ]),
+        serde_json::json!({"b": 2, "d": 4})
+    );
+}
