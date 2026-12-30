@@ -1615,12 +1615,34 @@ fn a_late_bound_body_can_read_its_own_member() {
             json!({"a": [2], "b": 2}),
         ),
         ("module.derived; made[0]", json!([2, 2])),
+        // The body has a member of that name, which it reads instead.
+        (
+            "made = 1; when (module.derived == 1) { stale = made }",
+            json!({"made": 1}),
+        ),
+        (
+            "c { made = 1; d = made }; when (module.derived == 1) { stale = 1 }",
+            json!({"c": {"made": 1, "d": 1}}),
+        ),
     ] {
         let main = format!("extends \"base.pkl\"\nx = 2\nmade {{ {body} }}\n");
         assert_eq!(
             late_made(&[("base.pkl", LATE), ("main.pkl", &main)]),
             expected,
             "{body}"
+        );
+        // The base evaluates `made[0]` before there is a `made`.
+        if body.contains('[') {
+            continue;
+        }
+        let base = format!("{LATE}made {{ {body} }}\n");
+        assert_eq!(
+            late_made(&[
+                ("base.pkl", &base),
+                ("main.pkl", "extends \"base.pkl\"\nx = 2\n")
+            ]),
+            expected,
+            "inherited {body}"
         );
     }
     let base = format!("{LATE}made {{ a = module.derived; when (true) {{ b = made.a }} }}\n");

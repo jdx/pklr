@@ -1327,7 +1327,8 @@ impl Evaluator {
                     inherited.name == prop.name
                         && (inherited.value.is_some()
                             || inherited.body.is_some()
-                                && !partial_bodies.contains(&inherited.name))
+                                && !partial_bodies.contains(&inherited.name)
+                                && !reads_itself(inherited))
                 })?;
                 let composed = compose_amended_object(inherited, prop, None, &[], &scope);
                 composed.value.is_some().then_some(composed)
@@ -1785,7 +1786,7 @@ impl Evaluator {
                 // lost is composed all the same.
                 Some(base)
                     if !inherited
-                        && partial_bodies.contains(&prop.name)
+                        && (partial_bodies.contains(&prop.name) || reads_itself(base))
                         && base.value.is_none()
                         && prop.value.is_none()
                         && prop.type_ann.is_none()
@@ -2354,9 +2355,9 @@ impl Evaluator {
     }
 
     /// The inherited members whose body alone does not say how to make them
-    /// here: it amends what a module further up gave the member, it reads the
-    /// member itself, or the member's declared type names something else, or
-    /// nothing, in this module.
+    /// here: it amends what a module further up gave the member, or the
+    /// member's declared type names something else, or nothing, in this module.
+    /// So does one with a declared type that reads the member itself.
     /// Only the value the base module made has all of it.
     #[inline(never)]
     fn partial_inherited_bodies(
@@ -2408,9 +2409,9 @@ impl Evaluator {
                 redeclares_a_reached_type(ty, module, &bases[..level], &bases[level..])
                     || self.unresolved_type(ty, scope).is_some()
             });
-            // A body that reads its own member needs the value made before.
-            let reads_itself = property_reference_names(prop).contains(&prop.name);
-            if made_by > 1 || foreign_type || reads_itself {
+            // Only an untyped body can read what it made before while it is
+            // made anew.
+            if made_by > 1 || foreign_type || prop.type_ann.is_some() && reads_itself(prop) {
                 partial.insert(prop.name.clone());
             }
         }
@@ -2763,22 +2764,22 @@ impl Evaluator {
         if !entries_vary(body) {
             return None;
         }
-        let reads_itself = property_reference_names(prop).contains(&prop.name);
-        // What it reads of itself is what an earlier pass made.
-        if reads_itself && !entries_add_elements(body) {
+        let base = match scope.get("super") {
+            Some(Value::Object(members, _)) => members.get(prop.name.as_ref()),
+            _ => None,
+        };
+        // What it reads of itself is what an earlier pass made, which this
+        // scope can't hold next to what the body amends.
+        if (base.is_some() || prop.type_ann.is_some())
+            && !entries_add_elements(body)
+            && reads_itself(prop)
+        {
             return None;
         }
-        if let Some(Value::Object(members, _)) = scope.get("super")
-            && let Some(base) = members.get(prop.name.as_ref())
-        {
+        if let Some(base) = base {
             let mut fresh = scope.clone();
             fresh.set(&prop.name, base.clone());
             return Some(fresh);
-        }
-        if reads_itself && prop.type_ann.is_none() {
-            // A body amends only what its own scope holds under its name, and
-            // reads what an enclosing one does.
-            return Some(scope.child());
         }
         Some(self.declared_amendment_scope(prop, scope, depth))
     }
@@ -2788,6 +2789,11 @@ impl Evaluator {
     /// second time, or with its declared type's default in its place.
     #[inline(never)]
     fn declared_amendment_scope(&mut self, prop: &Property, scope: &Scope, depth: usize) -> Scope {
+        if prop.type_ann.is_none() && reads_itself(prop) {
+            // A body amends only what its own scope holds under its name, and
+            // reads what an enclosing one does: what an earlier pass made.
+            return scope.child();
+        }
         let mut fresh = scope.clone();
         Arc::make_mut(&mut fresh.vars).shift_remove(prop.name.as_ref());
         if prop.type_ann.is_some() {
@@ -4790,6 +4796,16 @@ fn redeclares_a_type(
                 .get_or_insert_with(|| super::analysis::type_reference_names(ty))
                 .contains(name.as_str()),
             _ => false,
+        })
+}
+
+/// Whether the body of `prop` reads the member it makes by its bare name. A
+/// member of the body with that name is what the body reads instead.
+fn reads_itself(prop: &Property) -> bool {
+    property_reference_names(prop).contains(&prop.name)
+        && !prop.body.as_ref().is_some_and(|body| {
+            body.iter()
+                .any(|entry| matches!(entry, Entry::Property(own) if own.name == prop.name))
         })
 }
 
