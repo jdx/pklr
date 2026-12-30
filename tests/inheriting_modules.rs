@@ -1878,3 +1878,46 @@ fn an_amended_member_of_a_nullable_union_drops_what_is_no_longer_made() {
         serde_json::json!({"c": 5})
     );
 }
+
+// Made anew without what the last pass made of it, the member can still be
+// read by the bodies that make it.
+#[test]
+fn an_amended_member_of_a_nullable_union_reads_itself() {
+    use serde_json::json;
+    let base = "open module base\nx: Int = 1\nmade: (Dynamic|Int)?\n";
+    for (body, own, expected) in [
+        (
+            "a = 4\n when (used == 1) { b = made.a }",
+            "made { c = 5 }",
+            json!({"a": 4, "b": 4, "c": 5}),
+        ),
+        (
+            "a = 4\n when (used == 1) { b = made.a }",
+            "x = 2\nmade { c = 5 }",
+            json!({"a": 4, "c": 5}),
+        ),
+        (
+            "b = used\n c = made.a",
+            "made { a = 3 }",
+            json!({"a": 3, "b": 1, "c": 3}),
+        ),
+        (
+            "when (true) { b = used; c = made.a }",
+            "x = 2\nmade { a = 3 }",
+            json!({"a": 3, "b": 2, "c": 3}),
+        ),
+    ] {
+        let first =
+            format!("open module first\nextends \"base.pkl\"\nlocal used = x\nmade {{ {body} }}\n");
+        let main = format!("extends \"first.pkl\"\n{own}\n");
+        assert_eq!(
+            late_made(&[
+                ("base.pkl", base),
+                ("first.pkl", &first),
+                ("main.pkl", &main)
+            ]),
+            expected,
+            "{body} {own}"
+        );
+    }
+}

@@ -2667,9 +2667,8 @@ impl Evaluator {
                         if super::entries::starts_with_overlay_body(value)
                             && scope.vars.contains_key(prop.name.as_ref()) =>
                     {
-                        let mut fresh = scope.clone();
-                        Arc::make_mut(&mut fresh.vars).shift_remove(prop.name.as_ref());
-                        Some(fresh)
+                        // They still read what the last pass made of it.
+                        Some(scope.child())
                     }
                     Some(_) => None,
                 };
