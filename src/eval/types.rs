@@ -1085,6 +1085,24 @@ pub(super) fn entries_add_elements(entries: &[Entry]) -> bool {
         })
 }
 
+/// Whether evaluating `entries` again on top of what they made can leave
+/// something they no longer make: they add elements (see
+/// [`entries_add_elements`]), or a generator or a computed key, at any depth,
+/// decides which members there are.
+pub(super) fn entries_vary(entries: &[Entry]) -> bool {
+    entries_add_elements(entries)
+        || entries.iter().any(|entry| match entry {
+            Entry::ForGenerator(_) | Entry::WhenGenerator(_) => true,
+            Entry::DynProperty(key, _) if !matches!(key, Expr::String(_) | Expr::Int(_)) => true,
+            Entry::Property(prop) => {
+                prop.value.is_none() && prop.body.as_deref().is_some_and(|b| entries_vary(b))
+            }
+            Entry::DynProperty(_, Expr::ObjectBody(body))
+            | Entry::Predicate(_, Expr::ObjectBody(body)) => entries_vary(body),
+            _ => false,
+        })
+}
+
 pub(super) fn entries_are_listing_amendment(entries: &[Entry]) -> bool {
     entries.iter().any(|entry| match entry {
         Entry::Elem(_) => true,

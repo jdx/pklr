@@ -1321,9 +1321,10 @@ impl Evaluator {
             .iter()
             .filter(|prop| prop.body.is_some() && prop.value.is_none())
             .filter_map(|prop| {
-                let inherited = late_inherited_properties
-                    .iter()
-                    .rfind(|inherited| inherited.name == prop.name && inherited.value.is_some())?;
+                let inherited = late_inherited_properties.iter().rfind(|inherited| {
+                    inherited.name == prop.name
+                        && (inherited.value.is_some() || inherited.body.is_some())
+                })?;
                 let composed = compose_amended_object(inherited, prop, None, &[], &scope);
                 composed.value.is_some().then_some(composed)
             })
@@ -1363,17 +1364,13 @@ impl Evaluator {
         // inherited one can too, but unlike the member itself, that is not
         // checked against every type the member has.
         let is_late = |name: &Name| {
-            late_child_properties.iter().any(|prop| {
-                prop.name == *name
-                    && (prop.value.is_some()
-                        // It would add its elements to those it has already.
-                        || !prop.body.as_ref().is_some_and(|body| entries_add_elements(body)))
-            }) && (!late_inherited_properties
-                .iter()
-                .any(|prop| prop.name == *name)
-                || child_candidates
+            late_child_properties.iter().any(|prop| prop.name == *name)
+                && (!late_inherited_properties
                     .iter()
-                    .any(|prop| prop.name == *name && prop.value.is_some()))
+                    .any(|prop| prop.name == *name)
+                    || child_candidates
+                        .iter()
+                        .any(|prop| prop.name == *name && prop.value.is_some()))
         };
         if let Some((_, message)) = read_failures.iter().find(|(name, _)| !is_late(name)) {
             return Err(Error::eval(message.clone()));
@@ -2459,7 +2456,8 @@ impl Evaluator {
                 }
                 // An amendment's elements add to the member it amends, which
                 // already holds them: evaluating the body again would append
-                // them a second time. Only a read of a member this module
+                // them a second time, and would keep the members a generator
+                // no longer makes. Only a read of a member this module
                 // defines, directly or through an inherited one, can change
                 // what the body makes.
                 let mut fresh_scope = None;
@@ -2472,7 +2470,7 @@ impl Evaluator {
                         .map(|(body, _)| body)
                 };
                 if let Some(body) = amendment_body
-                    && entries_add_elements(body)
+                    && entries_vary(body)
                     && scope.vars.contains_key(prop.name.as_ref())
                 {
                     let reads = property_reference_names(prop);
@@ -2549,13 +2547,11 @@ impl Evaluator {
                 {
                     continue;
                 }
-                // A body that adds elements amends the base's member, not what
-                // an earlier pass made of it, which already holds them.
-                let base_scope = prop
-                    .value
-                    .is_none()
-                    .then(|| base_amendment_scope(prop, scope))
-                    .flatten();
+                // A body amends the base's member, or its declared type's
+                // default when there is none, not what an earlier pass made of
+                // it, which already holds what that pass added.
+                let base_scope = (prop.value.is_none() && prop.body.is_some())
+                    .then(|| self.base_amendment_scope(prop, scope, depth));
                 let eval_scope = base_scope.as_ref().unwrap_or(scope);
                 // What it reads through `super` is the base's member as this
                 // module's members late bind it.
@@ -2663,7 +2659,22 @@ impl Evaluator {
         Ok(deferred)
     }
 
-    /// The scope an inherited body that adds elements is evaluated in anew:
+    /// The scope this module's own body `prop` is evaluated in again: with the
+    /// base module's member in place of what an earlier pass made of it, or as
+    /// if it were evaluated for the first time when the base has none.
+    #[inline(never)]
+    fn base_amendment_scope(&mut self, prop: &Property, scope: &Scope, depth: usize) -> Scope {
+        if let Some(Value::Object(members, _)) = scope.get("super")
+            && let Some(base) = members.get(prop.name.as_ref())
+        {
+            let mut fresh = scope.clone();
+            fresh.set(&prop.name, base.clone());
+            return fresh;
+        }
+        self.declared_amendment_scope(prop, scope, depth)
+    }
+
+    /// The scope a body that amends no inherited member is evaluated in anew:
     /// `scope` without the member, which the body would otherwise amend a
     /// second time, or with its declared type's default in its place.
     #[inline(never)]
@@ -4784,24 +4795,6 @@ fn without_default_marks(ty: &crate::parser::TypeExpr) -> crate::parser::TypeExp
             TypeExpr::Constrained(bare(base), constraint.clone(), *form)
         }
     }
-}
-
-/// The scope this module's own body `prop` is evaluated in again when it adds
-/// elements: with the base module's member in place of what an earlier pass
-/// made of it, which already holds them.
-#[inline(never)]
-fn base_amendment_scope(prop: &Property, scope: &Scope) -> Option<Scope> {
-    let body = prop.body.as_ref()?;
-    if !entries_add_elements(body) {
-        return None;
-    }
-    let Some(Value::Object(members, _)) = scope.get("super") else {
-        return None;
-    };
-    let base = members.get(prop.name.as_ref())?;
-    let mut fresh = scope.clone();
-    fresh.set(&prop.name, base.clone());
-    Some(fresh)
 }
 
 /// The `local` properties, methods, classes and type aliases `module`

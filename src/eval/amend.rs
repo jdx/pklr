@@ -2622,14 +2622,14 @@ pub(super) fn compose_amended_object(
 ) -> Arc<Property> {
     if let (None, Some(earlier), Some(body), None) =
         (&inherited.value, &inherited.body, &prop.body, &prop.value)
-        && (entries_add_elements(earlier) || entries_add_elements(body))
+        && (entries_vary(earlier) || entries_vary(body))
     {
-        // Two bodies that add elements, at any depth: the second adds to what
-        // the first made, so the member is rebuilt from both, in order. Each
-        // body stays a layer of its own, so the `local`s of one never replace
-        // the other's. The first body amends the default of the type it
-        // carried over from a type-only declaration, so the member keeps its
-        // class and its entries their declared types.
+        // Two bodies that add elements or generate members, at any depth: the
+        // second adds to what the first made, so the member is rebuilt from
+        // both, in order. Each body stays a layer of its own, so the `local`s
+        // of one never replace the other's. The first body amends the default
+        // of the type it carried over from a type-only declaration, so the
+        // member keeps its class and its entries their declared types.
         // A type that names no one parent, such as `(Dynamic|Int)?`, has no
         // class to build: the body amends its default (null) into a
         // `Dynamic`, as it does when the member is evaluated in place.
