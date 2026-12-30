@@ -1761,7 +1761,7 @@ impl Evaluator {
                 prototype: None,
             }))
         };
-        let mut effective_late_properties = IndexMap::new();
+        let mut effective_late_properties: IndexMap<Name, Arc<Property>> = IndexMap::new();
         let (template_locals, late_locals, dynamic_local_names) =
             partition_module_locals(body, &late_inherited_properties, &scope, super_bound);
         for (prop, inherited) in late_inherited_properties
@@ -1780,6 +1780,23 @@ impl Evaluator {
             let locals = (!inherited).then_some(template_locals.as_ref()).flatten();
             let dynamic: &[Arc<Property>] = if inherited { &[] } else { &late_locals };
             let prop = match effective_late_properties.get(&prop.name) {
+                // The base's body can't be made again here, so the member is
+                // left as it was made in place. One whose elements would be
+                // lost is composed all the same.
+                Some(base)
+                    if !inherited
+                        && partial_bodies.contains(&prop.name)
+                        && base.value.is_none()
+                        && prop.value.is_none()
+                        && prop.type_ann.is_none()
+                        && dynamic.is_empty()
+                        && ![&base.body, &prop.body]
+                            .into_iter()
+                            .flatten()
+                            .any(|body| entries_add_elements(body)) =>
+                {
+                    prop.clone()
+                }
                 Some(base) => compose_amended_object(base, prop, locals, dynamic, &scope),
                 None => match (&prop.value, &prop.body) {
                     (Some(value), _) if locals.is_some() || !dynamic.is_empty() => {
@@ -2337,8 +2354,9 @@ impl Evaluator {
     }
 
     /// The inherited members whose body alone does not say how to make them
-    /// here: it amends what a module further up gave the member, or the
-    /// member's declared type names something else, or nothing, in this module.
+    /// here: it amends what a module further up gave the member, it reads the
+    /// member itself, or the member's declared type names something else, or
+    /// nothing, in this module.
     /// Only the value the base module made has all of it.
     #[inline(never)]
     fn partial_inherited_bodies(
@@ -2387,10 +2405,12 @@ impl Evaluator {
                     .iter()
                     .position(|(base, _)| declares(base, &|own| own.type_ann.is_some()))
                     .unwrap_or(bases.len());
-                redeclares_a_type(ty, &module.body, &bases[..level])
+                redeclares_a_reached_type(ty, module, &bases[..level], &bases[level..])
                     || self.unresolved_type(ty, scope).is_some()
             });
-            if made_by > 1 || foreign_type {
+            // A body that reads its own member needs the value made before.
+            let reads_itself = property_reference_names(prop).contains(&prop.name);
+            if made_by > 1 || foreign_type || reads_itself {
                 partial.insert(prop.name.clone());
             }
         }
@@ -2619,7 +2639,8 @@ impl Evaluator {
                 // default when there is none, not what an earlier pass made of
                 // it, which already holds what that pass added.
                 let base_scope = (prop.value.is_none() && prop.body.is_some())
-                    .then(|| self.base_amendment_scope(prop, scope, depth));
+                    .then(|| self.base_amendment_scope(prop, scope, depth))
+                    .flatten();
                 let eval_scope = base_scope.as_ref().unwrap_or(scope);
                 // What it reads through `super` is the base's member as this
                 // module's members late bind it.
@@ -2729,17 +2750,37 @@ impl Evaluator {
 
     /// The scope this module's own body `prop` is evaluated in again: with the
     /// base module's member in place of what an earlier pass made of it, or as
-    /// if it were evaluated for the first time when the base has none.
+    /// if it were evaluated for the first time when the base has none. `None`
+    /// when the body replaces all it made before, so `scope` will do.
     #[inline(never)]
-    fn base_amendment_scope(&mut self, prop: &Property, scope: &Scope, depth: usize) -> Scope {
+    fn base_amendment_scope(
+        &mut self,
+        prop: &Property,
+        scope: &Scope,
+        depth: usize,
+    ) -> Option<Scope> {
+        let body = prop.body.as_ref()?;
+        if !entries_vary(body) {
+            return None;
+        }
+        let reads_itself = property_reference_names(prop).contains(&prop.name);
+        // What it reads of itself is what an earlier pass made.
+        if reads_itself && !entries_add_elements(body) {
+            return None;
+        }
         if let Some(Value::Object(members, _)) = scope.get("super")
             && let Some(base) = members.get(prop.name.as_ref())
         {
             let mut fresh = scope.clone();
             fresh.set(&prop.name, base.clone());
-            return fresh;
+            return Some(fresh);
         }
-        self.declared_amendment_scope(prop, scope, depth)
+        if reads_itself && prop.type_ann.is_none() {
+            // A body amends only what its own scope holds under its name, and
+            // reads what an enclosing one does.
+            return Some(scope.child());
+        }
+        Some(self.declared_amendment_scope(prop, scope, depth))
     }
 
     /// The scope a body that amends no inherited member is evaluated in anew:
@@ -4749,6 +4790,47 @@ fn redeclares_a_type(
                 .get_or_insert_with(|| super::analysis::type_reference_names(ty))
                 .contains(name.as_str()),
             _ => false,
+        })
+}
+
+/// Whether `module`, or a module of `nearer`, declares or imports something
+/// under a name that `ty` reaches in the modules of `declaring`, directly or
+/// through their type aliases.
+fn redeclares_a_reached_type(
+    ty: &crate::parser::TypeExpr,
+    module: &Module,
+    nearer: &[(Arc<Module>, PathBuf)],
+    declaring: &[(Arc<Module>, PathBuf)],
+) -> bool {
+    let mut names = super::analysis::type_reference_names(ty);
+    loop {
+        let before = names.len();
+        for (base, _) in declaring {
+            for entry in base.body.iter() {
+                if let Entry::TypeAlias(name, target, ..) = entry
+                    && names.contains(name.as_str())
+                {
+                    names.extend(super::analysis::type_reference_names(target));
+                }
+            }
+        }
+        if names.len() == before {
+            break;
+        }
+    }
+    std::iter::once(module)
+        .chain(nearer.iter().map(|(module, _)| &**module))
+        .any(|module| {
+            module.body.iter().any(|entry| {
+                matches!(entry, Entry::ClassDef(name, ..) | Entry::TypeAlias(name, ..)
+                    if names.contains(name.as_str()))
+            }) || module.imports.iter().any(|import| {
+                let name = import.alias.as_deref().unwrap_or_else(|| {
+                    let file = import.uri.rsplit(['/', ':']).next().unwrap_or(&import.uri);
+                    file.strip_suffix(".pkl").unwrap_or(file)
+                });
+                names.contains(name)
+            })
         })
 }
 

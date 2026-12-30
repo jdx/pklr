@@ -1599,3 +1599,67 @@ fn an_amendment_keeps_what_the_modules_further_up_gave_the_member() {
         );
     }
 }
+
+#[test]
+fn a_late_bound_body_can_read_its_own_member() {
+    use serde_json::json;
+    for (body, expected) in [
+        ("a = module.derived; b = made.a", json!({"a": 2, "b": 2})),
+        ("b = made.a; a = module.derived", json!({"a": 2, "b": 2})),
+        (
+            "a = module.derived; b = made.a; c = made.b",
+            json!({"a": 2, "b": 2, "c": 2}),
+        ),
+        (
+            "a { module.derived }; b = made.a[0]",
+            json!({"a": [2], "b": 2}),
+        ),
+        ("module.derived; made[0]", json!([2, 2])),
+    ] {
+        let main = format!("extends \"base.pkl\"\nx = 2\nmade {{ {body} }}\n");
+        assert_eq!(
+            late_made(&[("base.pkl", LATE), ("main.pkl", &main)]),
+            expected,
+            "{body}"
+        );
+    }
+    let base = format!("{LATE}made {{ a = module.derived; when (true) {{ b = made.a }} }}\n");
+    let main = "extends \"base.pkl\"\nx = 2\n";
+    assert_eq!(
+        late_made(&[("base.pkl", &base), ("main.pkl", main)]),
+        json!({"a": 2, "b": 2})
+    );
+}
+
+// The declared type of the member names what the base module declares, also
+// when it does so through a type alias.
+#[test]
+fn an_amended_member_keeps_its_class_when_a_nearer_module_redeclares_the_type() {
+    use serde_json::json;
+    let base = format!("{LATE}class K {{ a: Int = 0; b: Int = 0 }}\ntypealias T = K\nmade: T\n");
+    let first = "open module first\nextends \"base.pkl\"\nmade { when (true) { a = 2 } }\n";
+    for own in ["local typealias T = Int\n", "class K { q: Int = 1 }\n"] {
+        let main = format!("extends \"first.pkl\"\n{own}x = 2\nmade {{ b = 3 }}\n");
+        assert_eq!(
+            late_made(&[
+                ("base.pkl", &base),
+                ("first.pkl", first),
+                ("main.pkl", &main)
+            ]),
+            json!({"a": 2, "b": 3}),
+            "{own}"
+        );
+    }
+    let second =
+        "open module second\nextends \"first.pkl\"\nlocal typealias T = Int\nmade { b = 3 }\n";
+    let main = "extends \"second.pkl\"\nx = 2\n";
+    assert_eq!(
+        late_made(&[
+            ("base.pkl", &base),
+            ("first.pkl", first),
+            ("second.pkl", second),
+            ("main.pkl", main)
+        ]),
+        json!({"a": 2, "b": 3})
+    );
+}
