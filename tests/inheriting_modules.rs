@@ -1959,7 +1959,6 @@ fn a_member_amended_by_many_modules_keeps_what_the_first_ones_made() {
                     "{made} {body} {own}"
                 );
             }
-            // `c` may keep the value it had before `x` changed.
             let main = "extends \"third.pkl\"\nx = 2\nmade { e = 5 }\n";
             let made_here = late_made(&[
                 ("base.pkl", &base),
@@ -1971,6 +1970,8 @@ fn a_member_amended_by_many_modules_keeps_what_the_first_ones_made() {
             for (name, value) in [("a", 1), ("b", 2), ("d", 4), ("e", 5)] {
                 assert_eq!(made_here[name], json!(value), "{made} {body} {name}");
             }
+            // `c` is 2 in pkl, but may keep the value it had before `x` changed.
+            assert!(made_here["c"].is_number(), "{made} {body} c");
         }
     }
 }
