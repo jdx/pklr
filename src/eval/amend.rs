@@ -2602,6 +2602,17 @@ pub(super) fn rebuild_layers(expr: &Expr, blank: &dyn Fn(&Body) -> Body) -> Expr
     }
 }
 
+/// What the body of an amendment amends, for [`compose_amended_object`].
+#[derive(Clone, Copy)]
+pub(super) struct AmendedBase<'a> {
+    pub(super) value: &'a Value,
+    /// The type it was declared with does not mean the same here.
+    pub(super) foreign: bool,
+}
+
+/// The binding that holds the default of a type only its module can name.
+const DECLARED_DEFAULT: &str = "\0pklr:declared-default";
+
 /// The late-bound form of `prop` once it amends the inherited `inherited`.
 ///
 /// `foo { ... }` amends the value its base computed. A module further down
@@ -2611,23 +2622,23 @@ pub(super) fn rebuild_layers(expr: &Expr, blank: &dyn Fn(&Body) -> Body) -> Expr
 ///
 /// `locals` and `late_locals` are the `local` members of the module declaring
 /// `prop`, which its body keeps reading even where an amending module declares
-/// the same names. `scope` resolves the type aliases of the member's declared
-/// type.
+/// the same names. `amended` is the value the base computed, when that is an
+/// object `inherited` still makes, whatever its expression. `scope` resolves
+/// the type aliases of the member's declared type.
 pub(super) fn compose_amended_object(
     inherited: &Arc<Property>,
     prop: &Arc<Property>,
     locals: Option<&LocalBindings>,
     late_locals: &[Arc<Property>],
+    amended: Option<AmendedBase<'_>>,
     scope: &Scope,
 ) -> Arc<Property> {
     if let (None, Some(earlier), Some(body), None) =
         (&inherited.value, &inherited.body, &prop.body, &prop.value)
-        && (entries_vary(earlier) || entries_vary(body))
     {
-        // Two bodies that add elements or generate members, at any depth: the
-        // second adds to what the first made, so the member is rebuilt from
-        // both, in order. Each body stays a layer of its own, so the `local`s
-        // of one never replace the other's. The first body amends the default
+        // The second body adds to what the first made, so the member is
+        // rebuilt from both, in order. Each body stays a layer of its own, so
+        // the `local`s of one never replace the other's. The first body amends the default
         // of the type it carried over from a type-only declaration, so the
         // member keeps its class and its entries their declared types.
         // A type that names no one parent, such as `(Dynamic|Int)?`, has no
@@ -2663,6 +2674,31 @@ pub(super) fn compose_amended_object(
         ) && let Some(body) = &prop.body
         {
             let eff_ty = prop.type_ann.as_ref().unwrap_or(ty);
+            // Only the module declaring the type can build its default, which
+            // is all that module gave the member.
+            if let Some(AmendedBase {
+                value: default,
+                foreign: true,
+            }) = amended
+                && prop.type_ann.is_none()
+            {
+                let bindings =
+                    LocalBindings(Arc::new(vec![(nm(DECLARED_DEFAULT), default.clone())]));
+                let default = Expr::Ident(DECLARED_DEFAULT.into());
+                let base = Expr::TemplateLocals(bindings, ExprBox::new(default));
+                let overlay =
+                    with_template_locals(locals, late_locals, prop, Expr::ObjectBody(body.clone()));
+                return Arc::new(Property {
+                    type_ann: Some(ty.clone()),
+                    value: Some(Expr::Binop(
+                        BinOp::Add,
+                        ExprBox::new(base),
+                        ExprBox::new(overlay),
+                    )),
+                    body: None,
+                    ..(**prop).clone()
+                });
+            }
             if !late_locals.is_empty()
                 && late_locals
                     .iter()
@@ -2711,7 +2747,7 @@ pub(super) fn compose_amended_object(
         }
         return prop.clone();
     };
-    if !builds_amendable_object(base) {
+    if amended.is_none() && !builds_amendable_object(base) {
         return prop.clone();
     }
     let type_ann = prop.type_ann.clone().or_else(|| inherited.type_ann.clone());

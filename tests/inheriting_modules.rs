@@ -1996,3 +1996,192 @@ fn a_nullable_union_amended_by_many_modules_drops_what_is_no_longer_made() {
         serde_json::json!({"b": 2, "d": 4})
     );
 }
+
+/// Checks what `made` is when a child sets `x = 2` and declares `own`, whether
+/// it amends or extends the base and whether the member is hidden.
+#[track_caller]
+fn made_with_x_overridden(base: &str, own: &str, expected: &serde_json::Value) {
+    for kind in ["extends", "amends"] {
+        let visible = base.replace("MADE", "made");
+        let main = format!("{kind} \"base.pkl\"\nx = 2\n{own}\n");
+        assert_eq!(
+            &late_made(&[
+                ("base.pkl", &format!("{LATE}{visible}\n")),
+                ("main.pkl", &main)
+            ]),
+            expected,
+            "{kind} {base} {own}"
+        );
+        let hidden = base.replace("MADE", "hidden made");
+        let main = format!("{main}output {{ value = module.made }}\n");
+        assert_eq!(
+            &eval(&[
+                ("base.pkl", &format!("{LATE}{hidden}\n")),
+                ("main.pkl", &main)
+            ])
+            .unwrap(),
+            expected,
+            "hidden {kind} {base} {own}"
+        );
+    }
+}
+
+#[test]
+fn an_amendment_through_super_amends_what_the_overrides_make_of_the_member() {
+    use serde_json::json;
+    for (base, body, expected) in [
+        ("MADE { module.derived }", "\"s\"", json!([2, "s"])),
+        (
+            "MADE { a = module.derived }",
+            "b = 1",
+            json!({"a": 2, "b": 1}),
+        ),
+        (
+            "MADE = new Dynamic { a = derived }",
+            "a = super.a + 1",
+            json!({"a": 3}),
+        ),
+        (
+            "MADE: Listing = new { 0; derived }",
+            "\"s\"",
+            json!([0, 2, "s"]),
+        ),
+        (
+            "class C { a: Int = 0; b: Int = 0 }\nMADE: C = new { a = derived }",
+            "b = module.derived",
+            json!({"a": 2, "b": 2}),
+        ),
+    ] {
+        let own = format!("made = (super.made) {{ {body} }}");
+        made_with_x_overridden(base, &own, &expected);
+    }
+    // So does one in a module between the two.
+    for own in ["", "made { \"t\" }\n", "made = (super.made) { \"t\" }\n"] {
+        let base = format!("{LATE}made {{ module.derived }}\n");
+        let mid = "open module mid\nextends \"base.pkl\"\nmade = (super.made) { \"s\" }\n";
+        let main = format!("amends \"mid.pkl\"\nx = 2\n{own}");
+        let expected = if own.is_empty() {
+            json!([2, "s"])
+        } else {
+            json!([2, "s", "t"])
+        };
+        assert_eq!(
+            late_made(&[("base.pkl", &base), ("mid.pkl", mid), ("main.pkl", &main)]),
+            expected,
+            "{own}"
+        );
+    }
+}
+
+#[test]
+fn an_amendment_of_plain_members_keeps_the_others_late_bound() {
+    use serde_json::json;
+    for (base, body, expected) in [
+        (
+            "MADE { a = module.derived }",
+            "[\"q\"] = 1",
+            json!({"a": 2, "q": 1}),
+        ),
+        (
+            "MADE { a = module.derived; b = a }",
+            "c = 3",
+            json!({"a": 2, "b": 2, "c": 3}),
+        ),
+        // The value the base gives the member is computed.
+        (
+            "other { a = module.derived }\nMADE = other",
+            "b = 1",
+            json!({"a": 2, "b": 1}),
+        ),
+        (
+            "function make(n) = new Dynamic { a = n }\nMADE = make(derived)",
+            "b = 1",
+            json!({"a": 2, "b": 1}),
+        ),
+    ] {
+        made_with_x_overridden(base, &format!("made {{ {body} }}"), &expected);
+    }
+}
+
+#[test]
+fn an_amendment_can_fail_until_the_members_it_reads_are_bound() {
+    use serde_json::json;
+    let listing = "MADE: Listing = new { 0; derived }";
+    let failing = "if (module.derived == 1) throw(\"early\") else 4";
+    for (base, body, expected) in [
+        (
+            listing,
+            "when (module.derived == 1) { [\"stale\"] = 1 }".to_string(),
+            json!([0, 2]),
+        ),
+        (listing, failing.to_string(), json!([0, 2, 4])),
+        (
+            "MADE { a = module.derived }",
+            format!("b = {failing}"),
+            json!({"a": 2, "b": 4}),
+        ),
+    ] {
+        for own in [
+            format!("made {{ {body} }}"),
+            format!("made = (super.made) {{ {body} }}"),
+        ] {
+            made_with_x_overridden(base, &own, &expected);
+        }
+    }
+}
+
+#[test]
+fn an_amendment_that_still_fails_once_all_is_bound_fails_the_module() {
+    let class = "class C { a: Int = 0; b: Int = 0 }\n";
+    let early = "if (module.derived == 1) throw(\"early\") else";
+    for (base, own, message) in [
+        (
+            "made { a = 1 }",
+            format!("b = {early} throw(\"late\")"),
+            "late",
+        ),
+        // The amendment that failed is still checked as the module writes it.
+        (
+            "made: C",
+            "[\"q\"] = module.derived".to_string(),
+            "cannot have an entry",
+        ),
+        ("made: C", "\"s\"".to_string(), "cannot have an element"),
+    ] {
+        let base = format!("{LATE}{class}{base}\n");
+        let main = format!("extends \"base.pkl\"\nx = 2\nmade = (super.made) {{ {own} }}\n");
+        fails_with(&[("base.pkl", &base), ("main.pkl", &main)], message);
+    }
+    // Nothing overrides what it reads.
+    let base = format!("{LATE}made {{ a = 1 }}\n");
+    let main = format!("extends \"base.pkl\"\nmade {{ b = {early} 4 }}\n");
+    fails_with(&[("base.pkl", &base), ("main.pkl", &main)], "early");
+}
+
+// The class that a module further up declares as `local` still gives the
+// member its defaults, and the late-binding passes make them once.
+#[test]
+fn an_amended_member_of_a_local_class_keeps_its_defaults() {
+    use serde_json::json;
+    let base = format!("{LATE}local class C {{ a: Int = 1; b: Int = 0 }}\nmade: C\n");
+    for (body, expected) in [
+        (
+            "when (module.derived == 1) { b = 9 }",
+            json!({"a": 1, "b": 0}),
+        ),
+        ("a = super.a + 1", json!({"a": 2, "b": 0})),
+    ] {
+        for made in ["made", "made = (super.made)"] {
+            let mid = format!("open module mid\nextends \"base.pkl\"\n{made} {{ {body} }}\n");
+            assert_eq!(
+                late_made(&[
+                    ("base.pkl", &base),
+                    ("mid.pkl", &mid),
+                    ("main.pkl", "amends \"mid.pkl\"\nx = 2\n")
+                ]),
+                expected,
+                "{made} {body}"
+            );
+        }
+    }
+}
