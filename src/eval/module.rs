@@ -1443,8 +1443,26 @@ impl Evaluator {
             let Some(prop) = child_candidates.iter().find(|prop| prop.name == name) else {
                 continue;
             };
-            let Some(error) =
-                self.amendment_failure(prop, base, &late_inherited_properties, &scope, depth)?
+            // A type that means something else here would not check the value
+            // as the module declaring it does.
+            let mut rebuilt = !partial_bodies.contains_key(&name);
+            if rebuilt
+                && let Some((declared, ty)) = late_inherited_properties
+                    .iter()
+                    .rfind(|base| base.name == name)
+                    .and_then(|base| Some((base, base.type_ann.as_ref()?)))
+            {
+                let bases = self.base_modules(module, path)?;
+                rebuilt = !self.is_foreign_type(declared, ty, module, &bases, &scope);
+            }
+            let Some(error) = self.amendment_failure(
+                prop,
+                base,
+                rebuilt,
+                &late_inherited_properties,
+                &scope,
+                depth,
+            )?
             else {
                 continue;
             };
@@ -2576,14 +2594,17 @@ impl Evaluator {
             || self.unresolved_type(ty, scope).is_some()
     }
 
-    /// The error of the amendment `prop`, as this module writes it, of the
-    /// base module's member `base` once the members it reads are bound.
+    /// The error of the amendment `prop`, as this module writes it, once the
+    /// members it reads are bound. It amends what the inherited member makes
+    /// of them when that can be `rebuilt` here, and otherwise `base`, the value
+    /// the base module made.
     #[cold]
     #[inline(never)]
     fn amendment_failure(
         &mut self,
         prop: &Property,
-        base: Option<Value>,
+        mut base: Option<Value>,
+        rebuilt: bool,
         inherited: &[Arc<Property>],
         scope: &Scope,
         depth: usize,
@@ -2597,7 +2618,19 @@ impl Evaluator {
         }
         let mut fresh = scope.clone();
         Arc::make_mut(&mut fresh.vars).shift_remove(prop.name.as_ref());
+        if rebuilt
+            && let Some(member) = inherited.iter().rfind(|base| base.name == prop.name)
+            && (!property_reads_module_super(member) || binds_own_super(member))
+            && let Ok(Some(late)) = self.eval_property_with(member, &fresh, depth, true)
+        {
+            base = Some(late);
+        }
         if let Some(base) = base {
+            if let Some(Value::Object(members, source)) = scope.get("super") {
+                let mut members = (**members).clone();
+                members.insert(prop.name.as_ref().into(), base.clone());
+                fresh.set("super", Value::Object(Arc::new(members), source.clone()));
+            }
             fresh.set(&prop.name, base);
         }
         match self.eval_property_with(prop, &fresh, depth, true) {

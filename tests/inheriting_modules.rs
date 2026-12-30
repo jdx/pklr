@@ -2120,6 +2120,12 @@ fn an_amendment_can_fail_until_the_members_it_reads_are_bound() {
             format!("b = {failing}"),
             json!({"a": 2, "b": 4}),
         ),
+        // The element it replaces is only there once `x` is overridden.
+        (
+            "MADE: Listing = new { when (derived == 2) { 1 } }",
+            "[0] = 8".to_string(),
+            json!([8]),
+        ),
     ] {
         for own in [
             format!("made {{ {body} }}"),
