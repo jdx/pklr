@@ -1315,6 +1315,8 @@ impl Evaluator {
             .iter()
             .map(|prop| prop.name.clone())
             .collect::<HashSet<_>>();
+        let partial_bodies =
+            self.partial_inherited_bodies(module, path, &late_inherited_properties, &scope)?;
         // A body amending an inherited object is late-bound like the inherited
         // expression it amends: the object is rebuilt once overrides settle.
         let composed_amendments: Vec<Arc<Property>> = child_candidates
@@ -1323,7 +1325,9 @@ impl Evaluator {
             .filter_map(|prop| {
                 let inherited = late_inherited_properties.iter().rfind(|inherited| {
                     inherited.name == prop.name
-                        && (inherited.value.is_some() || inherited.body.is_some())
+                        && (inherited.value.is_some()
+                            || inherited.body.is_some()
+                                && !partial_bodies.contains(&inherited.name))
                 })?;
                 let composed = compose_amended_object(inherited, prop, None, &[], &scope);
                 composed.value.is_some().then_some(composed)
@@ -1385,6 +1389,7 @@ impl Evaluator {
             &mut out,
             &late_inherited_properties,
             &late_child_properties,
+            &partial_bodies,
             &child_property_names,
             super_bound,
             &requested_eval_fields,
@@ -2331,6 +2336,67 @@ impl Evaluator {
             .collect()
     }
 
+    /// The inherited members whose body alone does not say how to make them
+    /// here: it amends what a module further up gave the member, or the
+    /// member's declared type names something else, or nothing, in this module.
+    /// Only the value the base module made has all of it.
+    #[inline(never)]
+    fn partial_inherited_bodies(
+        &mut self,
+        module: &Module,
+        path: &Path,
+        inherited: &[Arc<Property>],
+        scope: &Scope,
+    ) -> Result<HashSet<Name>> {
+        let mut partial = HashSet::default();
+        let is_amended = |name: &Name| {
+            module.body.iter().any(|entry| {
+                matches!(entry, Entry::Property(own)
+                    if own.name == *name && own.value.is_none() && own.body.is_some())
+            })
+        };
+        let mut bases = None;
+        for prop in inherited {
+            let body = match &prop.value {
+                None => prop.body.as_ref(),
+                Some(value) => peel_overlay_body(value).map(|(body, _)| body),
+            };
+            if !body.is_some_and(|body| entries_vary(body) || is_amended(&prop.name)) {
+                continue;
+            }
+            if bases.is_none() {
+                bases = Some(self.base_modules(module, path)?);
+            }
+            let bases = bases.as_deref().unwrap_or_default();
+            let declares = |base: &Module, declares: &dyn Fn(&Property) -> bool| {
+                base.body.iter().any(|entry| {
+                    matches!(entry, Entry::Property(own)
+                        if own.name == prop.name
+                            && !has_modifier(&own.modifiers, Modifier::Local)
+                            && declares(own))
+                })
+            };
+            let made_by = bases
+                .iter()
+                .filter(|(base, _)| {
+                    declares(base, &|own| own.value.is_some() || own.body.is_some())
+                })
+                .count();
+            let foreign_type = prop.type_ann.as_ref().is_some_and(|ty| {
+                let level = bases
+                    .iter()
+                    .position(|(base, _)| declares(base, &|own| own.type_ann.is_some()))
+                    .unwrap_or(bases.len());
+                redeclares_a_type(ty, &module.body, &bases[..level])
+                    || self.unresolved_type(ty, scope).is_some()
+            });
+            if made_by > 1 || foreign_type {
+                partial.insert(prop.name.clone());
+            }
+        }
+        Ok(partial)
+    }
+
     /// Evaluate the late-bound properties again until their values settle:
     /// the inherited properties this module does not override, and the
     /// child properties that read a late-bound one. Each pass updates
@@ -2347,6 +2413,7 @@ impl Evaluator {
         out: &mut ObjectMap,
         late_inherited_properties: &[Arc<Property>],
         late_child_properties: &[&Property],
+        partial_bodies: &HashSet<Name>,
         child_property_names: &HashSet<&str>,
         super_bound: bool,
         requested_eval_fields: &Option<HashSet<Name>>,
@@ -2470,7 +2537,8 @@ impl Evaluator {
                         .map(|(body, _)| body)
                 };
                 if let Some(body) = amendment_body
-                    && entries_vary(body)
+                    && (entries_add_elements(body)
+                        || entries_vary(body) && !partial_bodies.contains(&prop.name))
                     && scope.vars.contains_key(prop.name.as_ref())
                 {
                     let reads = property_reference_names(prop);

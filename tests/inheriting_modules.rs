@@ -1540,3 +1540,62 @@ fn a_body_that_adds_elements_can_fail_until_the_members_it_reads_are_bound() {
         fails_with(&[("base.pkl", LATE), ("main.pkl", &unbound)], "early");
     }
 }
+
+// The nearest body is not the whole member when a module further up made the
+// value it amends, or when its declared type means something else here.
+#[test]
+fn an_amendment_keeps_what_the_modules_further_up_gave_the_member() {
+    use serde_json::json;
+    let class = "class C { a: Int = 1; b: Int = 0; l: Listing<Int> }";
+    let local = format!("local {class}\nmade: C");
+    let public = format!("{class}\nmade: C");
+    let shadow = "class C { zz: Int = 4 }\n";
+    let when = "when (true) { b = 2 }";
+    for (base, mid, own, body, expected) in [
+        (
+            "made { a = 1 }",
+            "b = 2",
+            "",
+            "c { module.derived }",
+            json!({"a": 1, "b": 2, "c": [2]}),
+        ),
+        (
+            "made { a = 1 }",
+            "c = 3",
+            "",
+            when,
+            json!({"a": 1, "c": 3, "b": 2}),
+        ),
+        (
+            "other = new Dynamic { a = 1 }\nmade = other",
+            when,
+            "",
+            "c = 3",
+            json!({"a": 1, "b": 2, "c": 3}),
+        ),
+        (&local, when, "", "a = 3", json!({"a": 3, "b": 2, "l": []})),
+        (
+            &local,
+            "b = 2",
+            "",
+            "l { module.derived }",
+            json!({"a": 1, "b": 2, "l": [2]}),
+        ),
+        (
+            &public,
+            when,
+            shadow,
+            "a = 3",
+            json!({"a": 3, "b": 2, "l": []}),
+        ),
+    ] {
+        let base = format!("{LATE}{base}\n");
+        let mid = format!("open module mid\nextends \"base.pkl\"\nmade {{ {mid} }}\n");
+        let main = format!("extends \"mid.pkl\"\n{own}x = 2\nmade {{ {body} }}\n");
+        assert_eq!(
+            late_made(&[("base.pkl", &base), ("mid.pkl", &mid), ("main.pkl", &main)]),
+            expected,
+            "{base} {mid} {main}"
+        );
+    }
+}
