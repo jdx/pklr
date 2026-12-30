@@ -1372,6 +1372,335 @@ fn a_typed_new_in_a_mapping_computes_its_class_defaults_from_its_own_members() {
     }
 }
 
+const LATE: &str = "open module base\nx: Int = 1\nderived = x\n";
+
+/// The `made` of a module that inherits [`LATE`] and sets `x` to 2.
+#[track_caller]
+fn late_made(files: &[(&str, &str)]) -> serde_json::Value {
+    eval(files).unwrap_or_else(|error| panic!("{files:?}: {error}"))["made"].take()
+}
+
+// Each late-binding pass makes a member anew. It does not add to what the pass
+// before it made from the values the base module had.
+#[test]
+fn a_body_that_reads_a_late_bound_member_is_made_once() {
+    use serde_json::json;
+    for (body, expected) in [
+        ("module.derived", json!([2])),
+        ("\"a\"; module.derived", json!(["a", 2])),
+        ("...List(module.derived)", json!([2])),
+        ("...new Listing { module.derived; 9 }", json!([2, 9])),
+        ("...Map(\"a\", module.derived)", json!({"a": 2})),
+        (
+            "for (i in List(1, 2)) { i + module.derived }",
+            json!([3, 4]),
+        ),
+        (
+            "for (i in List(1, 2)) { [\"k\\(i * module.derived)\"] = i }",
+            json!({"k2": 1, "k4": 2}),
+        ),
+        (
+            "when (module.derived == 2) { \"two\" } else { \"other\" }",
+            json!(["two"]),
+        ),
+        (
+            "when (module.derived == 1) { stale = 1 } else { fresh = 2 }",
+            json!({"fresh": 2}),
+        ),
+        ("[\"k\\(module.derived)\"] = 1", json!({"k2": 1})),
+        ("inner { module.derived }", json!({"inner": [2]})),
+        (
+            "inner { for (i in List(1)) { i + module.derived } }",
+            json!({"inner": [3]}),
+        ),
+    ] {
+        let own = format!("extends \"base.pkl\"\nx = 2\nmade {{ {body} }}\n");
+        assert_eq!(
+            late_made(&[("base.pkl", LATE), ("main.pkl", &own)]),
+            expected,
+            "{body}"
+        );
+        let base = format!("{LATE}made {{ {body} }}\n");
+        for kind in ["extends", "amends"] {
+            // The member is hidden, and the output reads it.
+            let read = "x = 2\noutput { value = module.made }\n";
+            let hidden = format!("{LATE}hidden made {{ {body} }}\n");
+            let main = format!("{kind} \"base.pkl\"\n{read}");
+            assert_eq!(
+                eval(&[("base.pkl", &hidden), ("main.pkl", &main)]).unwrap(),
+                expected,
+                "{kind} {body}"
+            );
+            let main = format!("{kind} \"base.pkl\"\nx = 2\n");
+            assert_eq!(
+                late_made(&[("base.pkl", &base), ("main.pkl", &main)]),
+                expected,
+                "{kind} {body}"
+            );
+            // The body is of a module between the two.
+            let mid = format!("open module mid\nextends \"base.pkl\"\nmade {{ {body} }}\n");
+            let main = format!("{kind} \"mid.pkl\"\nx = 2\n");
+            assert_eq!(
+                late_made(&[("base.pkl", LATE), ("mid.pkl", &mid), ("main.pkl", &main)]),
+                expected,
+                "{kind} mid {body}"
+            );
+        }
+        let hidden = format!(
+            "extends \"base.pkl\"\nx = 2\nhidden made {{ {body} }}\n\
+             output {{ value = module.made }}\n"
+        );
+        assert_eq!(
+            eval(&[("base.pkl", LATE), ("main.pkl", &hidden)]).unwrap(),
+            expected,
+            "hidden {body}"
+        );
+    }
+}
+
+#[test]
+fn an_amendment_adds_to_what_the_late_bound_body_it_amends_makes() {
+    use serde_json::json;
+    for (base, body, expected) in [
+        ("made { module.derived }", "\"more\"", json!([2, "more"])),
+        (
+            "made { ...List(module.derived) }",
+            "module.x",
+            json!([2, 2]),
+        ),
+        (
+            "local loc = derived\nmade { for (i in List(1, 2)) { i + loc } }",
+            "\"more\"",
+            json!([3, 4, "more"]),
+        ),
+        (
+            "made { when (module.derived == 1) { stale = 1 } }",
+            "b = 1",
+            json!({"b": 1}),
+        ),
+        // The member has a declared type and no body in the base.
+        ("made: Listing<Int>", "...List(module.derived)", json!([2])),
+        (
+            "made: Mapping<String, Int>",
+            "[\"k\\(module.derived)\"] = 1",
+            json!({"k2": 1}),
+        ),
+        (
+            "class C { a: Int = 0; inner: Listing<Int> }\nmade: C",
+            "inner { module.derived }",
+            json!({"a": 0, "inner": [2]}),
+        ),
+        (
+            "made: Listing<Int> = new { 0; derived }",
+            "for (i in List(1)) { i + module.derived }",
+            json!([0, 2, 3]),
+        ),
+    ] {
+        let base = format!("{LATE}{base}\n");
+        for kind in ["extends", "amends"] {
+            let main = format!("{kind} \"base.pkl\"\nx = 2\nmade {{ {body} }}\n");
+            assert_eq!(
+                late_made(&[("base.pkl", &base), ("main.pkl", &main)]),
+                expected,
+                "{kind} {base} {body}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_body_that_adds_elements_can_fail_until_the_members_it_reads_are_bound() {
+    use serde_json::json;
+    let failing = "if (module.derived == 1) throw(\"early\") else 3";
+    for (body, expected) in [
+        (failing.to_string(), json!([3])),
+        (format!("...List({failing})"), json!([3])),
+        (
+            format!("for (i in List(1, 2)) {{ i + ({failing}) }}"),
+            json!([4, 5]),
+        ),
+    ] {
+        let visible = format!("extends \"base.pkl\"\nx = 2\nmade {{ {body} }}\n");
+        assert_eq!(
+            late_made(&[("base.pkl", LATE), ("main.pkl", &visible)]),
+            expected,
+            "{body}"
+        );
+        let read = format!(
+            "extends \"base.pkl\"\nx = 2\nhidden made {{ {body} }}\n\
+             output {{ value = module.made }}\n"
+        );
+        assert_eq!(
+            eval(&[("base.pkl", LATE), ("main.pkl", &read)]).unwrap(),
+            expected,
+            "hidden {body}"
+        );
+        // It still fails when binding them does not help.
+        let unbound = format!("extends \"base.pkl\"\nmade {{ {body} }}\n");
+        fails_with(&[("base.pkl", LATE), ("main.pkl", &unbound)], "early");
+    }
+}
+
+// The nearest body is not the whole member when a module further up made the
+// value it amends, or when its declared type means something else here.
+#[test]
+fn an_amendment_keeps_what_the_modules_further_up_gave_the_member() {
+    use serde_json::json;
+    let class = "class C { a: Int = 1; b: Int = 0; l: Listing<Int> }";
+    let local = format!("local {class}\nmade: C");
+    let public = format!("{class}\nmade: C");
+    let shadow = "class C { zz: Int = 4 }\n";
+    let when = "when (true) { b = 2 }";
+    for (base, mid, own, body, expected) in [
+        (
+            "made { a = 1 }",
+            "b = 2",
+            "",
+            "c { module.derived }",
+            json!({"a": 1, "b": 2, "c": [2]}),
+        ),
+        (
+            "made { a = 1 }",
+            "c = 3",
+            "",
+            when,
+            json!({"a": 1, "c": 3, "b": 2}),
+        ),
+        (
+            "other = new Dynamic { a = 1 }\nmade = other",
+            when,
+            "",
+            "c = 3",
+            json!({"a": 1, "b": 2, "c": 3}),
+        ),
+        (&local, when, "", "a = 3", json!({"a": 3, "b": 2, "l": []})),
+        (
+            &local,
+            "b = 2",
+            "",
+            "l { module.derived }",
+            json!({"a": 1, "b": 2, "l": [2]}),
+        ),
+        (
+            &public,
+            when,
+            shadow,
+            "a = 3",
+            json!({"a": 3, "b": 2, "l": []}),
+        ),
+    ] {
+        let base = format!("{LATE}{base}\n");
+        let mid = format!("open module mid\nextends \"base.pkl\"\nmade {{ {mid} }}\n");
+        let main = format!("extends \"mid.pkl\"\n{own}x = 2\nmade {{ {body} }}\n");
+        assert_eq!(
+            late_made(&[("base.pkl", &base), ("mid.pkl", &mid), ("main.pkl", &main)]),
+            expected,
+            "{base} {mid} {main}"
+        );
+    }
+}
+
+#[test]
+fn a_late_bound_body_can_read_its_own_member() {
+    use serde_json::json;
+    for (body, expected) in [
+        ("a = module.derived; b = made.a", json!({"a": 2, "b": 2})),
+        ("b = made.a; a = module.derived", json!({"a": 2, "b": 2})),
+        (
+            "a = module.derived; b = made.a; c = made.b",
+            json!({"a": 2, "b": 2, "c": 2}),
+        ),
+        (
+            "a { module.derived }; b = made.a[0]",
+            json!({"a": [2], "b": 2}),
+        ),
+        ("module.derived; made[0]", json!([2, 2])),
+        (
+            "a = module.derived; b = made.a; when (module.derived == 1) { stale = 1 }",
+            json!({"a": 2, "b": 2}),
+        ),
+        // The body has a member of that name, which it reads instead.
+        (
+            "made = 1; when (module.derived == 1) { stale = made }",
+            json!({"made": 1}),
+        ),
+        (
+            "c { made = 1; d = made }; when (module.derived == 1) { stale = 1 }",
+            json!({"c": {"made": 1, "d": 1}}),
+        ),
+    ] {
+        let main = format!("extends \"base.pkl\"\nx = 2\nmade {{ {body} }}\n");
+        assert_eq!(
+            late_made(&[("base.pkl", LATE), ("main.pkl", &main)]),
+            expected,
+            "{body}"
+        );
+        // The base evaluates `made[0]` before there is a `made`.
+        if body.contains('[') {
+            continue;
+        }
+        let base = format!("{LATE}made {{ {body} }}\n");
+        assert_eq!(
+            late_made(&[
+                ("base.pkl", &base),
+                ("main.pkl", "extends \"base.pkl\"\nx = 2\n")
+            ]),
+            expected,
+            "inherited {body}"
+        );
+    }
+    let base = format!("{LATE}made {{ a = module.derived; when (true) {{ b = made.a }} }}\n");
+    let main = "extends \"base.pkl\"\nx = 2\n";
+    assert_eq!(
+        late_made(&[("base.pkl", &base), ("main.pkl", main)]),
+        json!({"a": 2, "b": 2})
+    );
+}
+
+// The declared type of the member names what the base module declares, also
+// when it does so through a type alias.
+#[test]
+fn an_amended_member_keeps_its_class_when_a_nearer_module_redeclares_the_type() {
+    use serde_json::json;
+    let base = format!("{LATE}class K {{ a: Int = 0; b: Int = 0 }}\ntypealias T = K\nmade: T\n");
+    let first = "open module first\nextends \"base.pkl\"\nmade { when (true) { a = 2 } }\n";
+    for own in ["local typealias T = Int\n", "class K { q: Int = 1 }\n"] {
+        let main = format!("extends \"first.pkl\"\n{own}x = 2\nmade {{ b = 3 }}\n");
+        assert_eq!(
+            late_made(&[
+                ("base.pkl", &base),
+                ("first.pkl", first),
+                ("main.pkl", &main)
+            ]),
+            json!({"a": 2, "b": 3}),
+            "{own}"
+        );
+    }
+    // The default alternative of a union names the class as well.
+    let union = base.replace("made: T", "made: *K | Int");
+    let main = "extends \"first.pkl\"\nclass K { q: Int = 1 }\nmade { b = 3 }\n";
+    assert_eq!(
+        late_made(&[
+            ("base.pkl", &union),
+            ("first.pkl", first),
+            ("main.pkl", main)
+        ]),
+        json!({"a": 2, "b": 3})
+    );
+    let second =
+        "open module second\nextends \"first.pkl\"\nlocal typealias T = Int\nmade { b = 3 }\n";
+    let main = "extends \"second.pkl\"\nx = 2\n";
+    assert_eq!(
+        late_made(&[
+            ("base.pkl", &base),
+            ("first.pkl", first),
+            ("second.pkl", second),
+            ("main.pkl", main)
+        ]),
+        json!({"a": 2, "b": 3})
+    );
+}
+
 // The module is the default `output.value`, but not a parent that an untyped
 // `new` amends.
 #[test]
@@ -1455,4 +1784,215 @@ fn an_inherited_untyped_new_output_value_is_amended_or_replaced() {
             );
         }
     }
+}
+
+#[test]
+fn an_untyped_new_output_value_reads_a_late_bound_body() {
+    let main = "extends \"base.pkl\"\nx = 2\nhidden made { module.derived }\n\
+                output { value = new { made = module.made } }\n";
+    assert_eq!(
+        eval(&[("base.pkl", LATE), ("main.pkl", main)]),
+        Ok(serde_json::json!({"made": [2]}))
+    );
+}
+
+// A module between keeps the member as it was made, whatever `local`s it has.
+#[test]
+fn a_local_does_not_change_what_an_amended_member_keeps() {
+    use serde_json::json;
+    let base = "open module base\nx: Int = 1\nother = new Dynamic { a = 1 }\nmade = other\n";
+    let first = "open module first\nextends \"base.pkl\"\nmade { when (true) { b = 2 } }\n";
+    for local in ["", "local unused = x\n"] {
+        let second =
+            format!("open module second\nextends \"first.pkl\"\n{local}made {{ c = 3 }}\n");
+        for (own, expected) in [
+            ("", json!({"a": 1, "b": 2, "c": 3})),
+            ("x = 2\n", json!({"a": 1, "b": 2, "c": 3})),
+            ("made { d = 4 }\n", json!({"a": 1, "b": 2, "c": 3, "d": 4})),
+        ] {
+            let main = format!("extends \"second.pkl\"\n{own}");
+            assert_eq!(
+                late_made(&[
+                    ("base.pkl", base),
+                    ("first.pkl", first),
+                    ("second.pkl", &second),
+                    ("main.pkl", &main)
+                ]),
+                expected,
+                "{local}{own}"
+            );
+        }
+    }
+}
+
+// The kept body still reads the `local`s of the module that declares it, as
+// the members they depend on are bound in the end.
+#[test]
+fn an_amended_member_reads_the_locals_of_the_module_that_amends_it() {
+    use serde_json::json;
+    let first = "open module first\nextends \"base.pkl\"\nmade { when (true) { b = 2 } }\n";
+    for made in [
+        "other = new Dynamic { a = 1 }\nmade = other",
+        "made { a = 1 }",
+        "local class C { a: Int = 1; b: Int = 0; c: Int = 0 }\nmade: C",
+    ] {
+        let base = format!("open module base\nx: Int = 1\n{made}\n");
+        for body in ["c = used", "when (true) { c = used }"] {
+            let second = format!(
+                "open module second\nextends \"first.pkl\"\nlocal used = x\nmade {{ {body} }}\n"
+            );
+            for (own, expected) in [
+                ("", json!({"a": 1, "b": 2, "c": 1})),
+                ("x = 2\n", json!({"a": 1, "b": 2, "c": 2})),
+                (
+                    "made { when (true) { a = 4 } }\n",
+                    json!({"a": 4, "b": 2, "c": 1}),
+                ),
+            ] {
+                let main = format!("extends \"second.pkl\"\n{own}");
+                assert_eq!(
+                    late_made(&[
+                        ("base.pkl", &base),
+                        ("first.pkl", first),
+                        ("second.pkl", &second),
+                        ("main.pkl", &main)
+                    ]),
+                    expected,
+                    "{made} {body} {own}"
+                );
+            }
+        }
+    }
+}
+
+// A type that names no one class gives the member no default, so the nearest
+// body is all of it.
+#[test]
+fn an_amended_member_of_a_nullable_union_drops_what_is_no_longer_made() {
+    let base = "open module base\nx: Int = 1\nmade: (Dynamic|Int)?\n";
+    let first = "open module first\nextends \"base.pkl\"\nlocal used = x\n\
+                 made { when (used == 1) { stale = 1 } }\n";
+    let main = "extends \"first.pkl\"\nx = 2\nmade { c = 5 }\n";
+    assert_eq!(
+        late_made(&[("base.pkl", base), ("first.pkl", first), ("main.pkl", main)]),
+        serde_json::json!({"c": 5})
+    );
+}
+
+// Made anew without what the last pass made of it, the member can still be
+// read by the bodies that make it.
+#[test]
+fn an_amended_member_of_a_nullable_union_reads_itself() {
+    use serde_json::json;
+    let base = "open module base\nx: Int = 1\nmade: (Dynamic|Int)?\n";
+    for (body, own, expected) in [
+        (
+            "a = 4\n when (used == 1) { b = made.a }",
+            "made { c = 5 }",
+            json!({"a": 4, "b": 4, "c": 5}),
+        ),
+        (
+            "a = 4\n when (used == 1) { b = made.a }",
+            "x = 2\nmade { c = 5 }",
+            json!({"a": 4, "c": 5}),
+        ),
+        (
+            "b = used\n c = made.a",
+            "made { a = 3 }",
+            json!({"a": 3, "b": 1, "c": 3}),
+        ),
+        (
+            "when (true) { b = used; c = made.a }",
+            "x = 2\nmade { a = 3 }",
+            json!({"a": 3, "b": 2, "c": 3}),
+        ),
+    ] {
+        let first =
+            format!("open module first\nextends \"base.pkl\"\nlocal used = x\nmade {{ {body} }}\n");
+        let main = format!("extends \"first.pkl\"\n{own}\n");
+        assert_eq!(
+            late_made(&[
+                ("base.pkl", base),
+                ("first.pkl", &first),
+                ("main.pkl", &main)
+            ]),
+            expected,
+            "{body} {own}"
+        );
+    }
+}
+
+// However many modules amend it after one whose body reads a `local`, a member
+// keeps what the modules further up gave it.
+#[test]
+fn a_member_amended_by_many_modules_keeps_what_the_first_ones_made() {
+    use serde_json::json;
+    let first = "open module first\nextends \"base.pkl\"\nmade { when (true) { b = 2 } }\n";
+    let third = "open module third\nextends \"second.pkl\"\nmade { d = 4 }\n";
+    for made in [
+        "other = new Dynamic { a = 1 }\nmade = other",
+        "made { a = 1 }",
+    ] {
+        let base = format!("open module base\nx: Int = 1\n{made}\n");
+        for body in ["c = used", "when (true) { c = used }"] {
+            let second = format!(
+                "open module second\nextends \"first.pkl\"\nlocal used = x\nmade {{ {body} }}\n"
+            );
+            for (own, expected) in [
+                ("", json!({"a": 1, "b": 2, "c": 1, "d": 4})),
+                ("x = 2\n", json!({"a": 1, "b": 2, "c": 2, "d": 4})),
+                (
+                    "made { e = 5 }\n",
+                    json!({"a": 1, "b": 2, "c": 1, "d": 4, "e": 5}),
+                ),
+            ] {
+                let main = format!("extends \"third.pkl\"\n{own}");
+                assert_eq!(
+                    late_made(&[
+                        ("base.pkl", &base),
+                        ("first.pkl", first),
+                        ("second.pkl", &second),
+                        ("third.pkl", third),
+                        ("main.pkl", &main)
+                    ]),
+                    expected,
+                    "{made} {body} {own}"
+                );
+            }
+            let main = "extends \"third.pkl\"\nx = 2\nmade { e = 5 }\n";
+            let made_here = late_made(&[
+                ("base.pkl", &base),
+                ("first.pkl", first),
+                ("second.pkl", &second),
+                ("third.pkl", third),
+                ("main.pkl", main),
+            ]);
+            for (name, value) in [("a", 1), ("b", 2), ("d", 4), ("e", 5)] {
+                assert_eq!(made_here[name], json!(value), "{made} {body} {name}");
+            }
+            // `c` is 2 in pkl, but may keep the value it had before `x` changed.
+            assert!(made_here["c"].is_number(), "{made} {body} c");
+        }
+    }
+}
+
+// A member that several bodies make in full is made anew from all of them.
+#[test]
+fn a_nullable_union_amended_by_many_modules_drops_what_is_no_longer_made() {
+    let base = "open module base\nx: Int = 1\nmade: (Dynamic|Int)?\n";
+    let first = "open module first\nextends \"base.pkl\"\nlocal used = x\nmade { b = used }\n";
+    let second = "open module second\nextends \"first.pkl\"\nlocal used = x\n\
+                  made { when (used == 1) { stale = 1 } }\n";
+    let third = "open module third\nextends \"second.pkl\"\nmade { d = 4 }\n";
+    let main = "extends \"third.pkl\"\nx = 2\n";
+    assert_eq!(
+        late_made(&[
+            ("base.pkl", base),
+            ("first.pkl", first),
+            ("second.pkl", second),
+            ("third.pkl", third),
+            ("main.pkl", main)
+        ]),
+        serde_json::json!({"b": 2, "d": 4})
+    );
 }

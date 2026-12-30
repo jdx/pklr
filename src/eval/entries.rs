@@ -131,7 +131,15 @@ impl Evaluator {
             // module locals in the outer module scope, then runs the normal
             // `prop.body` path unchanged.
             if let Some((body, layers)) = peel_overlay_body(expr) {
-                let overlay_scope = self.eval_local_layers(&layers, scope, depth)?;
+                let mut overlay_scope = self.eval_local_layers(&layers, scope, depth)?;
+                // The body amends what `scope` itself holds under its name,
+                // which the scope of the `local`s only encloses.
+                if let Some(overlay) = &mut overlay_scope
+                    && !overlay.vars.contains_key(prop.name.as_ref())
+                    && let Some(base) = scope.vars.get(prop.name.as_ref())
+                {
+                    overlay.set(&prop.name, base.clone());
+                }
                 let body_scope = overlay_scope.as_ref().unwrap_or(scope);
                 let unwrapped = Property {
                     value: None,
@@ -3744,17 +3752,26 @@ fn restore_this_order(cx: &BodyContext, st: &mut BodyState, before: &BodyState) 
     }
 }
 
-/// The failed members of the receiver of a generator body written in `scope`:
-/// those already kept, and those still waiting for a retry.
 fn starts_with_overlay_body(expr: &Expr) -> bool {
+    overlay_bodies(expr).is_some()
+}
+
+/// The bodies of a value composed of nothing else, in order. The first amends
+/// what the member holds where the value is evaluated.
+pub(super) fn overlay_bodies(expr: &Expr) -> Option<Vec<&Body>> {
     match expr {
         Expr::Binop(BinOp::Add, left, right) => {
-            peel_overlay_body(right).is_some() && starts_with_overlay_body(left)
+            let (last, _) = peel_overlay_body(right)?;
+            let mut bodies = overlay_bodies(left)?;
+            bodies.push(last);
+            Some(bodies)
         }
-        other => peel_overlay_body(other).is_some(),
+        other => peel_overlay_body(other).map(|(body, _)| vec![body]),
     }
 }
 
+/// The failed members of the receiver of a generator body written in `scope`:
+/// those already kept, and those still waiting for a retry.
 fn receiver_failures(scope: &Scope, members: &ReceiverMembers<'_>) -> ObjectMap {
     let mut failures = scope.this_failures();
     failures.retain(|name, _| !members.own.contains_key(&**name));
