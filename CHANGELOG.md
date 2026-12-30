@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - *(eval)* [**breaking**] keep an amended module value a module, and hide its hidden members ([#614](https://github.com/jdx/pklr/pull/614))
+- *(eval)* [**breaking**] a bare name in an object body no longer finds a member the module only inherits; write `module.name` ([#612](https://github.com/jdx/pklr/pull/612))
+- *(eval)* [**breaking**] amending a property whose default is an explicit `null` fails; write `tls = new Tls { ... }` instead of `tls { ... }` ([#612](https://github.com/jdx/pklr/pull/612))
+- *(eval)* [**breaking**] types and constraints are checked through every module of an `amends` or `extends` chain ([#612](https://github.com/jdx/pklr/pull/612))
+- *(eval)* [**breaking**] a `Mapping`'s `default` amends only entries written as `["a"] { ... }` or `new { ... }`, not assigned objects or a typed `new T { ... }` ([#612](https://github.com/jdx/pklr/pull/612))
 - *(eval)* accept `new { }` for a property typed with an alias of an imported class ([#591](https://github.com/jdx/pklr/pull/591))
 
 ### Other
