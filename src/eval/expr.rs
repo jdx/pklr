@@ -1066,6 +1066,7 @@ impl Evaluator {
                         },
                         value => template_scope.set(name, value.clone()),
                     }
+                    bind_class_alias(&mut template_scope, name);
                 }
                 self.eval_expr(inner, &template_scope, depth)
             }
@@ -1280,6 +1281,7 @@ impl Evaluator {
                     let mut next = current.child();
                     for (name, value) in locals.0.iter() {
                         next.set(name, value.clone());
+                        bind_class_alias(&mut next, name);
                     }
                     next
                 }
@@ -2311,4 +2313,13 @@ fn captures_this_under_a_name(captured: &ScopeMap) -> bool {
     captured.iter().any(|(name, value)| {
         &**name != "this" && matches!(value, Value::List(list) if list.shares_items(this))
     })
+}
+
+/// Let types name the class that a layer binds under `key`, if it is one that
+/// an alias hides (see `bind_base_classes`).
+fn bind_class_alias(scope: &mut Scope, key: &str) {
+    if let Some(name) = crate::parser::alias_class_name(key) {
+        let class = crate::parser::TypeExpr::Named(key.to_string());
+        scope.set_type_alias(name.as_str(), class);
+    }
 }

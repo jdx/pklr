@@ -996,6 +996,12 @@ impl Evaluator {
             .then(|| super::lexical::resolve_inherited_names(module, &late_inherited_properties))
             .flatten();
         let module = resolved.as_ref().unwrap_or(module);
+        let from_super = amend_super_nulls(
+            module,
+            &late_inherited_properties,
+            super_members.as_ref().unwrap_or(&base_obj),
+        );
+        let module = from_super.as_ref().unwrap_or(module);
         let from_nulls = self.amend_explicit_nulls(
             module,
             path,
@@ -1317,11 +1323,42 @@ impl Evaluator {
             .collect::<HashSet<_>>();
         let partial_bodies =
             self.partial_inherited_bodies(module, path, &late_inherited_properties, &scope)?;
+        let shadowed_classes = self.shadowed_base_classes(module, path);
+        if !shadowed_classes.is_empty() {
+            for prop in &mut late_inherited_properties {
+                let whole = !partial_bodies.contains_key(&prop.name) && !reads_itself(prop);
+                bind_base_classes(prop, &shadowed_classes, whole);
+            }
+        }
+        let super_values = match scope.get("super") {
+            Some(Value::Object(members, _)) => Some(Arc::clone(members)),
+            _ => None,
+        };
+        // What a body amends, when that is an object the inherited expression
+        // still makes here. One that reads its own module's `super` does not.
+        let foreign_types =
+            self.foreign_typed_members(module, path, &late_inherited_properties, &scope)?;
+        let amended_base = |inherited: &Property| {
+            let value = super_values
+                .as_ref()?
+                .get(inherited.name.as_ref())
+                .filter(|value| is_amendable(value))?;
+            let foreign = foreign_types.contains(&inherited.name);
+            (!property_reads_module_super(inherited) || binds_own_super(inherited))
+                .then_some(AmendedBase { value, foreign })
+        };
         // A body amending an inherited object is late-bound like the inherited
         // expression it amends: the object is rebuilt once overrides settle.
         let composed_amendments: Vec<Arc<Property>> = child_candidates
             .iter()
-            .filter(|prop| prop.body.is_some() && prop.value.is_none())
+            .filter_map(|prop| match super_amendment(prop) {
+                Some(amendment) => super_values
+                    .as_ref()
+                    .and_then(|members| members.get(prop.name.as_ref()))
+                    .is_some_and(is_amendable)
+                    .then(|| Arc::new(amendment)),
+                None => (prop.body.is_some() && prop.value.is_none()).then(|| Arc::clone(prop)),
+            })
             .filter_map(|prop| {
                 let inherited = late_inherited_properties.iter().rfind(|inherited| {
                     inherited.name == prop.name
@@ -1335,7 +1372,14 @@ impl Evaluator {
                             }
                         }
                 })?;
-                let composed = compose_amended_object(inherited, prop, None, &[], &scope);
+                let composed = compose_amended_object(
+                    inherited,
+                    &prop,
+                    None,
+                    &[],
+                    amended_base(inherited),
+                    &scope,
+                );
                 composed.value.is_some().then_some(composed)
             })
             .collect();
@@ -1370,22 +1414,18 @@ impl Evaluator {
                 break;
             }
         }
-        // A member that is late bound can still get a value. An amendment of an
-        // inherited one can too, but unlike the member itself, that is not
-        // checked against every type the member has.
-        let is_late = |name: &Name| {
-            late_child_properties.iter().any(|prop| prop.name == *name)
-                && (!late_inherited_properties
-                    .iter()
-                    .any(|prop| prop.name == *name)
-                    || child_candidates
-                        .iter()
-                        .any(|prop| prop.name == *name && prop.value.is_some()))
-        };
+        // A member that is late bound can still get a value.
+        let is_late = |name: &Name| late_child_properties.iter().any(|prop| prop.name == *name);
         if let Some((_, message)) = read_failures.iter().find(|(name, _)| !is_late(name)) {
             return Err(Error::eval(message.clone()));
         }
-        let deferred_failures = self.run_late_binding_passes(
+        // What the amendments that failed amended, before the passes replace it.
+        let failed_bases: Vec<(Name, Option<Value>)> = late_failures
+            .keys()
+            .filter(|name| composed_amendments.iter().any(|prop| prop.name == **name))
+            .map(|name| (name.clone(), all_props.get(name.as_ref()).cloned()))
+            .collect();
+        let passes = self.run_late_binding_passes(
             module,
             path,
             depth,
@@ -1401,10 +1441,61 @@ impl Evaluator {
             &requested_eval_fields,
             &requested_output_fields,
             &synthesized_inherited_types,
-        )?;
+        );
         // What failed only until the members it reads were bound has a value.
-        let is_bound =
-            |name: &Name, scope: &Scope| is_late(name) && scope.poison_of(name).is_none();
+        // An amendment made anew from all the bodies of the member was not
+        // checked as the one written here is, which must not fail either.
+        let mut amendment_failures: Vec<Name> = Vec::new();
+        for (name, base) in failed_bases {
+            let Some(prop) = child_candidates.iter().find(|prop| prop.name == name) else {
+                continue;
+            };
+            // A type that means something else here would not check the value
+            // as the module declaring it does.
+            let mut rebuilt = !partial_bodies.contains_key(&name);
+            if rebuilt
+                && let Some((declared, ty)) = late_inherited_properties
+                    .iter()
+                    .rfind(|base| base.name == name)
+                    .and_then(|base| Some((base, base.type_ann.as_ref()?)))
+            {
+                let bases = self.base_modules(module, path)?;
+                rebuilt = !self.is_foreign_type(declared, ty, module, &bases, &scope);
+            }
+            let Some(error) = self.amendment_failure(
+                prop,
+                base,
+                rebuilt,
+                &late_inherited_properties,
+                &scope,
+                depth,
+            )?
+            else {
+                continue;
+            };
+            for members in [&mut late_failures, &mut poisoned_members] {
+                if let Some(member) = members.get_mut(&name)
+                    // The first error names the types as their module does.
+                    && !member.message.starts_with("Expected value of type")
+                {
+                    member.message = error.clone();
+                }
+            }
+            let error = late_failures
+                .get(&name)
+                .map_or(error, |member| member.message.clone());
+            if matches!(passes, Err(Error::Eval(_))) {
+                return Err(Error::Eval(error));
+            }
+            for (_, message) in read_failures.iter_mut().filter(|(read, _)| *read == name) {
+                *message = error.clone();
+            }
+            amendment_failures.push(name);
+        }
+        let deferred_failures = passes?;
+        let is_bound = |name: &Name, scope: &Scope| {
+            is_late(name) && scope.poison_of(name).is_none() && !amendment_failures.contains(name)
+        };
         if let Some((_, message)) = read_failures
             .iter()
             .find(|(name, _)| !is_bound(name, &scope))
@@ -1785,6 +1876,17 @@ impl Evaluator {
         {
             let locals = (!inherited).then_some(template_locals.as_ref()).flatten();
             let dynamic: &[Arc<Property>] = if inherited { &[] } else { &late_locals };
+            let amendment = super_amendment(prop)
+                .filter(|_| {
+                    !inherited
+                        && effective_late_properties.contains_key(&prop.name)
+                        && super_values
+                            .as_ref()
+                            .and_then(|members| members.get(prop.name.as_ref()))
+                            .is_some_and(is_amendable)
+                })
+                .map(Arc::new);
+            let prop = amendment.as_ref().unwrap_or(prop);
             let prop = match effective_late_properties.get(&prop.name) {
                 // The base's body can't be made again here, so the member is
                 // left as it was made in place. One whose elements would be
@@ -1818,7 +1920,9 @@ impl Evaluator {
                         _ => prop.clone(),
                     }
                 }
-                Some(base) => compose_amended_object(base, prop, locals, dynamic, &scope),
+                Some(base) => {
+                    compose_amended_object(base, prop, locals, dynamic, amended_base(base), &scope)
+                }
                 None => match (&prop.value, &prop.body) {
                     (Some(value), _) if locals.is_some() || !dynamic.is_empty() => {
                         Arc::new(Property {
@@ -2389,12 +2493,7 @@ impl Evaluator {
         scope: &Scope,
     ) -> Result<HashMap<Name, bool>> {
         let mut partial = HashMap::default();
-        let is_amended = |name: &Name| {
-            module.body.iter().any(|entry| {
-                matches!(entry, Entry::Property(own)
-                    if own.name == *name && own.value.is_none() && own.body.is_some())
-            })
-        };
+        let is_amended = |name: &Name| amends_member(&module.body, name);
         let mut bases = None;
         for prop in inherited {
             let bodies = match &prop.value {
@@ -2426,14 +2525,10 @@ impl Evaluator {
                     declares(base, &|own| own.value.is_some() || own.body.is_some())
                 })
                 .count();
-            let foreign_type = prop.type_ann.as_ref().is_some_and(|ty| {
-                let level = bases
-                    .iter()
-                    .position(|(base, _)| declares(base, &|own| own.type_ann.is_some()))
-                    .unwrap_or(bases.len());
-                redeclares_a_reached_type(ty, module, &bases[..level], &bases[level..])
-                    || self.unresolved_type(ty, scope).is_some()
-            });
+            let foreign_type = prop
+                .type_ann
+                .as_ref()
+                .is_some_and(|ty| self.is_foreign_type(prop, ty, module, bases, scope));
             // Only an untyped body can read what it made before while it is
             // made anew.
             let amends_a_value = made_by > bodies.len();
@@ -2442,6 +2537,107 @@ impl Evaluator {
             }
         }
         Ok(partial)
+    }
+
+    /// The members that this module amends and that the modules further up
+    /// declare with only a type, which does not mean here what it means there.
+    /// The class it names can't be built here.
+    #[inline(never)]
+    fn foreign_typed_members(
+        &mut self,
+        module: &Module,
+        path: &Path,
+        inherited: &[Arc<Property>],
+        scope: &Scope,
+    ) -> Result<HashSet<Name>> {
+        let mut foreign = HashSet::default();
+        let mut bases = None;
+        for prop in inherited {
+            let Some(ty) = &prop.type_ann else { continue };
+            let amended = prop.value.is_none()
+                && prop.body.is_none()
+                && amends_member(&module.body, &prop.name);
+            if !amended {
+                continue;
+            }
+            if bases.is_none() {
+                bases = Some(self.base_modules(module, path)?);
+            }
+            if self.is_foreign_type(
+                prop,
+                ty,
+                module,
+                bases.as_deref().unwrap_or_default(),
+                scope,
+            ) {
+                foreign.insert(prop.name.clone());
+            }
+        }
+        Ok(foreign)
+    }
+
+    /// Whether the declared type `ty` of the inherited `prop` names something
+    /// else in `scope`, or nothing, than in the module of `bases` declaring it.
+    fn is_foreign_type(
+        &mut self,
+        prop: &Property,
+        ty: &crate::parser::TypeExpr,
+        module: &Module,
+        bases: &[(Arc<Module>, PathBuf)],
+        scope: &Scope,
+    ) -> bool {
+        let level = bases
+            .iter()
+            .position(|(base, _)| {
+                base.body.iter().any(|entry| {
+                    matches!(entry, Entry::Property(own)
+                        if own.name == prop.name
+                            && !has_modifier(&own.modifiers, Modifier::Local)
+                            && own.type_ann.is_some())
+                })
+            })
+            .unwrap_or(bases.len());
+        redeclares_a_reached_type(ty, module, &bases[..level], &bases[level..])
+            || self.unresolved_type(ty, scope).is_some()
+    }
+
+    /// The error of the amendment `prop`, as this module writes it, once the
+    /// members it reads are bound. It amends what the inherited member makes
+    /// of them when that can be `rebuilt` here, and otherwise `base`, the value
+    /// the base module made.
+    #[cold]
+    #[inline(never)]
+    fn amendment_failure(
+        &mut self,
+        prop: &Property,
+        mut base: Option<Value>,
+        rebuilt: bool,
+        inherited: &[Arc<Property>],
+        scope: &Scope,
+        depth: usize,
+    ) -> Result<Option<EvalError>> {
+        let mut fresh = scope.clone();
+        Arc::make_mut(&mut fresh.vars).shift_remove(prop.name.as_ref());
+        if rebuilt
+            && let Some(member) = inherited.iter().rfind(|base| base.name == prop.name)
+            && (!property_reads_module_super(member) || binds_own_super(member))
+            && let Ok(Some(late)) = self.eval_property_with(member, &fresh, depth, true)
+        {
+            base = Some(late);
+        }
+        if let Some(base) = base {
+            if let Some(Value::Object(members, source)) = scope.get("super") {
+                let mut members = (**members).clone();
+                members.insert(prop.name.as_ref().into(), base.clone());
+                fresh.set("super", Value::Object(Arc::new(members), source.clone()));
+            }
+            fresh.set(&prop.name, base);
+        }
+        match self.eval_property_with(prop, &fresh, depth, true) {
+            Ok(_) => Ok(None),
+            Err(Error::Eval(message)) => Ok(Some(message)),
+            Err(error) => Err(error),
+        }
     }
 
     /// Evaluate the late-bound properties again until their values settle:
@@ -2596,7 +2792,8 @@ impl Evaluator {
                 };
                 if let Some(body) = amendment_body
                     && (entries_add_elements(body)
-                        || entries_vary(body) && !partial_bodies.contains_key(&prop.name))
+                        || (entries_vary(body) || reads_parent(prop))
+                            && !partial_bodies.contains_key(&prop.name))
                     && scope.vars.contains_key(prop.name.as_ref())
                 {
                     let reads = property_reference_names(prop);
@@ -2711,13 +2908,9 @@ impl Evaluator {
                         }
                         _ => None,
                     });
+                let eval_scope = super_scope.as_ref().unwrap_or(eval_scope);
                 match self
-                    .eval_property_with(
-                        prop,
-                        super_scope.as_ref().unwrap_or(eval_scope),
-                        depth,
-                        true,
-                    )
+                    .eval_property_with(prop, eval_scope, depth, true)
                     .and_then(|value| {
                         if synthesized_inherited_types.contains(prop.name.as_ref())
                             && let (Some(value), Some(ty)) = (&value, &prop.type_ann)
@@ -2807,7 +3000,7 @@ impl Evaluator {
         depth: usize,
     ) -> Option<Scope> {
         let body = prop.body.as_ref()?;
-        if !entries_vary(body) {
+        if !entries_vary(body) && !reads_parent(prop) {
             return None;
         }
         let base = match scope.get("super") {
@@ -3151,6 +3344,15 @@ impl Evaluator {
                                 None
                             }
                             Err(Error::Eval(message)) => {
+                                // A late-binding pass can still give it a value,
+                                // which a `fixed` member must not get.
+                                if let Some(message) = late_inherited_properties
+                                    .iter()
+                                    .filter(|inherited| inherited.name == prop.name)
+                                    .find_map(|inherited| immutable_member_error(prop, inherited))
+                                {
+                                    return Err(Error::eval(message));
+                                }
                                 scope.declare_poisoned(prop.name.clone(), message.clone());
                                 if !has_modifier(&prop.modifiers, Modifier::Local) {
                                     scope.record_this_failure(&prop.name, &message);
@@ -4845,6 +5047,12 @@ fn redeclares_a_type(
         })
 }
 
+/// Whether `prop` reads what it amends (`super.a + 1`), which is not what it
+/// made before.
+fn reads_parent(prop: &Property) -> bool {
+    property_reference_names(prop).contains("super")
+}
+
 /// Whether the body of `prop` reads the member it makes by its bare name. A
 /// member of the body with that name is what the body reads instead.
 fn reads_itself(prop: &Property) -> bool {
@@ -4912,6 +5120,58 @@ fn with_base_classes(scope: &Scope, classes: &[(String, Value)]) -> Scope {
     scope
 }
 
+/// Keep `classes`, which the inherited `prop` names, with its expression: this
+/// module and those further down can evaluate it where the names stand for
+/// something else. A body becomes a value if it is the `whole` member.
+#[cold]
+fn bind_base_classes(prop: &mut Arc<Property>, classes: &[(String, Value)], whole: bool) {
+    fn bind(expr: &Expr, bindings: &LocalBindings) -> Expr {
+        match expr {
+            // Each body that makes the member stays a layer of its own.
+            Expr::Binop(BinOp::Add, left, right)
+                if super::entries::overlay_bodies(expr).is_some() =>
+            {
+                Expr::Binop(
+                    BinOp::Add,
+                    ExprBox::new(bind(left, bindings)),
+                    ExprBox::new(bind(right, bindings)),
+                )
+            }
+            _ => Expr::TemplateLocals(bindings.clone(), ExprBox::new(expr.clone())),
+        }
+    }
+    let bindings: Vec<(Name, Value)> = classes
+        .iter()
+        .flat_map(|(name, class)| {
+            [
+                (nm(name), class.clone()),
+                (nm(alias_class_key(name)), class.clone()),
+            ]
+        })
+        .collect();
+    let bindings = LocalBindings(Arc::new(bindings));
+    let value = match (&prop.value, &prop.body, &prop.type_ann) {
+        (Some(value), ..) => bind(value, &bindings),
+        (None, Some(body), None) if whole => {
+            bind(&Expr::New(None, body.clone(), Vec::new()), &bindings)
+        }
+        (None, Some(body), _) => {
+            let body = super::amend::bind_classes_in_body(body, &bindings.0);
+            *prop = Arc::new(Property {
+                body: Some(body),
+                ..(**prop).clone()
+            });
+            return;
+        }
+        _ => return,
+    };
+    *prop = Arc::new(Property {
+        value: Some(value),
+        body: None,
+        ..(**prop).clone()
+    });
+}
+
 /// Whether the inherited property `name` reads, directly or through other
 /// inherited ones, a member `body` assigns, so its value here can differ from
 /// the one it had in its own module.
@@ -4957,6 +5217,83 @@ fn keep_declaration(base: &Property, prop: Arc<Property>) -> Arc<Property> {
         kept.modifiers.push(Modifier::Hidden);
     }
     Arc::new(kept)
+}
+
+/// Whether a body can amend `value` as an object: not a function, whose result
+/// it amends, nor a value of an external class.
+fn is_amendable(value: &Value) -> bool {
+    match value {
+        Value::Object(..) => true,
+        Value::List(items) => matches!(items.kind(), ListKind::Listing | ListKind::Dynamic),
+        _ => false,
+    }
+}
+
+/// `foo = (super.foo) { ... }` as `foo { ... }`, or `None` when `prop` is
+/// something else. Both amend the member of the module this one inherits from,
+/// and only the second says so to the late-binding passes.
+fn super_amendment(prop: &Property) -> Option<Property> {
+    let Some(Expr::Binop(BinOp::Add, base, overlay)) = &prop.value else {
+        return None;
+    };
+    // One with a type of its own amends that type's default without the value.
+    if prop.is_method
+        || prop.type_ann.is_some()
+        || prop.body.is_some()
+        || has_modifier(&prop.modifiers, Modifier::Local)
+    {
+        return None;
+    }
+    match (&**base, &**overlay) {
+        (Expr::Field(receiver, name), Expr::ObjectBody(body))
+            if **name == *prop.name
+                && matches!(&**receiver, Expr::Ident(name) if name == "super") =>
+        {
+            Some(Property {
+                value: None,
+                body: Some(body.clone()),
+                ..prop.clone()
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Whether `body` amends the inherited member `name`.
+fn amends_member(body: &Body, name: &Name) -> bool {
+    body.iter().any(|entry| {
+        matches!(entry, Entry::Property(own)
+            if own.name == *name
+                && (own.value.is_none() && own.body.is_some() || super_amendment(own).is_some()))
+    })
+}
+
+/// `module` with each amendment of an inherited `null` through `super` written
+/// as a body, which makes a `Dynamic` of it, or `None` when it has none.
+fn amend_super_nulls(
+    module: &Module,
+    inherited: &[Arc<Property>],
+    base_members: &ObjectMap,
+) -> Option<Module> {
+    let mut body: Option<Vec<Entry>> = None;
+    for (index, entry) in module.body.iter().enumerate() {
+        if let Entry::Property(prop) = entry
+            && matches!(base_members.get(&*prop.name), Some(Value::Null))
+            && let Some(amended) = super_amendment(prop)
+            // Without a value the body amends the default of the declared
+            // type, which only an amending module's body takes on.
+            && inherited.iter().any(|base| {
+                base.name == prop.name && (module.amends.is_some() || base.value.is_some())
+            })
+        {
+            body.get_or_insert_with(|| (*module.body).clone())[index] =
+                Entry::Property(Arc::new(amended));
+        }
+    }
+    Some(Module {
+        body: Arc::new(body?),
+        ..module.clone()
+    })
 }
 
 /// Whether `prop` carries the `super` of the module that declared it.
