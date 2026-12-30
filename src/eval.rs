@@ -31,11 +31,13 @@ mod failed;
 mod glob;
 mod instances;
 mod lambda_guard;
+mod lexical;
 mod listing;
 mod loading;
 mod mapping;
 mod members;
 mod module;
+mod module_value;
 mod output;
 mod package;
 mod parsers;
@@ -141,6 +143,15 @@ pub struct Evaluator {
     /// Whether any [`Value::Failed`] member was made, so reads that look for
     /// failed members can be skipped until one exists.
     failed_seen: bool,
+    /// The members of the module being output that failed, once it is
+    /// evaluated.
+    late_failures: Option<Arc<failed::LateFailures>>,
+    /// What `module` named at each step of evaluating the module being output.
+    module_copies: Vec<std::sync::Weak<ObjectMap>>,
+    /// Which expression gives the value of the mapping entry being evaluated.
+    entry_result: Option<mapping::EntryResult>,
+    /// The type namespace of that module's scope.
+    output_namespace: Option<String>,
     /// Set for the last retry of a body's failed properties: a bare name
     /// that still does not resolve then becomes a failed member.
     defer_unresolved_names: bool,
@@ -296,6 +307,8 @@ pub struct Evaluator {
     converters: Vec<(String, Value)>,
     /// Cached templates for the built-in classes used by module output.
     builtin_classes: HashMap<&'static str, Value>,
+    /// The modules held as values, and the unnamed ones that amend them.
+    module_values: module_value::ModuleValues,
     /// Referent types of `pkl:ref` references.
     refs: reference::RefState,
     /// `output` declarations belonging to the module being evaluated.

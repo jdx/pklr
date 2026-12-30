@@ -15,6 +15,12 @@ impl Evaluator {
     /// expressions evaluated, are answered here without allocating the boxed
     /// future that a recursive evaluation needs.
     pub(super) fn eval_expr(&mut self, expr: &Expr, scope: &Scope, depth: usize) -> Result<Value> {
+        if self.failed_seen
+            && depth <= self.max_depth
+            && let Some(scope) = self.without_stale_module(scope)?
+        {
+            return self.eval_expr(expr, &scope, depth);
+        }
         // Comparing values that hold a failed member can raise it, which
         // only the evaluator does.
         if depth <= self.max_depth
@@ -173,6 +179,14 @@ impl Evaluator {
                 }
                 if names.contains(WRITES_A_BODY) {
                     scope.capture_declared(&mut captured);
+                }
+                // Only a function of the module being output needs it. A call
+                // knows its module only if the function names one or a type.
+                if !self.module_copies.is_empty()
+                    && (scope.type_namespace.is_none()
+                        || scope.type_namespace == self.output_namespace)
+                {
+                    scope.capture_inner_bindings(&mut captured);
                 }
                 // The captured `this` lacks its failed members, whose errors
                 // the scope holds.
@@ -380,6 +394,7 @@ impl Evaluator {
                             kind: ObjectKind::Mapping,
                             is_parsed_json: false,
                             is_module: false,
+                            hidden_members: None,
                             prototype: None,
                         };
                         Ok(Value::Object(Arc::new(map), Some(Arc::new(source))))
@@ -446,6 +461,14 @@ impl Evaluator {
                             return Err(Error::eval(message));
                         }
                         check_instantiable(scope, type_name.as_deref(), base.as_ref())?;
+                        // A module is a class, of which `new` makes an
+                        // instance as amending the module does.
+                        if let Some(module) = &base
+                            && let Some(instance) =
+                                self.amend_module_value(module, entries, scope, depth)
+                        {
+                            return instance;
+                        }
                         if let Some(Value::Object(ref base_map, Some(ref base_src))) = base {
                             check_no_elements(base_src, entries)?;
                             // Enforce open modifier: non-open classes reject new properties
@@ -536,6 +559,7 @@ impl Evaluator {
                                         kind: ObjectKind::Object,
                                         is_parsed_json: false,
                                         is_module: false,
+                                        hidden_members: None,
                                         prototype: None,
                                     }
                                 };
@@ -582,6 +606,7 @@ impl Evaluator {
                                 kind: ObjectKind::Object,
                                 is_parsed_json: false,
                                 is_module: false,
+                                hidden_members: None,
                                 prototype: None,
                             };
                             if let Value::Object(overlay_map, overlay_src) = &overlay {
@@ -649,9 +674,10 @@ impl Evaluator {
                 }
                 // An object that is still being built has no source yet; it is
                 // not a `Map`, and its members may still be coming.
-                let pending = matches!(&obj, Value::Object(members, None)
+                let pending = obj.has_no_source()
+                    && matches!(&obj, Value::Object(members, _)
                     if !matches!(scope.get(CONSTRAINED_VALUE),
-                        Some(Value::Object(checked, None)) if Arc::ptr_eq(checked, members)))
+                        Some(Value::Object(checked, _)) if Arc::ptr_eq(checked, members)))
                     && (is_this_expr(obj_expr, scope)
                         || matches!(obj_expr.as_ref(), Expr::Ident(name)
                             if name == "module" || name == "outer"));
@@ -751,6 +777,12 @@ impl Evaluator {
                         }
                         if let Some(message) = member_read_error(source.as_deref(), field) {
                             return Err(Error::eval(message));
+                        }
+                        if field == "output"
+                            && !map.contains_key("output")
+                            && let Some(output) = self.module_value_output(&obj, depth)
+                        {
+                            return output;
                         }
                         let hidden = || {
                             let source = source.as_ref()?;
@@ -908,11 +940,9 @@ impl Evaluator {
                 let holds = expect_bool(&c)?;
                 // A `when` that became this `if` is recorded as itself.
                 self.record_condition(cond.location(), holds);
-                if holds {
-                    self.eval_expr(then_expr, scope, depth + 1)
-                } else {
-                    self.eval_expr(else_expr, scope, depth + 1)
-                }
+                let result = if holds { then_expr } else { else_expr };
+                self.gives_value_of(expr, result);
+                self.eval_expr(result, scope, depth + 1)
             }
             Expr::Let(name, val_expr, body_expr) => {
                 if let Some(local) = deferred_local(val_expr) {
@@ -934,9 +964,11 @@ impl Evaluator {
                         }
                         Err(error) => return Err(error),
                     }
+                    self.gives_value_of(expr, body_expr);
                     return self.eval_expr(body_expr, &child, depth + 1);
                 }
                 let val = self.eval_expr(val_expr, scope, depth + 1)?;
+                self.gives_value_of(expr, body_expr);
                 // `_` binds nothing: the value is only checked.
                 if name == "_" {
                     return self.eval_expr(body_expr, scope, depth + 1);
@@ -1045,10 +1077,14 @@ impl Evaluator {
                 let msg = self.eval_expr(msg_expr, scope, depth + 1)?;
                 Err(Error::eval(value_to_display(&msg)))
             }
-            Expr::Trace(expr, site) => {
-                let v = self.eval_expr(expr, scope, depth + 1)?;
+            Expr::Trace(traced, site) => {
+                self.gives_value_of(expr, traced);
+                let v = self.eval_expr(traced, scope, depth + 1)?;
                 self.trace(site, &v);
                 Ok(v)
+            }
+            Expr::Constraint(read, text) if text == super::lexical::BARE_NAME => {
+                self.eval_bare_name(read, scope, depth + 1)
             }
             Expr::Constraint(inner, _) => self.eval_expr(inner, scope, depth + 1),
             Expr::Read(uri_expr, module_path) => {

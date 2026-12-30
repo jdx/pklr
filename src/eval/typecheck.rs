@@ -631,7 +631,7 @@ impl Evaluator {
         depth: usize,
     ) -> Result<bool> {
         self.type_violation = None;
-        if matches!(val, Value::Object(_, None))
+        if val.has_no_source()
             && let Some(module) = self.module_for_type_check(val, scope)
         {
             return self.eval_type_check_in(&module, ty, scope, depth, &mut Vec::new());
@@ -2152,7 +2152,7 @@ fn constraint_scope_for(scope: &Scope, val: &Value) -> Scope {
     let mut constraint_scope = scope.child();
     constraint_scope.set("this", val.clone());
     // A `Map` has no source, like an object still being built.
-    if matches!(val, Value::Object(_, None)) {
+    if val.has_no_source() {
         constraint_scope.set(CONSTRAINED_VALUE, val.clone());
     }
     match val {

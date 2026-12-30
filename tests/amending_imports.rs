@@ -91,7 +91,7 @@ fn merging_a_child_import_keeps_the_failed_members_of_the_base_import() {
     );
     write(
         "hk.pkl",
-        "amends \"mid.pkl\"\nimport \"Lib.pkl\"\nlocal other = Lib.ok\nvalue { ok2 = other }\n",
+        "amends \"mid.pkl\"\nimport \"Lib.pkl\"\nlocal other = Lib.ok\nvalue { ok = other + 1 }\n",
     );
     let result = pklr::eval_to_json(&dir.join("hk.pkl"));
     let _ = std::fs::remove_dir_all(&dir);

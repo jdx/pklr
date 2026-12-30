@@ -39,7 +39,13 @@ pub(super) fn module_props_insert(
         if scope.vars.contains_key(name)
             && let Some(slot) = Arc::make_mut(&mut scope.vars).get_mut(name)
         {
-            *slot = Value::Null;
+            match slot {
+                // The next snapshot takes its source from this one.
+                Value::Object(members, Some(source)) if source.is_module_binding() => {
+                    *members = Arc::default();
+                }
+                slot => *slot = Value::Null,
+            }
         }
     }
     Arc::make_mut(properties).insert(key.into(), value);
@@ -570,6 +576,52 @@ pub(super) fn merge_partial_module_values(base: &Value, current: &Value) -> Opti
     Some(Value::Object(Arc::new(merged), source))
 }
 
+/// The expression whose value is that of a mapping entry: a branch of an `if`,
+/// the body of a `let` and what is traced give theirs.
+#[derive(Clone, Copy)]
+pub(super) struct EntryResult {
+    /// The address of the expression, which is not evaluated again meanwhile.
+    expr: usize,
+    /// Whether it amends the mapping's default: it is a body, or a `new` without
+    /// a type, which pkl infers from the default.
+    amends_default: bool,
+}
+
+impl Evaluator {
+    /// Evaluates the value of a mapping entry, and tells whether it amends the
+    /// mapping's default.
+    fn eval_entry_value(
+        &mut self,
+        expr: &Expr,
+        scope: &Scope,
+        depth: usize,
+    ) -> (Result<Value>, bool) {
+        let result = EntryResult {
+            expr: std::ptr::from_ref(expr) as usize,
+            amends_default: matches!(expr, Expr::New(None, ..))
+                || mapping_entry_body(expr).is_some(),
+        };
+        let around = self.entry_result.replace(result);
+        let value = self.eval_expr(expr, scope, depth);
+        let result = std::mem::replace(&mut self.entry_result, around).unwrap_or(result);
+        (value, result.amends_default)
+    }
+
+    /// Notes that the value of `expr` is the one of `result`, about to be
+    /// evaluated.
+    #[inline]
+    pub(super) fn gives_value_of(&mut self, expr: &Expr, result: &Expr) {
+        if let Some(entry) = &mut self.entry_result
+            && entry.expr == std::ptr::from_ref(expr) as usize
+        {
+            *entry = EntryResult {
+                expr: std::ptr::from_ref(result) as usize,
+                amends_default: matches!(result, Expr::New(None, ..) | Expr::ObjectBody(_)),
+            };
+        }
+    }
+}
+
 pub(super) fn mapping_entry_body(expr: &Expr) -> Option<&[Entry]> {
     match expr {
         Expr::ObjectBody(body) => Some(body),
@@ -673,6 +725,7 @@ pub(super) fn mapping_source() -> ObjectSource {
         kind: ObjectKind::Mapping,
         is_parsed_json: false,
         is_module: false,
+        hidden_members: None,
         prototype: None,
     }
 }
@@ -1468,7 +1521,7 @@ impl Evaluator {
                                 validate_new_object_body(type_name, body, src)?;
                             }
                             let mut result = if let Some(default_entries) =
-                                explicit_default_entries.as_ref()
+                                explicit_default_entries.as_ref().filter(|_| !is_typed_new)
                             {
                                 let mut overlay_entries = default_entries.to_vec();
                                 overlay_entries.extend(body.iter().cloned());
@@ -1514,8 +1567,9 @@ impl Evaluator {
                                     entry_scope,
                                     depth,
                                 )?
-                            } else if let Some(Value::Object(explicit_map, _)) =
-                                explicit_default.as_ref()
+                            } else if !is_typed_new
+                                && let Some(Value::Object(explicit_map, _)) =
+                                    explicit_default.as_ref()
                                 && type_default.is_some()
                             {
                                 ev.eval_object_body_over_template(
@@ -1561,6 +1615,7 @@ impl Evaluator {
                                         kind: ObjectKind::Object,
                                         is_parsed_json: false,
                                         is_module: false,
+                                        hidden_members: None,
                                         prototype: None,
                                     },
                                 };
@@ -1568,10 +1623,15 @@ impl Evaluator {
                             }
                             result
                         } else {
-                            let val = ev.eval_expr(val_expr, entry_scope, depth + 1);
+                            let (val, amends_default) =
+                                ev.eval_entry_value(val_expr, entry_scope, depth + 1);
                             let val = ev.defer_member_error(val)?;
                             apply_mapping_entry_template(
-                                default_template.map(|(_, template)| template),
+                                // Only a body amends the default: a value that is
+                                // assigned is the entry as it is.
+                                default_template
+                                    .filter(|_| amends_default)
+                                    .map(|(_, template)| template),
                                 val,
                                 value_type_names,
                                 type_defaults,

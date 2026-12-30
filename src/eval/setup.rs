@@ -136,6 +136,10 @@ impl Evaluator {
             open_bodies: Vec::new(),
             settled_bodies: Vec::new(),
             failed_seen: false,
+            late_failures: None,
+            module_copies: Vec::new(),
+            entry_result: None,
+            output_namespace: None,
             defer_unresolved_names: false,
             unresolved_deferred: 0,
             last_unresolved: String::new(),
@@ -171,6 +175,7 @@ impl Evaluator {
             external_properties: BTreeMap::default(),
             module_scopes: HashMap::default(),
             inherited_bases: HashMap::default(),
+            module_values: Default::default(),
             scope_keys: HashMap::default(),
             layered_scopes: HashMap::default(),
             rendered_member_failed: false,
@@ -434,9 +439,13 @@ impl Evaluator {
         clear_names();
         self.module_scopes.clear();
         self.inherited_bases.clear();
+        self.module_values = Default::default();
         self.scope_keys.clear();
         self.layered_scopes.clear();
         self.rendered_member_failed = false;
+        self.late_failures = None;
+        self.module_copies.clear();
+        self.output_namespace = None;
         self.module_methods.clear();
         self.reflected_modules.clear();
         self.partly_failing_imports.clear();
@@ -547,6 +556,7 @@ impl Evaluator {
             std::mem::take(&mut self.resource_cache),
             std::mem::take(&mut self.module_scopes),
             std::mem::take(&mut self.layered_scopes),
+            std::mem::take(&mut self.module_values),
             (
                 std::mem::take(&mut self.module_methods),
                 std::mem::take(&mut self.reflected_modules),
@@ -557,7 +567,7 @@ impl Evaluator {
             self.module_output.take(),
             std::mem::take(&mut self.mapping_key_values),
             std::mem::take(&mut self.deferred_const),
-            self.last_coerced.take(),
+            (self.last_coerced.take(), self.late_failures.take()),
             std::mem::take(&mut self.refs),
             std::mem::take(&mut self.module_declarations),
             std::mem::take(&mut self.parsed_declarations),

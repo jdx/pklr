@@ -643,6 +643,7 @@ impl Evaluator {
         // An outer Mapping union selects one alternative for the whole
         // mapping, not independently for each entry. A nested union remains
         // part of its key or value type and is handled by eval_type_check.
+        let mut failed_entry = None;
         for (key_ty, value_ty) in &pairs {
             let key_checkable = type_is_runtime_checkable(key_ty, scope);
             let value_checkable = type_is_runtime_checkable(value_ty, scope);
@@ -657,6 +658,10 @@ impl Evaluator {
                     || (value_checkable
                         && !self.eval_type_check(entry, value_ty, scope, depth + 1)?)
                 {
+                    // An entry that failed has an error of its own to report.
+                    if let Value::Failed(message) = entry {
+                        failed_entry.get_or_insert_with(|| message.clone());
+                    }
                     alternative_matches = false;
                     break;
                 }
@@ -664,6 +669,9 @@ impl Evaluator {
             if alternative_matches {
                 return Ok(());
             }
+        }
+        if let Some(message) = failed_entry {
+            return Err(Error::Eval(message));
         }
         let (stored_key, entry) = entries.iter().next().expect("non-empty Mapping mismatch");
         let key = self
@@ -1164,6 +1172,9 @@ pub(super) fn check_instantiable(
         Some(Value::Object(_, Some(source)))
             if !type_name.contains('.')
                 && source.type_name.as_deref() != Some(type_name)
+                // The name an import binds is the type of that module.
+                && !source.is_module
+                && !super::module_value::is_private_name(type_name)
                 && scope.get_type_alias(type_name).is_none()
                 && scope.get(&type_alias_marker(type_name)).is_none()
                 // Module metadata is carried on a source without entries,

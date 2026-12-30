@@ -25,7 +25,7 @@ impl Evaluator {
         }
         // A module body binds `this` to a source-less object that does not
         // name its class; the module does.
-        let receiver = if matches!(scope.get("this"), Some(Value::Object(_, None)) | None) {
+        let receiver = if scope.get("this").is_none_or(Value::has_no_source) {
             "module"
         } else {
             "this"
@@ -175,10 +175,14 @@ impl Evaluator {
             }
             if method == "getClass" && evaled_args.is_empty() {
                 // The module's value names its class only here, where it is asked.
-                if let (Expr::Ident(name), Value::Object(props, None)) = (obj_expr.as_ref(), &obj)
+                if let (Expr::Ident(name), Value::Object(props, _)) = (obj_expr.as_ref(), &obj)
                     && name == "module"
+                    && obj.has_no_source()
                 {
                     return stdlib::get_class(&self.module_with_class(props, scope));
+                }
+                if let Some(module) = self.module_value_with_class(&obj) {
+                    return stdlib::get_class(&module);
                 }
                 return stdlib::get_class(&obj);
             }
@@ -228,10 +232,14 @@ impl Evaluator {
                 return Ok(result);
             }
             if method == "getClass" && evaled_args.is_empty() {
-                if let (Expr::Ident(name), Value::Object(props, None)) = (obj_expr.as_ref(), &obj)
+                if let (Expr::Ident(name), Value::Object(props, _)) = (obj_expr.as_ref(), &obj)
                     && name == "module"
+                    && obj.has_no_source()
                 {
                     return stdlib::get_class(&self.module_with_class(props, scope));
+                }
+                if let Some(module) = self.module_value_with_class(&obj) {
+                    return stdlib::get_class(&module);
                 }
                 return stdlib::get_class(&obj);
             }
@@ -368,12 +376,19 @@ impl Evaluator {
 
         // Lambda call
         if let Value::Lambda(params, body, captured) = func_val {
-            let mut call_scope = Scope::for_call(&captured);
+            let mut call_scope = self.call_scope(&captured)?;
             // If we're inside a method call context (scope has `this` as an Object),
             // layer the instance's properties so local functions see overridden values
             if let Some(this @ Value::Object(this_map, _)) = scope.get("this") {
                 for (k, v) in this_map.iter() {
                     call_scope.set(k, v.clone());
+                }
+                // A method of the receiver reads those as its own members,
+                // which a function of the module does not.
+                if let Expr::Ident(name) = func_expr
+                    && self.is_method_of_object(this, name, &captured)
+                {
+                    call_scope.is_call = false;
                 }
                 // A `local` method of the receiver's class reads the receiver's
                 // `hidden` members too, which are not in its member map, and
@@ -465,7 +480,7 @@ impl Evaluator {
             if let Some(message) = self.lambda_guard_error(captured) {
                 return Err(Error::eval(message.to_string()));
             }
-            let mut call_scope = Scope::for_call(captured);
+            let mut call_scope = self.call_scope(captured)?;
             // Layer in all instance properties, including lambdas, so local
             // functions called by this method see overrides.
             for (k, v) in map.iter() {
@@ -990,7 +1005,7 @@ impl Evaluator {
                 if let Some(message) = self.lambda_guard_error(captured) {
                     return Err(Error::eval(message.to_string()));
                 }
-                let mut call_scope = Scope::for_call(captured);
+                let mut call_scope = self.call_scope(captured)?;
                 for (param, arg) in params.iter().zip(args.iter()) {
                     call_scope.declare(param, arg.clone());
                 }
@@ -1041,7 +1056,7 @@ impl Evaluator {
         if let Some(message) = self.lambda_guard_error(captured) {
             return Err(Error::eval(message.to_string()));
         }
-        let mut call_scope = Scope::for_call(captured);
+        let mut call_scope = self.call_scope(captured)?;
         if let Some(Value::Object(this_map, _)) = caller.get("this") {
             for (k, v) in this_map.iter() {
                 if call_scope.get(k).is_none() {
@@ -1107,7 +1122,7 @@ impl Evaluator {
             }
             // A module's `super` is a plain view of its base's members.
             None => {
-                if !matches!(scope.get("this"), Some(Value::Object(_, None)))
+                if !scope.get("this").is_some_and(Value::has_no_source)
                     && (map.is_empty() || scope.get(SUPER_MODULE_NAME).is_none())
                 {
                     return Ok(None);
@@ -1161,7 +1176,7 @@ impl Evaluator {
         if let Some(message) = self.lambda_guard_error(captured) {
             return Err(Error::eval(message.to_string()));
         }
-        let mut call_scope = Scope::for_call(captured);
+        let mut call_scope = self.call_scope(captured)?;
         if let Some(this @ Value::Object(this_map, _)) = caller.get("this") {
             // Only the base's members late bind: a `local` of the declaring
             // module is lexical, and a same-named child member leaves it be.
@@ -1229,7 +1244,7 @@ impl Evaluator {
             if let Some(message) = self.lambda_guard_error(captured) {
                 return Err(Error::eval(message.to_string()));
             }
-            let mut scope = Scope::for_call(captured);
+            let mut scope = self.call_scope(captured)?;
             for (param, arg) in params.iter().zip(args.iter()) {
                 scope.declare(param, arg.clone());
             }
@@ -1393,12 +1408,13 @@ fn dynamic_elements_method(
 fn without_class_members(map: &Arc<ObjectMap>, source: Option<&ObjectSource>) -> Arc<ObjectMap> {
     let marked =
         |value: &Value| matches!(value, Value::Object(_, Some(s)) if s.declared_as.is_some());
-    if !map.values().any(marked) {
+    let hides = |key: &str| source.is_some_and(|source| source.hides(key));
+    if !map.values().any(marked) && !map.keys().any(|key| hides(key)) {
         return map.clone();
     }
     Arc::new(
         map.iter()
-            .filter(|(key, value)| !value.is_class_member(key, source))
+            .filter(|(key, value)| !value.is_class_member(key, source) && !hides(key))
             .map(|(key, value)| (key.clone(), value.clone().into_entry_value()))
             .collect(),
     )
@@ -1514,11 +1530,11 @@ impl Evaluator {
             {
                 stdlib::render::class_display_name(source)
             }
+            obj if receiver == "this" && obj.has_no_source() => "Dynamic".to_string(),
             Value::Object(_, source @ Some(_)) => {
                 object_class_name(source.as_deref(), Some(&self.module_names))
             }
             // An object that is still being built has no source yet.
-            Value::Object(_, None) if receiver == "this" => "Dynamic".to_string(),
             obj => pkl_class_name(obj),
         };
         Error::eval(format!("Cannot find method `{method}` in class `{class}`."))
@@ -1604,9 +1620,7 @@ impl Evaluator {
 /// module that declared it.
 #[inline(never)]
 fn rebind_module_this(call_scope: &mut Scope, this: &Value, captured: &ScopeMap) {
-    if matches!(this, Value::Object(_, None))
-        && matches!(captured.get("this"), Some(Value::Object(_, None)))
-    {
+    if this.has_no_source() && captured.get("this").is_some_and(Value::has_no_source) {
         call_scope.set("this", this.clone());
     }
 }

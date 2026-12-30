@@ -336,6 +336,7 @@ pub(super) fn parsed_object(map: ObjectMap, use_mapping: bool) -> Value {
         },
         is_parsed_json: true,
         is_module: false,
+        hidden_members: None,
         prototype: None,
     };
     Value::Object(Arc::new(map), Some(Arc::new(source)))

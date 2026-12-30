@@ -1018,16 +1018,16 @@ impl Evaluator {
         };
         let with_class;
         let source = match source {
-            Some(source) => Some(source),
-            None if import.is_some() => import,
-            None if is_module_binding => {
+            Some(source) if !source.is_module_binding() => Some(source),
+            _ if import.is_some() => import,
+            _ if is_module_binding => {
                 with_class = self.module_with_class(props, scope);
                 match &with_class {
                     Value::Object(_, source) => source.as_ref(),
                     _ => None,
                 }
             }
-            None => None,
+            _ => None,
         };
         let identity = source
             .and_then(|source| source.type_identity.as_deref())

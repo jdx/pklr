@@ -150,6 +150,10 @@ pub(crate) struct Scope {
     /// body never names it can leave it out of what it captures.
     pub(super) this_aliases: Arc<FxHashSet<Name>>,
     pub(super) type_namespace: Option<String>,
+    /// Whether this level holds what a call binds: its arguments, which are
+    /// declared, and the members of its receiver, which are not. Not set for a
+    /// method that another one of its object calls by name.
+    pub(super) is_call: bool,
     /// The module whose type aliases this scope holds, when it was built to
     /// walk one (see `alias_in_module`). An alias that module inherits is
     /// walked in the module that declares it.
@@ -242,6 +246,7 @@ impl Default for Scope {
             declared: Arc::clone(&empty.declared),
             this_aliases: Arc::clone(&empty.this_aliases),
             type_namespace: None,
+            is_call: false,
             alias_module: None,
             receiver_entries: None,
             receiver_list_base: None,
@@ -277,6 +282,7 @@ impl Scope {
             }
         }
         let mut call = scope.child();
+        call.is_call = true;
         if let Some(this) = refreshed_listing_this(captured) {
             for name in listing_aliases(captured) {
                 call.set(name, this.clone());
@@ -461,6 +467,7 @@ impl Scope {
     pub(super) fn child(&self) -> Self {
         Self {
             type_namespace: self.type_namespace.clone(),
+            is_call: false,
             alias_module: self.alias_module.clone(),
             receiver_entries: self.receiver_entries.clone(),
             receiver_list_base: self.receiver_list_base,
@@ -988,6 +995,7 @@ struct PendingScope {
 impl PendingScope {
     fn flatten(self) -> SourceScopeParts {
         let mut values = self.scope.flatten();
+        self.scope.record_inner_bindings(&mut values);
         for name in &self.hidden_values {
             values.shift_remove(&**name);
         }
@@ -1258,9 +1266,11 @@ pub(super) fn capture_scope_names<'a>(
 }
 
 pub(super) fn capture_scope(scope: &Scope) -> CapturedScope {
+    let mut values = scope.flatten();
+    scope.record_inner_bindings(&mut values);
     CapturedScope {
         header: HeaderScope::default(),
-        values: scope.flatten(),
+        values,
         declared: scope.flatten_declared(),
         body_members: HashSet::default(),
         module_identities: scope.flatten_module_identities(),
@@ -1667,10 +1677,16 @@ fn same_value(a: &Value, b: &Value) -> bool {
 /// amendment resolve names in the scope where the amendment was declared.
 /// Both scopes keep which of their names were declared in a body, so an entry's
 /// inherited members still resolve after those names.
-pub(super) fn mapping_amendment_scopes(source: &ObjectSource, current: &Scope) -> (Scope, Scope) {
+pub(super) fn mapping_amendment_scopes(
+    evaluator: &super::Evaluator,
+    source: &ObjectSource,
+    current: &Scope,
+) -> (Scope, Scope) {
     let captured = source.scope();
     let captured_declared = source.scope_declared();
     let current_declared = current.flatten_declared();
+    let mut current_values = current.flatten();
+    current.record_inner_bindings(&mut current_values);
     let mut inherited = Scope::default();
     for (key, value) in captured {
         if captured_declared.contains(&**key) {
@@ -1679,7 +1695,7 @@ pub(super) fn mapping_amendment_scopes(source: &ObjectSource, current: &Scope) -
             inherited.set_name(key.clone(), value.clone());
         }
     }
-    for (key, value) in current.flatten() {
+    for (key, value) in current_values.clone() {
         if inherited.get(&key).is_none() {
             if current_declared.contains(&*key) {
                 inherited.declare_name(key, value);
@@ -1693,7 +1709,7 @@ pub(super) fn mapping_amendment_scopes(source: &ObjectSource, current: &Scope) -
     }
 
     let mut amendment = inherited.clone();
-    for (key, value) in current.flatten() {
+    for (key, value) in current_values.clone() {
         if current_declared.contains(&*key) {
             amendment.declare_name(key, value);
         } else {
@@ -1704,6 +1720,10 @@ pub(super) fn mapping_amendment_scopes(source: &ObjectSource, current: &Scope) -
     for (key, ty) in current.flatten_type_aliases() {
         amendment.set_type_alias(key, ty);
     }
+    inherited.merge_inner_bindings(captured, &current_values, |_| false);
+    amendment.merge_inner_bindings(&current_values, captured, |_| false);
+    evaluator.poison_lost_members(&mut inherited, captured);
+    evaluator.poison_lost_members(&mut amendment, &current_values);
     // The inherited entries' headers read what they did where they were
     // written.
     inherited.generator_header = source.scope_header().0.clone();

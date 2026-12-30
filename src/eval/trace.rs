@@ -111,12 +111,17 @@ fn write_trace_value(value: &Value, out: &mut String, top: bool) {
             // A Dynamic with members and elements prints its members first,
             // then its elements, as `toString()` does.
             let elements: &[Value] = source.as_ref().map_or(&[], |source| &source.elements);
-            if map.is_empty() && elements.is_empty() {
+            let mut members = map
+                .iter()
+                .filter(|(key, _)| !source.as_ref().is_some_and(|source| source.hides(key)))
+                .peekable();
+            let has_members = members.peek().is_some();
+            if !has_members && elements.is_empty() {
                 out.push_str("{}");
                 return;
             }
             out.push_str("{ ");
-            for (i, (key, member)) in map.iter().enumerate() {
+            for (i, (key, member)) in members.enumerate() {
                 if i > 0 {
                     out.push_str("; ");
                 }
@@ -143,7 +148,7 @@ fn write_trace_value(value: &Value, out: &mut String, top: bool) {
                 }
             }
             for (i, element) in elements.iter().enumerate() {
-                if i > 0 || !map.is_empty() {
+                if i > 0 || has_members {
                     out.push_str("; ");
                 }
                 write_trace_value(element, out, true);
@@ -281,6 +286,7 @@ mod tests {
                 kind: crate::value::ObjectKind::Dynamic,
                 is_parsed_json: false,
                 is_module: false,
+                hidden_members: None,
                 prototype: None,
             };
             Value::Object(Arc::new(members), Some(Arc::new(source)))

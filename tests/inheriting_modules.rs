@@ -1,0 +1,1373 @@
+//! What a module may read, amend and assign of the module it amends or
+//! extends. Every case was compared with pkl 0.33.2.
+
+#![cfg(feature = "native-io")]
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Evaluates the last of `files`, a base module and those that inherit it.
+fn eval(files: &[(&str, &str)]) -> Result<serde_json::Value, String> {
+    eval_with(files, pklr::eval_to_json)
+}
+
+fn eval_with<T>(
+    files: &[(&str, &str)],
+    eval: impl Fn(&std::path::Path) -> pklr::Result<T>,
+) -> Result<T, String> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "pklr-inheriting-modules-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, source) in files {
+        std::fs::write(dir.join(name), source).unwrap();
+    }
+    let (main, _) = files.last().unwrap();
+    let result = eval(&dir.join(main)).map_err(|error| error.to_string());
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+#[track_caller]
+fn fails_with(files: &[(&str, &str)], message: &str) {
+    match eval(files) {
+        Ok(json) => panic!("{files:?} gave {json}, not {message:?}"),
+        Err(error) => assert!(error.contains(message), "{files:?}: {error}"),
+    }
+}
+
+const NAMES: &str = r#"
+open module base
+class C { port: Int = 5; q: Int = 0 }
+port: Int = 8080
+name: String = "n"
+lines: Listing<String>
+m: Mapping<String, String>
+c: C
+d: Dynamic
+function f(x) = x + 1
+"#;
+
+// A bare name inside an object body does not see what the module only
+// inherits (jdx/pklr#602).
+#[test]
+fn an_object_body_does_not_see_an_inherited_member_by_its_bare_name() {
+    for (body, name) in [
+        ("lines { \"\\(port)\" }", "property `port`"),
+        ("m { [\"a\"] = name }", "property `name`"),
+        (
+            "local l = new Listing<String> { \"\\(port)\" }\nlines = l",
+            "property `port`",
+        ),
+        ("d { x { y = port } }", "property `port`"),
+        ("d { p = List(1).map((x) -> x + port) }", "property `port`"),
+        ("d { p = let (z = port) z }", "property `port`"),
+        (
+            "local class K { z = port }\nd { k = new K {} }",
+            "property `port`",
+        ),
+        ("output { text = \"\\(port)\" }", "property `port`"),
+        ("d { p = f(1) }", "method `f`"),
+        ("lines { \"\\(f(1))\" }", "method `f`"),
+    ] {
+        for inherits in ["amends", "extends"] {
+            let child = format!("{inherits} \"base.pkl\"\n{body}\n");
+            fails_with(
+                &[("base.pkl", NAMES), ("child.pkl", &child)],
+                &format!("Cannot find {name}."),
+            );
+        }
+    }
+}
+
+#[test]
+fn the_error_of_a_bare_inherited_name_says_how_to_read_it() {
+    let child = "amends \"base.pkl\"\nm { [\"a\"] = name }\n";
+    fails_with(
+        &[("base.pkl", NAMES), ("child.pkl", child)],
+        "use `module.name` here",
+    );
+}
+
+#[test]
+fn names_an_object_body_does_see_still_resolve() {
+    for (body, member, expected) in [
+        // At the top of the module, `this` is the module.
+        ("name = \"\\(port)\"", "name", serde_json::json!("8080")),
+        (
+            "name = List(1).map((x) -> x + port).join(\"\")",
+            "name",
+            serde_json::json!("8081"),
+        ),
+        // So it is for the keys, spreads, conditions and collections of a body.
+        ("m { [name] = \"x\" }", "m", serde_json::json!({"n": "x"})),
+        ("lines { ...List(name) }", "lines", serde_json::json!(["n"])),
+        (
+            "lines { when (port > 1) { \"x\" } }",
+            "lines",
+            serde_json::json!(["x"]),
+        ),
+        (
+            "lines { for (i in List(port)) { \"\\(i)\" } }",
+            "lines",
+            serde_json::json!(["8080"]),
+        ),
+        // What the module declares itself is in scope.
+        (
+            "port = 1\nlines { \"\\(port)\" }",
+            "lines",
+            serde_json::json!(["1"]),
+        ),
+        (
+            "local l = port\nlines { \"\\(l)\" }",
+            "lines",
+            serde_json::json!(["8080"]),
+        ),
+        (
+            "local function g() = f(port)\nd { p = g() }",
+            "d",
+            serde_json::json!({"p": 8081}),
+        ),
+        // Otherwise the name is a member of `this`.
+        (
+            "c { q = port }",
+            "c",
+            serde_json::json!({"port": 5, "q": 5}),
+        ),
+        ("d { p = module.port }", "d", serde_json::json!({"p": 8080})),
+        (
+            "d { for (port in List(4)) { new { z = port } } }",
+            "d",
+            serde_json::json!([{"z": 4}]),
+        ),
+    ] {
+        let child = format!("amends \"base.pkl\"\n{body}\n");
+        let json = eval(&[("base.pkl", NAMES), ("child.pkl", &child)]);
+        assert_eq!(
+            json.map(|json| json[member].clone()),
+            Ok(expected),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn a_base_name_wins_over_an_inherited_function() {
+    let base = "import \"pkl:base\"\nfunction Regex(p) = base.Regex(p)\nd: Dynamic\n";
+    let child = "amends \"base.pkl\"\nd { p = Regex(\"a\").pattern }\n";
+    let json = eval(&[("base.pkl", base), ("child.pkl", child)]).unwrap();
+    assert_eq!(json["d"]["p"], "a");
+}
+
+const NULLS: &str = r#"
+open module base
+class Tls { certificate: String = "d" }
+explicit: Tls? = null
+implied: Tls?
+list: Listing<String>? = null
+dynamic: Dynamic? = null
+port: Int = 1
+"#;
+
+// Amending an explicit `null` makes a `Dynamic` (jdx/pklr#603).
+#[test]
+fn amending_an_inherited_explicit_null_makes_a_dynamic() {
+    let tls = "Expected value of type `base#Tls`, but got type `Dynamic`.";
+    let between = ("between.pkl", "amends \"base.pkl\"\nport = 2\n");
+    for (child, message) in [
+        ("amends \"base.pkl\"\nexplicit { certificate = \"x\" }", tls),
+        ("amends \"base.pkl\"\nexplicit {}", tls),
+        (
+            "amends \"base.pkl\"\nexplicit = new { certificate = \"x\" }",
+            tls,
+        ),
+        (
+            "extends \"base.pkl\"\nexplicit { certificate = \"x\" }",
+            tls,
+        ),
+        (
+            "amends \"between.pkl\"\nexplicit { certificate = \"x\" }",
+            tls,
+        ),
+        (
+            "amends \"base.pkl\"\nlist { \"x\" }",
+            "Expected value of type `Listing`, but got type `Dynamic`.",
+        ),
+    ] {
+        fails_with(
+            &[("base.pkl", NULLS), between, ("child.pkl", child)],
+            message,
+        );
+    }
+}
+
+#[test]
+fn a_nullable_property_without_an_explicit_null_amends_its_type() {
+    let x = serde_json::json!({"certificate": "x"});
+    for (body, member, expected) in [
+        ("implied { certificate = \"x\" }", "implied", &x),
+        ("implied = new { certificate = \"x\" }", "implied", &x),
+        ("explicit = new Tls { certificate = \"x\" }", "explicit", &x),
+        ("dynamic { certificate = \"x\" }", "dynamic", &x),
+    ] {
+        let child = format!("amends \"base.pkl\"\n{body}\n");
+        let json = eval(&[("base.pkl", NULLS), ("child.pkl", &child)]);
+        assert_eq!(
+            json.map(|json| json[member].clone()),
+            Ok(expected.clone()),
+            "{body}"
+        );
+    }
+}
+
+const TYPED: &str = r#"
+open module base
+port: UInt16 = 8080
+level: "info"|"warn" = "info"
+count: Int = 1
+max: Int = 10
+low: Int(this <= max) = 5
+hidden secret: Int(this < 5) = 1
+"#;
+
+// A value is checked however far out it was assigned (jdx/pklr#604).
+#[test]
+fn a_value_is_checked_when_the_module_assigning_it_is_inherited() {
+    for (assigned, message) in [
+        (
+            "port = 99999",
+            "Type constraint `isBetween(0, 65535)` violated.",
+        ),
+        (
+            "level = \"loud\"",
+            "Expected value of type `\"info\"|\"warn\"`",
+        ),
+        (
+            "count = \"many\"",
+            "Expected value of type `Int`, but got type `String`.",
+        ),
+    ] {
+        for inherits in ["amends", "extends"] {
+            let values = format!("open module values\n{inherits} \"base.pkl\"\n{assigned}\n");
+            let values = match inherits {
+                "amends" => values.replace("open module values\n", ""),
+                _ => values,
+            };
+            let base = ("base.pkl", TYPED);
+            let values = ("values.pkl", values.as_str());
+            let top = ("top.pkl", "amends \"values.pkl\"\n");
+            fails_with(&[base, values, top], message);
+            fails_with(
+                &[base, values, top, ("far.pkl", "amends \"top.pkl\"\n")],
+                message,
+            );
+            // A replacement of another member does not hide it.
+            let other = ("top.pkl", "amends \"values.pkl\"\nmax = 11\n");
+            fails_with(&[base, values, other], message);
+        }
+    }
+}
+
+#[test]
+fn a_default_of_an_inherited_module_is_checked() {
+    let base = "port: UInt16 = 99999\n";
+    fails_with(
+        &[("base.pkl", base), ("child.pkl", "amends \"base.pkl\"\n")],
+        "Type constraint `isBetween(0, 65535)` violated.",
+    );
+    // Its constraint reads the members of the module that inherits it.
+    fails_with(
+        &[
+            ("base.pkl", TYPED),
+            ("child.pkl", "amends \"base.pkl\"\nmax = 3\n"),
+        ],
+        "Type constraint `this <= max` violated.",
+    );
+}
+
+#[test]
+fn an_inherited_value_that_breaks_its_type_fails_only_where_it_is_read() {
+    let base = ("base.pkl", TYPED);
+    let values = (
+        "values.pkl",
+        "amends \"base.pkl\"\nport = 99999\nsecret = 9\n",
+    );
+    let replaced = ("top.pkl", "amends \"values.pkl\"\nport = 1\n");
+    assert_eq!(eval(&[base, values, replaced]).unwrap()["port"], 1);
+    let count = ("top.pkl", "import \"values.pkl\" as v\nx = v.count\n");
+    assert_eq!(
+        eval(&[base, values, count]),
+        Ok(serde_json::json!({"x": 1}))
+    );
+    let output = (
+        "top.pkl",
+        "amends \"values.pkl\"\noutput { value = module.count }\n",
+    );
+    assert_eq!(eval(&[base, values, output]), Ok(serde_json::json!(1)));
+}
+
+// Findings of the review of the three fixes above.
+#[test]
+fn a_local_does_not_replace_the_inherited_value_that_is_checked() {
+    let values = ("values.pkl", "amends \"base.pkl\"\nport = 99999\n");
+    let top = ("top.pkl", "amends \"values.pkl\"\nlocal port = 1\n");
+    fails_with(
+        &[("base.pkl", TYPED), values, top],
+        "Type constraint `isBetween(0, 65535)` violated.",
+    );
+}
+
+#[test]
+fn an_inherited_value_is_checked_against_the_type_its_module_names() {
+    for declared in [
+        "typealias T = Int(this > 0)",
+        "local typealias T = Int(this > 0)",
+    ] {
+        for own in [
+            "typealias T = String",
+            "local typealias T = Int",
+            "class T {}",
+        ] {
+            let child = format!("extends \"base.pkl\"\n{own}\n");
+            let base = |x: i32| format!("open module base\n{declared}\nx: T = {x}\n");
+            let (bad, good) = (base(-1), base(1));
+            if !(own.starts_with("class") || own.starts_with("typealias"))
+                || declared.starts_with("local")
+            {
+                fails_with(
+                    &[("base.pkl", &bad), ("child.pkl", &child)],
+                    "Type constraint `this > 0` violated.",
+                );
+                let json = eval(&[("base.pkl", &good), ("child.pkl", &child)]).unwrap();
+                assert_eq!(json["x"], 1, "{declared}, {own}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_computed_null_is_an_explicit_null() {
+    let base = "class T { x: String }\nhidden off = true\n\
+                t: T? = if (off) null else new T { x = \"x\" }\n";
+    let base = ("base.pkl", base);
+    fails_with(
+        &[
+            base,
+            ("child.pkl", "amends \"base.pkl\"\nt { x = \"y\" }\n"),
+        ],
+        "Expected value of type `base#T`, but got type `Dynamic`.",
+    );
+    let on = "amends \"base.pkl\"\noff = false\nt { x = \"y\" }\n";
+    let json = eval(&[base, ("child.pkl", on)]).unwrap();
+    assert_eq!(json["t"]["x"], "y");
+}
+
+#[test]
+fn an_amended_null_is_checked_against_the_type_its_module_names() {
+    let base = "open module base\nlocal typealias T = Dynamic(this.toMap().length < 2)\n\
+                typealias U = Dynamic\nt: T? = null\nu: U? = null\n";
+    let base = ("base.pkl", base);
+    let child = "extends \"base.pkl\"\nlocal typealias U = Int\nt { a = 1 }\nu { a = 5 }\n";
+    let json = eval(&[base, ("child.pkl", child)]).unwrap();
+    assert_eq!(json, serde_json::json!({"t": {"a": 1}, "u": {"a": 5}}));
+    let child = "extends \"base.pkl\"\nlocal typealias T = Dynamic\nt { a = 1; b = 2 }\n";
+    fails_with(
+        &[base, ("child.pkl", child)],
+        "Type constraint `this.toMap().length < 2` violated.",
+    );
+}
+
+#[test]
+fn a_failed_member_the_output_does_not_read_does_not_fail_it() {
+    for body in ["explicit {}", "port = throw(\"x\")"] {
+        let child = format!("amends \"base.pkl\"\n{body}\noutput {{ value = 1 }}\n");
+        let json = eval(&[("base.pkl", NULLS), ("child.pkl", &child)]);
+        assert_eq!(json, Ok(serde_json::json!(1)), "{body}");
+        let child = format!("amends \"base.pkl\"\n{body}\noutput {{ value = module }}\n");
+        assert!(
+            eval(&[("base.pkl", NULLS), ("child.pkl", &child)]).is_err(),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn a_failed_entry_does_not_rule_out_a_later_alternative_of_a_mapping_union() {
+    let base = "m: *Mapping<Int, Int>|Mapping<String, Any> = new Mapping<String, Any> {}\n";
+    let child = "amends \"base.pkl\"\nm { [\"bad\"] = name; [\"ok\"] = 1 }\n\
+                 output { value = module.m[\"ok\"] }\n";
+    assert!(eval(&[("base.pkl", base), ("child.pkl", child)]).is_ok());
+}
+
+#[test]
+fn a_type_names_what_the_module_declaring_it_does_in_a_longer_chain() {
+    let base = "open module base\nlocal typealias T = Int(this > 0)\n\
+                class K { n: Int = 1 }\nx: T = 5\nk: K = new K {}\n";
+    let base = ("base.pkl", base);
+    let middle = (
+        "middle.pkl",
+        "open module middle\nextends \"base.pkl\"\nlocal typealias T = String\n",
+    );
+    for own in ["local typealias T = Boolean", "local class K { z = 1 }"] {
+        let child = format!("extends \"middle.pkl\"\n{own}\n");
+        let json = eval(&[base, middle, ("child.pkl", &child)]).unwrap();
+        assert_eq!(json, serde_json::json!({"x": 5, "k": {"n": 1}}), "{own}");
+    }
+}
+
+#[test]
+fn an_output_that_uses_the_module_meets_an_inherited_value_of_the_wrong_type() {
+    let base = ("base.pkl", "port: UInt16 = 1\nn = 2\n");
+    let values = ("values.pkl", "amends \"base.pkl\"\nport = 99999\n");
+    for value in [
+        "module",
+        "module.port",
+        "m",
+        "List(module)",
+        "module.toMap().keys",
+    ] {
+        let top =
+            format!("amends \"values.pkl\"\nlocal m = module\noutput {{ value = {value} }}\n");
+        fails_with(
+            &[base, values, ("top.pkl", &top)],
+            "Type constraint `isBetween(0, 65535)` violated.",
+        );
+    }
+    for value in ["module.n", "\"\\(module.n)\".toInt()"] {
+        let top = format!("amends \"values.pkl\"\noutput {{ value = {value} }}\n");
+        let json = eval(&[base, values, ("top.pkl", &top)]);
+        assert_eq!(json, Ok(serde_json::json!(2)), "{value}");
+    }
+}
+
+#[test]
+fn a_class_reads_what_its_parent_class_declares_but_not_what_the_module_inherits() {
+    let base = ("base.pkl", "open module base\nconst port = 8080\n");
+    let class = |member: &str| {
+        format!(
+            "extends \"base.pkl\"\nopen class A {{ port = 5; function f() = 3 }}\n\
+             open class M extends A {{}}\nclass B extends M {{ {member} }}\n\
+             result = new B {{ port = 7 }}.r\n"
+        )
+    };
+    for (member, value) in [
+        ("r = port", 7),
+        ("r = f()", 3),
+        ("r = List(1).map((x) -> port + x).first", 8),
+    ] {
+        let json = eval(&[base, ("child.pkl", &class(member))]).unwrap();
+        assert_eq!(json["result"], value, "{member}");
+    }
+    fails_with(
+        &[base, ("child.pkl", &class("r = new Dynamic { p = port }"))],
+        "Cannot find property `port`.",
+    );
+}
+
+#[test]
+fn an_inherited_value_keeps_the_class_that_an_alias_of_the_same_name_hides() {
+    let base = "open module base\nclass T { x: String; y = 1 }\nt: T = new T { x = \"a\" }\n";
+    for alias in ["local typealias T = Int", "typealias T = Int\nq: T = 3"] {
+        let child = format!("extends \"base.pkl\"\n{alias}\n");
+        let json = eval(&[("base.pkl", base), ("child.pkl", &child)]).unwrap();
+        assert_eq!(json["t"], serde_json::json!({"x": "a", "y": 1}), "{alias}");
+    }
+}
+
+#[test]
+fn an_inherited_output_that_reads_a_value_of_the_wrong_type_fails() {
+    let base = "port: UInt16 = 1\nn = 2\noutput { value = port }\n";
+    let values = "amends \"base.pkl\"\nport = 99999\n";
+    let files = [("base.pkl", base), ("values.pkl", values)];
+    fails_with(
+        &[files[0], files[1], ("top.pkl", "amends \"values.pkl\"\n")],
+        "Type constraint `isBetween(0, 65535)` violated.",
+    );
+    // A `local` of the amending module is not the member it reads.
+    let local = |parent: &str| format!("amends \"{parent}.pkl\"\nlocal port = 3\n");
+    fails_with(
+        &[files[0], files[1], ("top.pkl", &local("values"))],
+        "Type constraint `isBetween(0, 65535)` violated.",
+    );
+    assert_eq!(
+        eval(&[files[0], ("top.pkl", &local("base"))]),
+        Ok(serde_json::json!(1))
+    );
+}
+
+#[test]
+fn an_inherited_constraint_reads_the_locals_of_its_module() {
+    let base = "open module base\nconst local limit = 5\n\
+                local typealias T = Int(this < limit)\nx: T = 4\n";
+    let child = "extends \"base.pkl\"\nlocal typealias T = String\nlimit = 1\n";
+    let json = eval(&[("base.pkl", base), ("child.pkl", child)]).unwrap();
+    assert_eq!(json["x"], 4);
+}
+
+#[test]
+fn an_inherited_value_keeps_the_class_that_an_alias_of_its_module_names() {
+    let base = "open module base\nclass K { x: String; z = 1 }\ntypealias T = K\n\
+                t: T = new T { x = \"a\" }\n";
+    let child = "extends \"base.pkl\"\nlocal typealias T = Int\n";
+    let json = eval(&[("base.pkl", base), ("child.pkl", child)]).unwrap();
+    assert_eq!(json["t"], serde_json::json!({"x": "a", "z": 1}));
+}
+
+#[test]
+fn a_class_does_not_read_a_local_of_its_parent_class() {
+    let base = ("base.pkl", "open module base\nconst port = 8080\n");
+    let child = "extends \"base.pkl\"\nopen class A { local port = 3 }\n\
+                 class B extends A { r = port }\nresult = new B {}\n";
+    fails_with(
+        &[base, ("child.pkl", child)],
+        "Cannot find property `port`.",
+    );
+}
+
+#[test]
+fn a_call_does_not_find_an_inherited_method_through_a_property_or_variable() {
+    let base = (
+        "base.pkl",
+        "open module base\nd: Dynamic\nfunction f(x) = x + 1\n",
+    );
+    for body in [
+        "f = 0; p = f(1)",
+        "f = (x) -> 9; p = f(1)",
+        "p = let (f = (x) -> 9) f(1)",
+        "local f = (x) -> 9; p = f(1)",
+    ] {
+        let child = format!("extends \"base.pkl\"\nd {{ {body} }}\n");
+        fails_with(&[base, ("child.pkl", &child)], "Cannot find method `f`.");
+    }
+    let child = "extends \"base.pkl\"\nd { local function f(x) = 9; p = f(1) }\n";
+    let json = eval(&[base, ("child.pkl", child)]).unwrap();
+    assert_eq!(json["d"]["p"], 9);
+}
+
+#[test]
+fn an_inherited_output_fails_with_the_member_it_reads() {
+    let base = (
+        "base.pkl",
+        "open module base\nport: Int = 1\nother: Int = 2\noutput { value = port }\n",
+    );
+    for keyword in ["amends", "extends"] {
+        let child = format!("{keyword} \"base.pkl\"\nport = throw(\"broken\")\n");
+        fails_with(&[base, ("child.pkl", &child)], "broken");
+        let child = format!("{keyword} \"base.pkl\"\nother = throw(\"broken\")\n");
+        assert_eq!(
+            eval(&[base, ("child.pkl", &child)]),
+            Ok(serde_json::json!(1))
+        );
+    }
+    let base = (
+        "base.pkl",
+        "open module base\nport: Int = 1\nother: Int = 2\noutput { value = module.port }\n",
+    );
+    let child = "amends \"base.pkl\"\nport = throw(\"broken\")\n";
+    fails_with(&[base, ("child.pkl", child)], "broken");
+    let child = "amends \"base.pkl\"\nother = throw(\"broken\")\n";
+    assert_eq!(
+        eval(&[base, ("child.pkl", child)]),
+        Ok(serde_json::json!(1))
+    );
+    // Nor does it read a `local` of the child in place of a failed member.
+    let base = (
+        "base.pkl",
+        "open module base\nn: Int = throw(\"broken\")\noutput { value = n }\n",
+    );
+    let child = "extends \"base.pkl\"\nlocal n = 3\n";
+    let error = eval(&[base, ("child.pkl", child)]).unwrap_err();
+    assert!(error.contains("n"), "{error}");
+}
+
+#[test]
+fn an_output_that_a_generator_sets_reports_an_inherited_type_failure() {
+    let base = (
+        "base.pkl",
+        "open module base\nport: UInt16 = 99999\nn: Any = 1\n",
+    );
+    for output in [
+        "output { when (true) { value = module } }",
+        "m = module\noutput { when (true) { value = m } }",
+    ] {
+        let child = format!("extends \"base.pkl\"\n{output}\n");
+        fails_with(
+            &[base, ("child.pkl", &child)],
+            "Type constraint `isBetween(0, 65535)` violated.",
+        );
+    }
+    let child = "extends \"base.pkl\"\noutput { when (true) { value = 1 } }\n";
+    assert_eq!(
+        eval(&[base, ("child.pkl", child)]),
+        Ok(serde_json::json!(1))
+    );
+}
+
+#[test]
+fn an_output_that_a_nearer_module_replaces_does_not_use_the_module() {
+    let base = |output: &str| {
+        format!(
+            "open module base\nport: UInt16 = 99999\nn: Int = 1\nm: Any = module\noutput {{ value = {output} }}\n"
+        )
+    };
+    for (output, child, expected) in [
+        ("module", "output { value = 1 }", 1),
+        ("module", "output { value = module.n }", 1),
+        ("module", "output { value = -module.n }", -1),
+        ("m", "m = 3", 3),
+        ("n; local unused = module", "", 1),
+        ("n; local value2 = module.n", "output { value = 4 }", 4),
+        ("held; local held = module.n", "", 1),
+        ("m; local m = 6", "", 6),
+    ] {
+        let child = format!("amends \"base.pkl\"\n{child}\n");
+        assert_eq!(
+            eval(&[("base.pkl", &base(output)), ("child.pkl", &child)]),
+            Ok(serde_json::json!(expected)),
+            "{child}"
+        );
+    }
+    for child in [
+        "",
+        "output { local value = 1 }",
+        "output { local held = module; value = held }",
+        "output { value = super.value }",
+        "output { renderer = new JsonRenderer {} }",
+    ] {
+        let child = format!("amends \"base.pkl\"\n{child}\n");
+        fails_with(
+            &[("base.pkl", &base("module")), ("child.pkl", &child)],
+            "Type constraint `isBetween(0, 65535)` violated.",
+        );
+    }
+}
+
+#[test]
+fn a_class_whose_parent_is_named_by_an_alias_does_not_read_inherited_names() {
+    let base = ("base.pkl", "open module base\nconst port = 8080\n");
+    let child = |members: &str| {
+        format!(
+            "extends \"base.pkl\"\nopen class A {{ {members} }}\nlocal typealias Parent = A\n\
+             class B extends Parent {{ r = port }}\nresult = new B {{}}.r\n"
+        )
+    };
+    fails_with(
+        &[base, ("child.pkl", &child(""))],
+        "Cannot find property `port`.",
+    );
+    let json = eval(&[base, ("child.pkl", &child("port = 5"))]).unwrap();
+    assert_eq!(json["result"], 5);
+}
+
+#[test]
+fn an_output_that_does_not_reach_the_module_ignores_its_failed_members() {
+    let base = "open module base\nport: UInt16 = 99999\nn: Int = 1\nflag = true\n";
+    let run = |output: &str, inherited: bool, flag: bool| {
+        let output = format!("output {{ value = {output} }}\n");
+        let (of_base, of_child) = if inherited {
+            (&*output, "")
+        } else {
+            ("", &*output)
+        };
+        let base = format!("{base}{of_base}");
+        let child = format!("amends \"base.pkl\"\nflag = {flag}\n{of_child}");
+        eval(&[("base.pkl", &base), ("child.pkl", &child)])
+    };
+    for output in [
+        "if (flag) module.n else module",
+        "if (flag) module.n else List(module)",
+        "if (flag) module.n else module.toMap()",
+        "if (flag) module.n else new Dynamic { m = module }",
+    ] {
+        for inherited in [false, true] {
+            assert_eq!(
+                run(output, inherited, true),
+                Ok(serde_json::json!(1)),
+                "{output}"
+            );
+            let error = run(output, inherited, false).unwrap_err();
+            let expected = "Type constraint `isBetween(0, 65535)` violated.";
+            assert!(error.contains(expected), "{output}: {error}");
+        }
+    }
+    let class = run("module.getClass().simpleName", false, true);
+    assert_eq!(class, Ok(serde_json::json!("ModuleClass")));
+}
+
+#[test]
+fn a_local_property_does_not_make_an_inherited_method_callable_by_its_name() {
+    let base = (
+        "base.pkl",
+        "open module base\nd: Dynamic\nfunction f(x) = x + 1\n",
+    );
+    let child = |body: &str| format!("extends \"base.pkl\"\nlocal f = 0\nd {{ p = {body} }}\n");
+    assert!(eval(&[base, ("child.pkl", &child("f(1)"))]).is_err());
+    let json = eval(&[base, ("child.pkl", &child("module.f(1) + f"))]).unwrap();
+    assert_eq!(json["d"]["p"], 2);
+}
+
+#[test]
+fn an_inherited_output_does_not_read_the_locals_of_the_child() {
+    let base = |output: &str| {
+        format!(
+            "open module base\nport: UInt16 = 99999\nn: Int = 1\nlocal m = module\noutput {{ value = {output} }}\n"
+        )
+    };
+    let child = ("child.pkl", "extends \"base.pkl\"\nlocal n = module\n");
+    let json = eval(&[("base.pkl", &base("n")), child]);
+    assert_eq!(json, Ok(serde_json::json!(1)));
+    fails_with(
+        &[("base.pkl", &base("m")), child],
+        "Type constraint `isBetween(0, 65535)` violated.",
+    );
+}
+
+#[test]
+fn an_output_can_read_healthy_members_through_functions_and_other_members() {
+    let base = "open module base\nport: UInt16 = 99999\nn: Int = 1\nq = module.n\n\
+                function get() = n\nfunction viaModule() = module.n\nfunction self() = module\n\
+                function bare() = port\nfunction indirect() = module.bare()\nfunction direct() = module.port\n";
+    let run = |value: &str| {
+        let child = format!("amends \"base.pkl\"\nn = 5\noutput {{ value = {value} }}\n");
+        eval(&[("base.pkl", base), ("child.pkl", &child)])
+    };
+    for value in ["module.get()", "module.viaModule()", "module.q"] {
+        assert_eq!(run(value), Ok(serde_json::json!(5)), "{value}");
+    }
+    for value in [
+        "module.self()",
+        "module.bare()",
+        "module.indirect()",
+        "module.direct()",
+    ] {
+        let error = run(value).unwrap_err();
+        assert!(
+            error.contains("`isBetween(0, 65535)` violated"),
+            "{value}: {error}"
+        );
+    }
+}
+
+#[test]
+fn an_output_fails_only_when_a_function_reads_the_failed_member() {
+    let base = "open module base\nport: UInt16 = 1\nn: Int = 1\nflag = true\n\
+                function branch() = if (flag) n else module.port\n\
+                hidden bare = () -> port\nhidden viaModule = () -> module.port\nhidden healthy = () -> n\n\
+                let_ = let (z = 1) module.n + z\nsafe = module?.n\nbody { a = module.n }\n\
+                function withParam(port) = port + n\nlocal held = module\nfunction viaLocal() = held.port\n\
+                function port_() = module.port\n";
+    let run = |members: &str, value: &str| {
+        let child = format!(
+            "amends \"base.pkl\"\nimport \"base.pkl\"\nport = 99999\nn = 5\n{members}\noutput {{ value = {value} }}\n"
+        );
+        eval(&[("base.pkl", base), ("child.pkl", &child)])
+    };
+    for (value, expected) in [
+        ("module.branch()", serde_json::json!(5)),
+        ("module.healthy.apply()", serde_json::json!(5)),
+        ("module.let_", serde_json::json!(6)),
+        ("module.safe", serde_json::json!(5)),
+        ("module.body", serde_json::json!({"a": 5})),
+        ("module.withParam(2)", serde_json::json!(7)),
+        // The imported module is another one, whose `port` is valid.
+        ("base.port_()", serde_json::json!(1)),
+    ] {
+        assert_eq!(run("", value), Ok(expected), "{value}");
+    }
+    for (members, value) in [
+        ("flag = false", "module.branch()"),
+        ("flag = false", "List(1).map((x) -> module.branch())"),
+        ("", "module.bare.apply()"),
+        ("", "module.viaModule.apply()"),
+        ("", "module.viaLocal()"),
+    ] {
+        let error = run(members, value).unwrap_err();
+        assert!(
+            error.contains("`isBetween(0, 65535)` violated"),
+            "{value}: {error}"
+        );
+    }
+}
+
+#[test]
+fn a_local_an_output_reads_hides_the_member_of_an_extending_module() {
+    let base = "open module base\nport: UInt16 = 1\nlocal x = 1\noutput { value = x }\n";
+    for member in ["port = 99999", "bad = throw(\"boom\")"] {
+        let child = format!("extends \"base.pkl\"\n{member}\nx = module\n");
+        assert_eq!(
+            eval(&[("base.pkl", base), ("child.pkl", &child)]),
+            Ok(serde_json::json!(1)),
+            "{member}"
+        );
+    }
+}
+
+#[test]
+fn a_value_equal_to_a_failed_member_is_not_taken_for_it() {
+    let base = "open module base\nport: UInt16 = 99999\nn: Int = 1\n\
+                m = Map(\"port\", 99999, \"ok\", 7)\nhidden bound = let (port = 99999) () -> port\n\
+                function get(key) = m[key]\nfunction same(port) = List(1).map((x) -> port)\n";
+    let other = "module other\nport: Int = 99999\nfunction get() = module.port\n";
+    let run = |value: &str| {
+        let child = format!(
+            "amends \"base.pkl\"\nimport \"other.pkl\"\nlocal data = Map(\"port\", 99999, \"label\", \"ok\")\n\
+             output {{ value = {value} }}\n"
+        );
+        eval(&[
+            ("base.pkl", base),
+            ("other.pkl", other),
+            ("child.pkl", &child),
+        ])
+    };
+    for (value, expected) in [
+        ("module.m[\"ok\"]", serde_json::json!(7)),
+        ("module.get(\"port\")", serde_json::json!(99999)),
+        ("data", serde_json::json!({"port": 99999, "label": "ok"})),
+        ("module.bound.apply()", serde_json::json!(99999)),
+        ("module.same(99999)", serde_json::json!([99999])),
+        ("other.get()", serde_json::json!(99999)),
+    ] {
+        assert_eq!(run(value), Ok(expected), "{value}");
+    }
+}
+
+#[test]
+fn an_output_never_reads_the_inherited_value_that_a_failed_one_replaces() {
+    let base = "open module base\nport: Int = 1\nn: Int = 1\nfunction bare() = port\n\
+                hidden viaModule = () -> module.port\nfunction pick(b) = if (b) n else port\n";
+    let run = |value: &str| {
+        let child =
+            format!("amends \"base.pkl\"\nport = throw(\"boom\")\noutput {{ value = {value} }}\n");
+        eval(&[("base.pkl", base), ("child.pkl", &child)])
+    };
+    for value in ["module.n", "module.pick(true)"] {
+        assert_eq!(run(value), Ok(serde_json::json!(1)), "{value}");
+    }
+    for value in [
+        "module.port",
+        "module.bare()",
+        "module.viaModule.apply()",
+        "module.pick(false)",
+    ] {
+        let error = run(value).unwrap_err();
+        assert!(error.contains("boom"), "{value}: {error}");
+    }
+}
+
+#[test]
+fn a_deeply_nested_copy_of_the_module_reports_its_failed_member() {
+    let base = "open module base\nport: UInt16 = 99999\nn: Int = 1\n";
+    let nested = format!("{}module{}", "List(".repeat(65), ")".repeat(65));
+    let run = |name: &str| {
+        let child = format!(
+            "amends \"base.pkl\"\nlocal nested = {nested}\noutput {{ value = nested{}.{name} }}\n",
+            ".first".repeat(65)
+        );
+        eval(&[("base.pkl", base), ("child.pkl", &child)])
+    };
+    assert_eq!(run("n"), Ok(serde_json::json!(1)));
+    let error = run("port").unwrap_err();
+    assert!(error.contains("`isBetween(0, 65535)` violated"), "{error}");
+}
+
+#[test]
+fn a_member_that_holds_the_module_does_not_report_a_hidden_failure() {
+    let base = "open module base\nhidden port: UInt16 = 99999\nn: Int = 1\n";
+    let run = |value: &str| {
+        let child = format!(
+            "extends \"base.pkl\"\nhidden holder = new Dynamic {{ held = module; own = 3 }}\n\
+             output {{ value = {value} }}\n"
+        );
+        eval(&[("base.pkl", base), ("child.pkl", &child)])
+    };
+    assert_eq!(
+        run("module.holder"),
+        Ok(serde_json::json!({"held": {"n": 1}, "own": 3}))
+    );
+    assert_eq!(run("module.holder.held.n"), Ok(serde_json::json!(1)));
+    let error = run("module.holder.held.port").unwrap_err();
+    assert!(error.contains("`isBetween(0, 65535)` violated"), "{error}");
+}
+
+#[test]
+fn a_function_that_reads_a_local_does_not_report_a_failed_member_of_its_name() {
+    let base =
+        "open module base\nport: UInt16 = 99999\nlocal inner = 7\nhidden own = () -> inner\n";
+    let run = |members: &str, value: &str| {
+        let child = format!("extends \"base.pkl\"\n{members}\noutput {{ value = {value} }}\n");
+        eval(&[("base.pkl", base), ("child.pkl", &child)])
+    };
+    for local in [3, 99999] {
+        let members = format!(
+            "local port = {local}\nhidden f = () -> port\nfunction g() = port\n\
+             hidden nested = () -> () -> port\nhidden viaModule = () -> module.port"
+        );
+        for value in [
+            "module.f.apply()",
+            "module.g()",
+            "module.nested.apply().apply()",
+        ] {
+            assert_eq!(
+                run(&members, value),
+                Ok(serde_json::json!(local)),
+                "{value}"
+            );
+        }
+        let error = run(&members, "module.viaModule.apply()").unwrap_err();
+        assert!(error.contains("`isBetween(0, 65535)` violated"), "{error}");
+    }
+    // The `local` of the base is what its own function reads.
+    assert_eq!(
+        run("inner = throw(\"boom\")", "module.own.apply()"),
+        Ok(serde_json::json!(7))
+    );
+}
+
+#[test]
+fn a_base_local_equal_to_a_failed_member_stays_readable() {
+    let base = "open module base\nlocal x = \"bad\"\nhidden own = () -> x\nfunction get() = x\n";
+    let middle = "open module middle\nextends \"base.pkl\"\nx: Int = 5\nhidden member = () -> x\n";
+    let run = |value: &str| {
+        let child = format!("extends \"middle.pkl\"\nx = \"bad\"\noutput {{ value = {value} }}\n");
+        eval(&[
+            ("base.pkl", base),
+            ("middle.pkl", middle),
+            ("child.pkl", &child),
+        ])
+    };
+    for value in ["module.own.apply()", "module.get()"] {
+        assert_eq!(run(value), Ok(serde_json::json!("bad")), "{value}");
+    }
+    let error = run("module.member.apply()").unwrap_err();
+    assert!(error.contains("Expected value of type `Int`"), "{error}");
+}
+
+#[test]
+fn a_function_made_in_a_call_keeps_what_the_call_binds_over_a_failed_member() {
+    let base = "open module base\nx: UInt16 = 5\n\
+                function param(x) = () -> x\n\
+                hidden held = List(param(3), (let (x = 3) () -> x))\n";
+    let run = |value: &str| {
+        let child = format!(
+            "extends \"base.pkl\"\nx = 99999\n\
+             function own(x) = () -> x\n\
+             function bound() = let (x = 3) () -> x\n\
+             function member() = () -> x\n\
+             function named() = () -> let (all = module) x\n\
+             hidden lambda = (x) -> () -> x\n\
+             function deep(x) = () -> () -> x\n\
+             hidden made = List(own(3), bound(), lambda.apply(3), deep(3).apply(), param(3), member(), \
+             module.member(), module.named())\n\
+             output {{ value = module.{value}.apply() }}\n"
+        );
+        eval(&[("base.pkl", base), ("child.pkl", &child)])
+    };
+    for value in [
+        "made[0]", "made[1]", "made[2]", "made[3]", "made[4]", "held[0]", "held[1]",
+    ] {
+        assert_eq!(run(value), Ok(serde_json::json!(3)), "{value}");
+    }
+    for value in ["made[5]", "made[6]", "made[7]"] {
+        let error = run(value).unwrap_err();
+        assert!(error.contains("`isBetween(0, 65535)` violated"), "{error}");
+    }
+}
+
+#[test]
+fn a_member_that_fails_only_until_what_it_reads_is_bound_has_its_value() {
+    let base = "open module base\nx: Int = 1\nderived = x\nport: UInt16 = 80\n";
+    let run = |main: &str, middle: &str| {
+        eval(&[
+            ("base.pkl", base),
+            ("middle.pkl", middle),
+            ("child.pkl", main),
+        ])
+    };
+    let late = "if (derived == 1) throw(\"unsettled\") else 3";
+    for modifier in ["", "hidden "] {
+        let module = format!(
+            "extends \"base.pkl\"\nx = 2\n{modifier}result = {late}\n\
+             hidden get = () -> module.result\n"
+        );
+        for value in ["module.result", "result", "module.get.apply()"] {
+            let child = format!("{module}output {{ value = {value} }}\n");
+            assert_eq!(run(&child, ""), Ok(serde_json::json!(3)), "{child}");
+        }
+    }
+    // An importer reads it as well.
+    assert_eq!(
+        run(
+            "import \"middle.pkl\"\nvalue = middle.result\n",
+            &format!("open module middle\nextends \"base.pkl\"\nx = 2\nresult = {late}\n")
+        ),
+        Ok(serde_json::json!({"value": 3})),
+    );
+    // Rendering the module reads it too, and keeps the order of its members,
+    // which the text shows: parsed JSON sorts them.
+    let child = format!("extends \"base.pkl\"\nx = 2\nresult = {late}\nlast = 4\n");
+    assert_eq!(
+        run(&child, ""),
+        Ok(serde_json::json!({"x": 2, "derived": 2, "port": 80, "result": 3, "last": 4}))
+    );
+    let child = format!("{child}output {{ renderer = new PcfRenderer {{}} }}\n");
+    assert_eq!(
+        eval_with(
+            &[("base.pkl", base), ("child.pkl", &child)],
+            pklr::eval_to_text
+        )
+        .as_deref(),
+        Ok("x = 2\nderived = 2\nport = 80\nresult = 3\nlast = 4\n")
+    );
+    let child = format!("amends \"base.pkl\"\nx = 2\nport = {late}\n");
+    assert_eq!(
+        run(&child, ""),
+        Ok(serde_json::json!({"x": 2, "derived": 2, "port": 3}))
+    );
+    // One that still fails does so.
+    let child =
+        "extends \"base.pkl\"\nx = 2\nresult = if (derived == 2) throw(\"settled\") else 3\n";
+    assert!(run(child, "").unwrap_err().contains("settled"));
+}
+
+#[test]
+fn a_listing_that_holds_a_module_with_a_failed_member_keeps_its_default() {
+    let base = "open module base\nport: UInt16 = 1\n";
+    let run = |value: &str| {
+        let child = format!(
+            "extends \"base.pkl\"\nport = 99999\n\
+             hidden items = new Listing {{ default {{ n = 1 }}; module }}\n\
+             output {{ value = {value} }}\n"
+        );
+        eval(&[("base.pkl", base), ("child.pkl", &child)])
+    };
+    for value in [
+        "module.items.default.apply(0).n",
+        "module.items.getOrDefault(5).n",
+        "(module.items) { new { m = 2 } }[1].n",
+    ] {
+        assert_eq!(run(value), Ok(serde_json::json!(1)), "{value}");
+    }
+}
+
+#[test]
+fn a_method_called_by_another_one_reads_its_object_over_a_failed_member() {
+    let base = "open module base\nx: UInt16 = 5\nfunction ofModule() = () -> x\n\
+                class K {\n  x: Int = 3\n  function make() = () -> x\n\
+                \x20 function direct() = make()\n  function indirect() = direct()\n}\n\
+                function viaModule() = ofModule()\n\
+                hidden made = List(new K {}.direct(), new K {}.indirect(), \
+                 new Dynamic { x = 8; f = ofModule() }.f, viaModule(), module.viaModule())\n";
+    let run = |index: usize| {
+        let child = format!(
+            "extends \"base.pkl\"\nx = 99999\noutput {{ value = module.made[{index}].apply() }}\n"
+        );
+        eval(&[("base.pkl", base), ("child.pkl", &child)])
+    };
+    assert_eq!(run(0), Ok(serde_json::json!(3)));
+    assert_eq!(run(1), Ok(serde_json::json!(3)));
+    // A function of the module reads the module's, whatever calls it.
+    for index in [2, 3, 4] {
+        let error = run(index).unwrap_err();
+        assert!(error.contains("`isBetween(0, 65535)` violated"), "{error}");
+    }
+}
+
+#[test]
+fn amending_what_holds_the_module_does_not_bring_back_an_invalid_value() {
+    let base = "open module base\nport: UInt16 = 1\nn: Int = 5\n";
+    let run = |port: &str, value: &str| {
+        let child = format!(
+            "extends \"base.pkl\"\nport = {port}\n\
+             hidden list = new Listing {{ default {{ n = 1 }}; module; new {{ p = 3 }} }}\n\
+             hidden map = new Mapping {{ default {{ n = 1 }}; [\"a\"] = module }}\n\
+             hidden object {{ held = module; bare = port; q = 1 }}\n\
+             output {{ value = {value} }}\n"
+        );
+        eval(&[("base.pkl", base), ("child.pkl", &child)])
+    };
+    for value in [
+        "((module.list) { default { n = 2 } })[0].port",
+        "module.map[\"a\"].port",
+        "((module.map) { default { n = 2 } })[\"a\"].port",
+        "((module.map) { [\"b\"] = 1 })[\"a\"].port",
+        "((module.object) { q = 2 }).held.port",
+        "((module.object) { q = 2 }).bare",
+    ] {
+        assert_eq!(run("7", value), Ok(serde_json::json!(7)), "{value}");
+        let error = run("99999", value).unwrap_err();
+        assert!(error.contains("`isBetween(0, 65535)` violated"), "{error}");
+        assert!(run("throw(\"boom\")", value).unwrap_err().contains("boom"));
+    }
+    // What does not read the member still works.
+    for (value, expected) in [
+        ("((module.list) { default { n = 2 } })[0].n", 5),
+        ("((module.list) { default { n = 2 } })[1].n", 2),
+        ("((module.map) { default { n = 2 } })[\"a\"].n", 5),
+        ("((module.object) { q = 2 }).q", 2),
+    ] {
+        assert_eq!(
+            run("99999", value),
+            Ok(serde_json::json!(expected)),
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn a_mapping_default_amends_only_what_is_written_as_a_body() {
+    let other = "n = 5\n";
+    let run = |entry: &str| {
+        let main = format!(
+            "hidden o {{ n = 5 }}\nhidden n = 5\n\
+             r = new Mapping {{ default {{ z = 1 }}; [\"a\"] {entry} }}\n"
+        );
+        eval(&[("other.pkl", other), ("main.pkl", &main)])
+    };
+    for entry in [
+        "= import(\"other.pkl\")",
+        "= o",
+        "= module.o",
+        "= if (true) o else o",
+        "= if (true) o else new { m = 1 }",
+        "= if (true) new Dynamic { n = 5 } else o",
+        "= trace(o)",
+        "= if (true) new Mapping { default { y = 1 }; [\"n\"] = 5 } else o",
+        "= let (c = false) if (c) new { m = 1 } else o",
+        "= let (x = o) x",
+        "= Map(\"n\", 5)",
+        "= new Dynamic { n = 5 }",
+    ] {
+        assert_eq!(
+            run(entry),
+            Ok(serde_json::json!({"r": {"a": {"n": 5}}})),
+            "{entry}"
+        );
+    }
+    for entry in [
+        "{ n = 5 }",
+        "= new { n = 5 }",
+        "= if (false) o else new { n = 5 }",
+        "= trace(new { n = 5 })",
+        "= let (_ = false) new { n = 5 }",
+        "= if (new Mapping { default { y = 1 }; [\"q\"] = o }[\"q\"].n == 5) new { n = 5 } else o",
+    ] {
+        assert_eq!(
+            run(entry),
+            Ok(serde_json::json!({"r": {"a": {"n": 5, "z": 1}}})),
+            "{entry}"
+        );
+    }
+}
+
+#[test]
+fn a_new_object_that_fails_only_until_what_it_reads_is_bound_has_its_value() {
+    let base = "open module base\nx: Int = 1\nderived = x\n";
+    let child = "extends \"base.pkl\"\nx = 2\n\
+                 hidden made { [if (module.derived == 1) throw(\"unsettled\") else \"k\"] = 3 }\n\
+                 output { value = module.made }\n";
+    assert_eq!(
+        eval(&[("base.pkl", base), ("child.pkl", child)]),
+        Ok(serde_json::json!({"k": 3}))
+    );
+}
+
+#[test]
+fn a_binding_with_the_value_of_a_failed_member_is_not_that_member() {
+    let base = "open module base\nport: UInt16 = 1\n";
+    for (members, value) in [
+        (
+            "hidden o { port = 99999; inner { held = port } }",
+            "((module.o.inner) { q = 2 }).held",
+        ),
+        (
+            "hidden o { local port = 99999; inner { held = port } }",
+            "((module.o.inner) { q = 2 }).held",
+        ),
+        (
+            "function f(port) = new Dynamic { held = port }",
+            "((module.f(99999)) { q = 2 }).held",
+        ),
+        (
+            "hidden o = let (port = 99999) new Dynamic { held = port }",
+            "((module.o) { q = 2 }).held",
+        ),
+        (
+            "hidden o { local port = 99999; list = new Listing { default { n = 1 }; port } }",
+            "((module.o.list) { default { n = 2 } })[0]",
+        ),
+        (
+            "hidden o { local port = 99999; map = new Mapping { [\"a\"] = port } }",
+            "((module.o.map) { [\"b\"] = 2 })[\"a\"]",
+        ),
+        (
+            "hidden m = new Mapping { [\"a\"] = 1 }\n\
+             hidden o { local port = 99999; map = (m) { [\"b\"] = port } }",
+            "((module.o.map) { [\"c\"] = 2 })[\"b\"]",
+        ),
+    ] {
+        let child = format!(
+            "extends \"base.pkl\"\nport = 99999\n{members}\noutput {{ value = {value} }}\n"
+        );
+        assert_eq!(
+            eval(&[("base.pkl", base), ("child.pkl", &child)]),
+            Ok(serde_json::json!(99999)),
+            "{members}"
+        );
+    }
+    // The entry of the amendment reads the module, not what is around the base.
+    let child = "extends \"base.pkl\"\nport = 99999\n\
+                 hidden o { local port = 3; map = new Mapping { [\"a\"] = port } }\n\
+                 hidden amended = (module.o.map) { [\"b\"] = port }\n\
+                 output { value = ((module.amended) { [\"c\"] = 1 })[KEY] }\n";
+    let run = |key: &str| {
+        let child = child.replace("KEY", key);
+        eval(&[("base.pkl", base), ("child.pkl", &child)])
+    };
+    assert_eq!(run("\"a\""), Ok(serde_json::json!(3)));
+    assert!(
+        run("\"b\"")
+            .unwrap_err()
+            .contains("`isBetween(0, 65535)` violated")
+    );
+}
+
+#[test]
+fn a_binding_captured_before_the_module_has_a_failed_member_is_not_that_member() {
+    for (member, value) in [
+        ("hidden o = let (port = 3) () -> port", "module.o.apply()"),
+        (
+            "hidden o = let (port = 3) new Dynamic { held = port }",
+            "((module.o) { q = 2 }).held",
+        ),
+    ] {
+        let main = format!("{member}\nport = throw(\"boom\")\noutput {{ value = {value} }}\n");
+        assert_eq!(
+            eval(&[("main.pkl", &main)]),
+            Ok(serde_json::json!(3)),
+            "{member}"
+        );
+    }
+}
+
+#[test]
+fn an_object_a_function_makes_keeps_what_the_call_binds() {
+    let base = "open module base\nport: UInt16 = 1\nn: Int = 5\n";
+    for (function, value) in [
+        (
+            "function f(port) = new Dynamic { held = port; m = module.n }",
+            "((module.f(99999)) { q = 2 }).held",
+        ),
+        (
+            "function f() = let (port = 99999) new Dynamic { held = port; m = module.n }",
+            "((module.f()) { q = 2 }).held",
+        ),
+        (
+            "hidden o = module.f(99999)\nfunction f(port) = new Dynamic { held = port; m = module.n }",
+            "((module.o) { q = 2 }).held",
+        ),
+        (
+            "hidden o = List(99999).map((port) -> new Dynamic { held = port; m = module.n })",
+            "((module.o[0]) { q = 2 }).held",
+        ),
+        (
+            "function f(port) = new Mapping { [\"a\"] = port; [\"m\"] = module.n }",
+            "((module.f(99999)) { [\"b\"] = 2 })[\"a\"]",
+        ),
+    ] {
+        let child = format!(
+            "extends \"base.pkl\"\nport = 99999\n{function}\noutput {{ value = {value} }}\n"
+        );
+        assert_eq!(
+            eval(&[("base.pkl", base), ("child.pkl", &child)]),
+            Ok(serde_json::json!(99999)),
+            "{function}"
+        );
+    }
+}
+
+#[test]
+fn amending_what_a_function_makes_does_not_bring_back_an_invalid_value() {
+    let base = "open module base\nport: UInt16 = 1\n";
+    for (function, value) in [
+        (
+            "function f(x) = new Dynamic { held = port; own = x }",
+            "((module.f(1)) { q = 2 }).held",
+        ),
+        (
+            "hidden f = (x) -> new Dynamic { held = port; own = x }",
+            "((module.f.apply(1)) { q = 2 }).held",
+        ),
+        (
+            "function f(x) = new Mapping { [\"a\"] = port; [\"own\"] = x }",
+            "((module.f(1)) { [\"b\"] = 2 })[\"a\"]",
+        ),
+    ] {
+        let run = |port: &str, value: &str| {
+            let child = format!(
+                "extends \"base.pkl\"\nport = {port}\n{function}\noutput {{ value = {value} }}\n"
+            );
+            eval(&[("base.pkl", base), ("child.pkl", &child)])
+        };
+        assert_eq!(run("7", value), Ok(serde_json::json!(7)), "{function}");
+        let error = run("99999", value).unwrap_err();
+        assert!(error.contains("`isBetween(0, 65535)` violated"), "{error}");
+        assert!(run("throw(\"boom\")", value).unwrap_err().contains("boom"));
+        // What does not read the member still works.
+        let own = value
+            .replace(".held", ".own")
+            .replace("[\"a\"]", "[\"own\"]");
+        assert_eq!(run("99999", &own), Ok(serde_json::json!(1)), "{function}");
+    }
+}
+
+#[test]
+fn a_typed_new_in_a_mapping_has_the_defaults_of_its_class_only() {
+    let run = |entry: &str| {
+        let main = format!(
+            "class Step {{ n: Int = 1; d: Int = 2 }}\nhidden c = true\n\
+             r: Mapping<String, Step> = new {{ default {{ d = 9 }}; [\"a\"] {entry} }}\n"
+        );
+        eval(&[("main.pkl", &main)])
+    };
+    for entry in [
+        "= new Step { n = 5 }",
+        "= if (c) new Step { n = 5 } else new Step {}",
+        "= let (q = 5) new Step { n = q }",
+    ] {
+        assert_eq!(
+            run(entry),
+            Ok(serde_json::json!({"r": {"a": {"n": 5, "d": 2}}})),
+            "{entry}"
+        );
+    }
+    for entry in ["{ n = 5 }", "= new { n = 5 }"] {
+        assert_eq!(
+            run(entry),
+            Ok(serde_json::json!({"r": {"a": {"n": 5, "d": 9}}})),
+            "{entry}"
+        );
+    }
+}
+
+#[test]
+fn a_typed_new_in_a_mapping_computes_its_class_defaults_from_its_own_members() {
+    for default in [
+        "default { d = 9; m = \"z\" }",
+        "default = new Step { d = 9 }",
+        "default = other",
+        "default = (other) { m = \"y\" }",
+    ] {
+        let main = format!(
+            "class Step {{ n: Int = 1; d: Int = 2; m: String = \"x\\(n)\" }}\n\
+             hidden other = new Step {{ d = 8 }}\n\
+             r = new Mapping<String, Step> {{ {default}; [\"a\"] = new Step {{ n = 5 }} }}\n"
+        );
+        assert_eq!(
+            eval(&[("main.pkl", &main)]),
+            Ok(serde_json::json!({"r": {"a": {"n": 5, "d": 2, "m": "x5"}}})),
+            "{default}"
+        );
+    }
+}

@@ -130,6 +130,97 @@ pub(super) const BUILTIN_CLASS_NAMES: &[&str] = &[
     "PListRenderer",
 ];
 
+/// How an `output` uses the module it belongs to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OutputUse {
+    /// It sets no value, so the module itself is rendered.
+    RendersModule,
+    /// It takes members of the module by name.
+    ReadsMembers,
+    /// Its own members use `module` as a value, which carries the failed
+    /// members of the module, so using one of those reports it.
+    UsesModule,
+    /// It uses the module as a value in a way that can lose a failure.
+    HoldsModule,
+}
+
+/// `expr` with each `module.name` in it replaced with the bare `name`, except
+/// for the names in `own`, which mean something else there.
+fn by_name(expr: &Expr, own: &[&str]) -> Expr {
+    use crate::parser::{ExprBox, StringInterpPart};
+    let boxed = |expr: &ExprBox| expr.with(by_name(expr, own));
+    match expr {
+        Expr::Field(object, name)
+            if matches!(&**object, Expr::Ident(object) if object == "module")
+                && !own.contains(&name.as_str()) =>
+        {
+            Expr::Ident(name.as_str().into())
+        }
+        Expr::Field(object, name) => Expr::Field(boxed(object), name.clone()),
+        Expr::Index(object, key) => Expr::Index(boxed(object), boxed(key)),
+        Expr::Binop(op, a, b) => Expr::Binop(*op, boxed(a), boxed(b)),
+        Expr::Call(callee, args) => Expr::Call(
+            match &**callee {
+                // A method, such as `toMap`, can read every member.
+                Expr::Field(object, _) if matches!(&**object, Expr::Ident(object) if object == "module") => {
+                    callee.clone()
+                }
+                _ => boxed(callee),
+            },
+            args.iter().map(|arg| by_name(arg, own)).collect(),
+        ),
+        Expr::If(condition, yes, no) => Expr::If(boxed(condition), boxed(yes), boxed(no)),
+        Expr::Unop(op, value) => Expr::Unop(*op, boxed(value)),
+        Expr::Is(value, ty) => Expr::Is(boxed(value), ty.clone()),
+        Expr::As(value, ty) => Expr::As(boxed(value), ty.clone()),
+        Expr::StringInterpolation(parts) => Expr::StringInterpolation(
+            parts
+                .iter()
+                .map(|part| match part {
+                    StringInterpPart::Expr(expr) => StringInterpPart::Expr(by_name(expr, own)),
+                    part => part.clone(),
+                })
+                .collect(),
+        ),
+        // A function, such as a method of the module.
+        Expr::Lambda(params, body) => {
+            let mut own = own.to_vec();
+            own.extend(params.iter().map(String::as_str));
+            Expr::Lambda(params.clone(), Arc::new(by_name(body, &own)))
+        }
+        expr => expr.clone(),
+    }
+}
+
+/// `output` with each `module.name` that one of its members reads replaced with
+/// the bare `name`, for finding what it reads. Any other use of `module` stays.
+fn module_reads_by_name(output: &Property) -> Property {
+    let Some(body) = &output.body else {
+        return output.clone();
+    };
+    let own: Vec<&str> = body
+        .iter()
+        .filter_map(|entry| match entry {
+            Entry::Property(prop) => Some(&*prop.name),
+            _ => None,
+        })
+        .collect();
+    let entries: Vec<Entry> = body
+        .iter()
+        .map(|entry| match entry {
+            Entry::Property(prop) => Entry::Property(Arc::new(Property {
+                value: prop.value.as_ref().map(|value| by_name(value, &own)),
+                ..(**prop).clone()
+            })),
+            entry => entry.clone(),
+        })
+        .collect();
+    Property {
+        body: Some(entries.into()),
+        ..output.clone()
+    }
+}
+
 /// A module that the top-level module amends or extends, for evaluating its
 /// `output`.
 #[derive(Clone)]
@@ -142,7 +233,7 @@ pub(super) struct BaseModule {
 
 /// The names `module` binds lexically: its locals, imports, classes and
 /// type aliases.
-fn lexical_names(module: &Module) -> Vec<String> {
+pub(super) fn lexical_names(module: &Module) -> Vec<String> {
     let imports = module.imports.iter().map(|import| {
         import.alias.clone().unwrap_or_else(|| {
             let last = import.uri.rsplit(['/', ':']).next().unwrap_or(&import.uri);
@@ -585,7 +676,8 @@ impl Evaluator {
         let mut props = self.inherited_output_props(module, path)?;
         props.extend(own.into_iter().map(|prop| (prop, None)));
         self.output_sets_value = false;
-        if props.is_empty() {
+        // Only a module that is a value is asked for the output it leaves alone.
+        if props.is_empty() && depth == 0 {
             self.module_output = None;
             return Ok(());
         }
@@ -601,7 +693,7 @@ impl Evaluator {
             .module_scopes
             .get(path)
             .and_then(|snapshot| snapshot.annotations.clone());
-        let default_value = module_object(module_map, path, annotations);
+        let default_value = module_object(module_map, path, annotations, scope);
         let default_renderer = renderer.clone();
         let mut output_value_is_explicit = false;
         if let Value::Object(map, _) = &mut output {
@@ -609,11 +701,19 @@ impl Evaluator {
             map.insert("value".into(), default_value.clone());
             map.insert("renderer".into(), renderer);
         }
+        if props.is_empty() {
+            output = self.eval_value_amendment(output, &Default::default(), scope, depth)?;
+            if let Value::Object(map, _) = &mut output {
+                let map = Arc::make_mut(map);
+                map.insert("value".into(), default_value.clone());
+                map.insert("renderer".into(), default_renderer.clone());
+            }
+        }
         for (prop, base) in &props {
             let base_scope;
             let scope = match base {
                 Some(base) => {
-                    base_scope = self.base_module_scope(scope, base, prop);
+                    base_scope = self.base_module_scope(module, scope, base, prop)?;
                     &base_scope
                 }
                 None => scope,
@@ -739,18 +839,18 @@ impl Evaluator {
         Ok(Value::String(text.into()))
     }
 
-    /// The `output` properties of the modules `module` amends or extends,
-    /// furthest base first, each with the path of the module declaring it.
-    fn inherited_output_props(
+    /// The modules `module` amends or extends, nearest first, each with the
+    /// path it was loaded from.
+    pub(super) fn base_modules(
         &mut self,
         module: &Module,
         path: &Path,
-    ) -> Result<Vec<(Arc<Property>, Option<BaseModule>)>> {
-        let mut levels = Vec::new();
+    ) -> Result<Vec<(Arc<Module>, PathBuf)>> {
+        let mut bases = Vec::new();
         let mut parent = module.amends.clone().or_else(|| module.extends.clone());
         let mut from = path.to_path_buf();
         while let Some(uri) = parent {
-            if levels.len() > self.max_depth {
+            if bases.len() > self.max_depth {
                 crate::stack::limit_hit();
                 break;
             }
@@ -760,25 +860,185 @@ impl Evaluator {
                 break;
             };
             let base_path = PathBuf::from(&source_path);
-            let base_module = BaseModule {
-                path: base_path.clone(),
-                lexical: lexical_names(&base),
-            };
-            let props: Vec<_> = base
-                .body
+            parent = base.amends.clone().or_else(|| base.extends.clone());
+            from = base_path.clone();
+            bases.push((base, base_path));
+        }
+        Ok(bases)
+    }
+
+    /// How the `output` of `module`, its own or an inherited one, uses the
+    /// module. One that takes members by name only meets a failed member if it
+    /// reads it, directly or through another member. One that uses `module` as
+    /// a value can hold one that is not known as a copy of it.
+    #[cold]
+    pub(super) fn output_use(&mut self, module: &Module, path: &Path) -> Result<OutputUse> {
+        let bases = self.base_modules(module, path)?;
+        // Each with the module it is in, counted from the nearest.
+        let entries: Vec<(usize, &Entry)> = std::iter::once(module)
+            .chain(bases.iter().map(|(base, _)| &**base))
+            .enumerate()
+            .flat_map(|(level, module)| module.body.iter().map(move |entry| (level, entry)))
+            .collect();
+        // What `name` can mean in the module `from`, nearest first. A member
+        // that is given a value replaces the farther ones, but not a `local`,
+        // which only its own module reads, where it hides the other members.
+        let members = |name: &str, from: usize| -> Vec<(usize, &Arc<Property>)> {
+            let is_local = |prop: &Property| super::has_modifier(&prop.modifiers, Modifier::Local);
+            let mut found: Vec<(usize, &Arc<Property>)> = entries
                 .iter()
                 .filter_map(|entry| match entry {
-                    Entry::Property(prop) if &*prop.name == "output" => {
-                        Some((Arc::clone(prop), Some(base_module.clone())))
-                    }
+                    (level, Entry::Property(prop)) if &*prop.name == name => Some((*level, prop)),
                     _ => None,
                 })
+                .filter(|(level, prop)| !is_local(prop) || *level == from)
                 .collect();
-            levels.push(props);
-            parent = base.amends.clone().or_else(|| base.extends.clone());
-            from = base_path;
+            if found.iter().any(|(_, prop)| is_local(prop)) {
+                found.retain(|(_, prop)| is_local(prop));
+                return found;
+            }
+            let mut replaced = false;
+            found.retain(|(_, prop)| {
+                let kept = !replaced;
+                replaced |= prop.value.is_some();
+                kept
+            });
+            found
+        };
+        let sets_value = |prop: &Property| {
+            // Generators can set it too.
+            let names = prop
+                .body
+                .as_ref()
+                .map(|body| super::body_property_names(body));
+            prop.value.is_some()
+                || names.is_some_and(|names| names.contains("value") || names.contains("text"))
+        };
+        let output = members("output", 0);
+        if !output.iter().any(|(_, prop)| sets_value(prop)) {
+            return Ok(OutputUse::RendersModule);
         }
-        Ok(levels.into_iter().rev().flatten().collect())
+        // Each with the module that reads it.
+        let mut reached: Vec<(usize, super::Name)> = Vec::new();
+        let mut reads: Vec<(usize, super::Name)> = Vec::new();
+        let mut uses_module = false;
+        // So does a member of `output` replace the one of a farther `output`.
+        let mut replaced: Vec<super::Name> = Vec::new();
+        for (level, prop) in output {
+            // Its `local` members, which count only when it reads them, and
+            // hide the members of the module that have their names.
+            let mut locals: Vec<Arc<Property>> = Vec::new();
+            let mut prop = module_reads_by_name(prop);
+            if let Some(body) = &prop.body {
+                let is_given = |entry: &Entry| match entry {
+                    Entry::Property(member)
+                        if member.value.is_some()
+                            && !super::has_modifier(&member.modifiers, Modifier::Local) =>
+                    {
+                        Some(member.name.clone())
+                    }
+                    _ => None,
+                };
+                let local = |entry: &Entry| match entry {
+                    Entry::Property(member)
+                        if !member.is_method
+                            && super::has_modifier(&member.modifiers, Modifier::Local) =>
+                    {
+                        Some(Arc::clone(member))
+                    }
+                    _ => None,
+                };
+                locals.extend(body.iter().filter_map(local));
+                let kept = body.iter().filter(|entry| {
+                    local(entry).is_none()
+                        && !matches!(is_given(entry), Some(name) if replaced.contains(&name))
+                });
+                let given: Vec<_> = body.iter().filter_map(is_given).collect();
+                let kept: Vec<Entry> = kept.cloned().collect();
+                prop.body = Some(kept.into());
+                replaced.extend(given);
+            }
+            let mut own_reads: Vec<super::Name> = super::property_and_type_reference_names(&prop)
+                .into_iter()
+                .collect();
+            let mut followed: Vec<super::Name> = Vec::new();
+            while let Some(read) = own_reads.pop() {
+                if &*read == "module" {
+                    uses_module = true;
+                    continue;
+                }
+                let Some(local) = locals.iter().find(|local| local.name == read) else {
+                    reads.push((level, read));
+                    continue;
+                };
+                if !followed.contains(&read) {
+                    own_reads.extend(super::property_and_type_reference_names(local));
+                    followed.push(read);
+                }
+            }
+        }
+        while let Some((level, read)) = reads.pop() {
+            if matches!(&*read, "module" | "this" | "outer" | "super" | "output")
+                || *read == *super::DYNAMIC_SIBLING_REF
+                // What a class reads is not looked up here.
+                || entries.iter().any(
+                    |(_, entry)| matches!(entry, Entry::ClassDef(class, ..) if class.as_str() == &*read),
+                )
+            {
+                return Ok(OutputUse::HoldsModule);
+            }
+            let read = (level, read);
+            if !reached.contains(&read) {
+                for (level, prop) in members(&read.1, level) {
+                    let is_function =
+                        prop.is_method || matches!(prop.value, Some(Expr::Lambda(..)));
+                    // The `local` of a farther module holds what that module
+                    // was, which is not a copy that can be told.
+                    let is_far_local =
+                        level > 0 && super::has_modifier(&prop.modifiers, Modifier::Local);
+                    if !is_function && !is_far_local {
+                        continue;
+                    }
+                    let by_name = Property {
+                        value: prop.value.as_ref().map(|value| by_name(value, &[])),
+                        ..(**prop).clone()
+                    };
+                    let names = super::property_and_type_reference_names(&by_name).into_iter();
+                    let names =
+                        names.filter(|name| !(is_function && matches!(&**name, "module" | "this")));
+                    reads.extend(names.map(|name| (level, name)));
+                }
+                reached.push(read);
+            }
+        }
+        Ok(if uses_module {
+            OutputUse::UsesModule
+        } else {
+            OutputUse::ReadsMembers
+        })
+    }
+
+    /// The `output` properties of the modules `module` amends or extends,
+    /// furthest base first, each with the path of the module declaring it.
+    fn inherited_output_props(
+        &mut self,
+        module: &Module,
+        path: &Path,
+    ) -> Result<Vec<(Arc<Property>, Option<BaseModule>)>> {
+        let mut props = Vec::new();
+        for (base, path) in self.base_modules(module, path)?.into_iter().rev() {
+            let base_module = BaseModule {
+                path,
+                lexical: lexical_names(&base),
+            };
+            props.extend(base.body.iter().filter_map(|entry| match entry {
+                Entry::Property(prop) if &*prop.name == "output" => {
+                    Some((Arc::clone(prop), Some(base_module.clone())))
+                }
+                _ => None,
+            }));
+        }
+        Ok(props)
     }
 
     /// The scope a base module's `output` is evaluated in. Base-module
@@ -787,7 +1047,13 @@ impl Evaluator {
     /// values. Keep that scope detached: renderer lambdas that construct a
     /// value capture a whole scope for type resolution, and retaining every
     /// final module binding for each converted value is unbounded in practice.
-    fn base_module_scope(&mut self, scope: &Scope, base: &BaseModule, output: &Property) -> Scope {
+    fn base_module_scope(
+        &mut self,
+        module: &Module,
+        scope: &Scope,
+        base: &BaseModule,
+        output: &Property,
+    ) -> Result<Scope> {
         let mut base_scope = Scope {
             type_namespace: scope.type_namespace.clone(),
             ..Scope::default()
@@ -811,6 +1077,16 @@ impl Evaluator {
             .filter(|key| self.module_scopes.contains_key(key))
             .unwrap_or_else(|| base.path.clone());
         let snapshot = self.module_scopes.get(&key);
+        let child_locals: rustc_hash::FxHashSet<super::Name> = module
+            .body
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Property(prop) if super::has_modifier(&prop.modifiers, Modifier::Local) => {
+                    Some(prop.name.clone())
+                }
+                _ => None,
+            })
+            .collect();
         while let Some(name) = pending_refs.pop() {
             let from_base = output_refs[&name];
             let alias = if from_base {
@@ -845,9 +1121,39 @@ impl Evaluator {
             let value = if from_base {
                 snapshot.and_then(|snapshot| snapshot.values.get(name.as_ref()))
             } else {
-                scope.get(&name)
+                // The member of the module, not a `local` that the amending
+                // module declares under the same name.
+                match scope.get("module") {
+                    Some(Value::Object(members, _)) => members.get(&*name),
+                    _ => None,
+                }
+                .or_else(|| scope.get(&name).filter(|_| !child_locals.contains(&name)))
             };
-            if let Some(value) = value {
+            // A `local` of the base can hold a copy of the module.
+            let replaced = match (&self.late_failures, value) {
+                (Some(failures), Some(value)) if from_base => failures.replace_copies(value)?,
+                _ => None,
+            };
+            let value = replaced.as_ref().or(value);
+            let failed = scope
+                .poison_of(&Scope::member_poison_key(&name))
+                .filter(|_| !from_base);
+            if let Some(message) = failed {
+                base_scope.poison(name.clone(), message.clone());
+            } else if let ("module", Some(Value::Object(members, source))) = (&*name, value) {
+                // It can still hold what a failed member replaced.
+                let mut members = Arc::clone(members);
+                for (key, message) in scope.poisoned_bindings() {
+                    let Some(member) = key.strip_prefix("module.") else {
+                        continue;
+                    };
+                    if members.contains_key(member) {
+                        Arc::make_mut(&mut members).shift_remove(member);
+                    }
+                    base_scope.set_member_poison(member, Some(message.clone()));
+                }
+                base_scope.set(name.clone(), Value::Object(members, source.clone()));
+            } else if let Some(value) = value {
                 base_scope.set(name.clone(), value.clone());
             }
             let alias = if from_base {
@@ -871,7 +1177,7 @@ impl Evaluator {
                 base_scope.set_module_identity(name, identity.clone());
             }
         }
-        base_scope
+        Ok(base_scope)
     }
 
     /// A member of the module's evaluated `output`.
@@ -972,7 +1278,10 @@ impl Evaluator {
         if !self.failed_seen || !renderer_converters(renderer)?.is_empty() {
             return Ok(());
         }
-        self.raise_deep_failed(value)
+        match super::failed::rendered_failure(value) {
+            Some(message) => Err(Error::eval(message.clone())),
+            None => Ok(()),
+        }
     }
 
     /// The value the module renders: `output.value`, or the module itself.
@@ -1147,7 +1456,9 @@ fn unconverted_member_failure_in<'a>(
                 .iter()
                 .filter(|source| source.kind == crate::value::ObjectKind::Dynamic)
                 .flat_map(|source| source.elements.iter());
-            map.values()
+            map.iter()
+                .filter(|(name, _)| !source.as_ref().is_some_and(|source| source.hides(name)))
+                .map(|(_, value)| value)
                 .chain(elements)
                 .find_map(|value| unconverted_member_failure_in(value, None, converters, seen))
         }
@@ -1229,7 +1540,22 @@ fn module_object(
     map: &Arc<ObjectMap>,
     path: &Path,
     annotations: Option<Arc<crate::value::ModuleAnnotations>>,
+    scope: &Scope,
 ) -> Value {
+    // An imported module keeps its `hidden` members, which `module` names.
+    let hidden_members = match scope.get("module") {
+        Some(Value::Object(_, Some(binding))) => binding
+            .hidden_members
+            .as_ref()
+            .filter(|hidden| hidden.names.iter().any(|name| map.contains_key(name)))
+            .map(|hidden| {
+                Arc::new(crate::value::HiddenMembers {
+                    names: hidden.names.clone(),
+                    is_binding: false,
+                })
+            }),
+        _ => None,
+    };
     let name = path
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
@@ -1256,6 +1582,7 @@ fn module_object(
         kind: crate::value::ObjectKind::Object,
         is_parsed_json: false,
         is_module: false,
+        hidden_members,
         prototype: None,
     };
     Value::Object(Arc::clone(map), Some(Arc::new(source)))

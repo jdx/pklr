@@ -2361,8 +2361,7 @@ fn amending_a_module_does_not_repeat_a_listing_mapping_entry_or_property() {
 fn a_nested_listing_amendment_reading_an_overridden_member_is_made_once() {
     let base = "class N { also: Listing<String>; d: String = \"d\" }\nv: String = \"1\"\n\
                 m: Mapping<String, N>\nn: N\nl: Listing<String>\ncls = n.getClass().simpleName\n";
-    let mid =
-        "amends \"base.pkl\"\nm { [\"a\"] { also { v; \"y\" } } }\nn { also { v } }\nl { v }\n";
+    let mid = "amends \"base.pkl\"\nm { [\"a\"] { also { module.v; \"y\" } } }\nn { also { module.v } }\nl { module.v }\n";
     let json = eval_module_chain(
         "pklr_nested_listing_reads_mid",
         &[("base.pkl", base), ("main.pkl", mid)],
@@ -2440,7 +2439,7 @@ fn listing_layers_keep_the_locals_of_their_own_module() {
             ),
             (
                 "mid2.pkl",
-                "amends \"mid.pkl\"\nlocal x = \"other\"\nl { v; x }\nn { items { v } }\n",
+                "amends \"mid.pkl\"\nlocal x = \"other\"\nl { module.v; x }\nn { items { module.v } }\n",
             ),
             ("main.pkl", "amends \"mid2.pkl\"\nv = \"2\"\n"),
         ],
@@ -2469,7 +2468,7 @@ fn listing_layers_of_a_member_typed_without_one_parent_are_kept() {
             &[
                 ("base.pkl", &base),
                 ("mid.pkl", "amends \"base.pkl\"\no { items { \"x\" } }\n"),
-                ("mid2.pkl", "amends \"mid.pkl\"\no { items { v } }\n"),
+                ("mid2.pkl", "amends \"mid.pkl\"\no { items { module.v } }\n"),
                 ("main.pkl", "amends \"mid2.pkl\"\nv = \"2\"\n"),
             ],
         );
@@ -2505,7 +2504,7 @@ fn listing_amendments_of_every_module_in_the_chain_are_kept() {
             "mc": "Listing", "nc": "N"
         })
     };
-    let (mid, mid2) = (layer("base.pkl", "\"x\""), layer("mid.pkl", "v"));
+    let (mid, mid2) = (layer("base.pkl", "\"x\""), layer("mid.pkl", "module.v"));
     let json = eval_module_chain(
         "pklr_listing_layers_kept",
         &[("base.pkl", base), ("mid.pkl", &mid), ("main.pkl", &mid2)],
@@ -2527,7 +2526,7 @@ fn listing_amendments_of_every_module_in_the_chain_are_kept() {
             ("base.pkl", base),
             ("mid.pkl", &mid),
             ("midz.pkl", &layer("mid.pkl", "\"z\"")),
-            ("mid2.pkl", &layer("midz.pkl", "v")),
+            ("mid2.pkl", &layer("midz.pkl", "module.v")),
             ("main.pkl", "amends \"mid2.pkl\"\nv = \"2\"\n"),
         ],
     );
@@ -2795,5 +2794,35 @@ fn listing_outer_is_not_shadowed_by_generators_or_locals() {
              n = new Listing { when (true) { outer.x } }\n"
         ),
         serde_json::json!({"x": 1, "l": [1], "m": [1], "n": [1]})
+    );
+}
+
+/// A `hidden` member of a module and a class it declares are not rendered, so no
+/// converter runs on them.
+#[test]
+fn apply_converters_leaves_hidden_module_members_alone() {
+    let temp = TestTempDir::new("pklr_test_converters_hidden_module_member");
+    let dir = temp.path();
+    std::fs::write(
+        dir.join("lib.pkl"),
+        "class Secret { n: Int = 1 }\nclass Shown { n: Int = 2 }\n\
+         hidden secret: Secret = new {}\nshown: Shown = new {}\n",
+    )
+    .unwrap();
+    let main = dir.join("main.pkl");
+    std::fs::write(
+        &main,
+        "import \"lib.pkl\"\nheld = lib\noutput { renderer { converters {\n\
+         [lib.Secret] = (it) -> throw(\"converted a hidden member\")\n\
+         [lib.Shown] = (it) -> it.n + 1\n} } }\n",
+    )
+    .unwrap();
+    let source = std::fs::read_to_string(&main).unwrap();
+    let mut ev = pklr::eval::Evaluator::new();
+    let value = ev.eval_source(&source, &main).unwrap();
+    let converted = ev.apply_converters(value).unwrap();
+    assert_eq!(
+        converted.to_json(),
+        serde_json::json!({"held": {"shown": 3}})
     );
 }
