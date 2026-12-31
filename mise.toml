@@ -1,3 +1,5 @@
+min_version = "2026.12.22"
+
 [tools]
 communique = { version = "latest", minimum_release_age = "0s" }
 cargo-binstall = "latest"
@@ -13,32 +15,17 @@ pkl = "0.33.2"
 tak = "v0.0.20"
 
 # Update pull requests, opened by .github/workflows/dependency-updates.yml.
-# These are mise's built-in groups, except that tak gets a pull request of its
-# own, which waits for review.
 [upgrade_prs]
-minimum_release_age = "7d"
+extends = "git::https://github.com/jdx/workflows.git//upgrade-prs.toml"
 
 [upgrade_prs.groups.tools]
-tools = ["*"]
 exclude_tools = ["tak"]
-bump = true
-automerge = true
 
+# Waits for review: see the comment on tak in [tools].
 [upgrade_prs.groups.tak]
 tools = ["tak"]
 bump = true
-
-[upgrade_prs.groups.cargo]
-cargo = ["*"]
-bump = true
-breaking = "separate"
-automerge = true
-
-[upgrade_prs.groups.github-actions]
-github-actions = ["*"]
-bump = true
-breaking = "separate"
-automerge = true
+automerge = false
 
 # Instruction-counted benchmarks (see tak.toml). Without valgrind tak reports
 # wall clock only and says so.
