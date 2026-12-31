@@ -111,6 +111,7 @@ jobs:
       contents: read
     outputs:
       sums: ${{ steps.pack.outputs.sums }}
+      rust: ${{ steps.pack.outputs.rust }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -118,7 +119,8 @@ jobs:
           persist-credentials: false
       - id: pack
         run: |
-          cargo --version
+          rust=$(rustc --version | cut -d ' ' -f 2)
+          echo "rust=$rust" | tee -a "$GITHUB_OUTPUT"
           cargo package --locked
           sums=$(cd target/package && sha256sum -- *.crate)
           echo "sums=$sums" | tee -a "$GITHUB_OUTPUT"
@@ -198,6 +200,15 @@ jobs:
       contents: read
       id-token: write # crates.io trusted publishing
     steps:
+      # The runner can have a newer one by the time a release is confirmed, and
+      # that could pack the crate differently.
+      - name: Use the Rust version that packed the crate
+        run: |
+          [[ $RUST =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::not a Rust version: $RUST"; exit 1; }
+          rustup toolchain install "$RUST" --profile minimal --no-self-update
+          rustup default "$RUST"
+        env:
+          RUST: ${{ needs.crate.outputs.rust }}
       # Checks that the branch is still at this commit, packs the crate again
       # without compiling anything, compares it, and publishes it. Then it makes
       # the release with its tag. GitHub refuses the built-in token there if
