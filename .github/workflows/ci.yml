@@ -92,7 +92,7 @@ jobs:
           persist-credentials: false
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
-          min_version: 2026.12.22
+          min_version: 2026.12.23
       # Installed before the cache step so its key follows the MSRV compiler,
       # which is what both builds below use, and not the runner's stable.
       - run: rustup toolchain install 1.89.0 --profile minimal
@@ -144,7 +144,7 @@ jobs:
           persist-credentials: false
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
-          min_version: 2026.12.22
+          min_version: 2026.12.23
       - run: mise x hk -- hk check --all
         env:
           ARBITRE_ONLINE: 1

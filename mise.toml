@@ -1,4 +1,4 @@
-min_version = "2026.12.22"
+min_version = "2026.12.23"
 
 [tools]
 # scripts/prepare-release writes the changelog with it.
@@ -18,6 +18,9 @@ tak = "v0.0.20"
 # Update pull requests, opened by .github/workflows/dependency-updates.yml.
 [upgrade_prs]
 extends = "git::https://github.com/jdx/workflows.git//upgrade-prs.toml"
+# Other days bring only security fixes, and the groups that the shared rules
+# run daily.
+schedule = "monday"
 
 [upgrade_prs.groups.tools]
 exclude_tools = ["tak"]
