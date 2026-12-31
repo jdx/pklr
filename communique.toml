@@ -8,7 +8,8 @@ Credit only people other than @jdx. @jdx maintains pklr and writes most changes,
 emoji = false
 
 [release]
-version_command = "scripts/prepare-release"
+# From the commits since the last release that change what the crate contains.
+version = "cargo"
 title = "chore: release v{version}"
 labels = ["release"]
 checks = ["final"]

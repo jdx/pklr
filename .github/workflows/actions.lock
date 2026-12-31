@@ -21,12 +21,8 @@ workflows:
     '.github/workflows/pr-closer.yml':
         - 'jdx/pr-closer@cfa2025cb55ac202d3e329fc4cc412449de884e2'
     '.github/workflows/release-plz.yml':
-        - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
-        - 'jdx/communique@e334e11a7e8632807452897645a6d468ce7d8ebd'
-    '.github/workflows/start-release.yml':
-        - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
-        - 'jdx/communique@e334e11a7e8632807452897645a6d468ce7d8ebd'
-        - 'jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01'
+        - 'jdx/communique@57716a735e66236c28c9cf8441cf0fbb6ac09e66'
+    '.github/workflows/start-release.yml': []
 dependencies:
     'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1':
         ref: 'v7.0.1'
@@ -43,31 +39,16 @@ dependencies:
         commit: 'sha1-3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c'
         owner_id: 44036562
         repo_id: 192626254
-    'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333':
-        ref: 'v8.0.2'
-        commit: 'sha1-9000827ccba6bdab643e8b6fd33ac0654aef8333'
-        owner_id: 44036562
-        repo_id: 192626254
     'actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a':
         ref: 'v7.0.1'
         commit: 'sha1-043fb46d1a93c77aae656e7c1c64a875d1fc6a0a'
         owner_id: 44036562
         repo_id: 192625955
-    'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9':
-        ref: 'v7.0.2'
-        commit: 'sha1-cf430e030ddbb5b0abf93d22962f4752f3646cd9'
-        owner_id: 44036562
-        repo_id: 192625955
-    'jdx/communique@e334e11a7e8632807452897645a6d468ce7d8ebd':
-        ref: 'v1.17.0'
-        commit: 'sha1-e334e11a7e8632807452897645a6d468ce7d8ebd'
+    'jdx/communique@57716a735e66236c28c9cf8441cf0fbb6ac09e66':
+        ref: 'v1.18.0'
+        commit: 'sha1-57716a735e66236c28c9cf8441cf0fbb6ac09e66'
         owner_id: 216188
         repo_id: 1155542902
-        uses:
-            - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
-            - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
-            - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
-            - 'rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9'
     'jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01':
         ref: 'v5.6.2'
         commit: 'sha1-409a78585f16b1cb5a75497118d8054c35839b01'
@@ -104,8 +85,3 @@ dependencies:
         commit: 'sha1-ca1782ea2c032f531b2c3fc696c447fa4962536d'
         owner_id: 2348618
         repo_id: 516155199
-    'rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9':
-        ref: 'v1.0.6'
-        commit: 'sha1-3268eb413133e2960fa4ae0e963ca76380c54cd9'
-        owner_id: 5430905
-        repo_id: 1008931044
