@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Sets the next version for `communique release start`, which runs this on the
+# commit that the release is made from and commits what it changed.
+set -euo pipefail
+
+current=$(sed -n 's/^version *= *"\(.*\)"$/\1/p' Cargo.toml | head -1)
+previous="v$current"
+if ! git merge-base --is-ancestor "refs/tags/$previous" HEAD; then
+  echo "$previous isn't a release in the history of this commit" >&2
+  exit 1
+fi
+
+# Only what the crate contains counts, so a change to CI is no reason for a
+# release. Keep this in step with `include` in Cargo.toml. Cargo.lock is always
+# part of a crate. Without --full-history, git can skip commits behind a merge.
+changes() {
+  git log --no-merges --full-history --format="$1" "$previous..HEAD" -- \
+    src tests Cargo.toml Cargo.lock README.md LICENSE
+}
+subjects=$(changes %s)
+bodies=$(changes %b)
+# Nothing to release. Without changes, there is no release branch either.
+[[ -n $subjects ]] || exit 0
+
+IFS=. read -r major minor patch <<<"$current"
+if grep -Eq '^[a-z]+(\([^)]+\))?!: ' <<<"$subjects" ||
+  grep -Eq '^BREAKING[ -]CHANGE: ' <<<"$bodies"; then
+  next="$((major + 1)).0.0"
+elif grep -Eq '^feat(\([^)]+\))?: ' <<<"$subjects"; then
+  next="$major.$((minor + 1)).0"
+else
+  next="$major.$minor.$((patch + 1))"
+fi
+
+# The first one is the version of the package.
+NEXT=$next awk '!done && /^version *= *"/ { sub(/".*"/, "\"" ENVIRON["NEXT"] "\""); done = 1 } { print }' \
+  Cargo.toml >Cargo.toml.new
+mv Cargo.toml.new Cargo.toml
+cargo update --workspace --quiet
+
+communique changelog write "$next" >"$COMMUNIQUE_NOTES_FILE"
+printf '%s\n' "$next" >"$COMMUNIQUE_VERSION_FILE"

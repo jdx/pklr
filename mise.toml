@@ -1,7 +1,8 @@
 min_version = "2026.12.22"
 
 [tools]
-communique = { version = "latest", minimum_release_age = "0s" }
+# scripts/prepare-release writes the changelog with it.
+communique = { version = "1.17.0", minimum_release_age = "0s" }
 cargo-binstall = "latest"
 cargo-msrv = "latest"
 # hk.pkl loads its schema from the hk binary (hk:/Config.pkl); the tool floats and is resolved by mise.lock.

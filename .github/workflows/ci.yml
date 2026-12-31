@@ -5,9 +5,15 @@ on:
   pull_request:
   push:
     branches: ["main"]
+  workflow_call:
+    inputs:
+      ref:
+        description: Release commit to test
+        type: string
 
+# Runs on main aren't cancelled: a release starts from a commit that passed.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ inputs.ref || github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
 
 permissions: {}
@@ -24,6 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       # Restores target/ and the registry from the last push to main, and saves
       # only on pushes to main. Each job has its own cache-generation because
@@ -61,6 +68,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
@@ -76,6 +84,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
@@ -100,6 +109,7 @@ jobs:
         with:
           # The baseline below is the merge commit's base-branch parent.
           fetch-depth: 0
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       # Compares with the base branch rather than the last release, so a pull
       # request is judged on its own changes and not on breaking changes that
@@ -111,6 +121,12 @@ jobs:
         uses: obi1kenobi/cargo-semver-checks-action@ca1782ea2c032f531b2c3fc696c447fa4962536d # v2
         with:
           baseline-rev: HEAD^1
+      # The version of a release comes from the commit messages. This compares
+      # it with the newest version on crates.io, in case one of them didn't say
+      # that it breaks something.
+      - name: Check that the version of the release allows its changes
+        if: inputs.ref != ''
+        uses: obi1kenobi/cargo-semver-checks-action@ca1782ea2c032f531b2c3fc696c447fa4962536d # v2
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -119,6 +135,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
