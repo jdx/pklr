@@ -97,6 +97,7 @@ jobs:
     uses: ./.github/workflows/ci.yml
     with:
       ref: ${{ needs.plan.outputs.commit }}
+      publish: ${{ needs.plan.outputs.publish == 'true' }}
 
   # Compiles the crate as crates.io will get it. Build scripts of dependencies
   # run here, so this job has no token to publish or sign in with.

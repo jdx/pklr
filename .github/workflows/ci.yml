@@ -10,6 +10,10 @@ on:
       ref:
         description: Release commit to test
         type: string
+      publish:
+        description: This commit is about to be published
+        type: boolean
+        default: false
 
 # Runs on main aren't cancelled: a release starts from a commit that passed.
 concurrency:
@@ -123,9 +127,10 @@ jobs:
           baseline-rev: HEAD^1
       # The version of a release comes from the commit messages. This compares
       # it with the newest version on crates.io, in case one of them didn't say
-      # that it breaks something.
+      # that it breaks something. Not once the release is out: a conflict with
+      # main may have brought in changes for the next one.
       - name: Check that the version of the release allows its changes
-        if: inputs.ref != ''
+        if: inputs.publish
         uses: obi1kenobi/cargo-semver-checks-action@ca1782ea2c032f531b2c3fc696c447fa4962536d # v2
   lint:
     runs-on: ubuntu-latest

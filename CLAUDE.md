@@ -55,8 +55,8 @@ Never tag, publish or bump the version by hand. `start-release.yml` cuts `releas
 
 - Other pull requests can merge meanwhile. They go into the next release.
 - Never squash or rebase a release pull request, never force-push its branch, and never merge it by hand: the tag has to stay in `main`'s history.
-- The version comes from the conventional commits that touch the crate (`scripts/prepare-release`). If a commit breaks the API without `!`, the release's `semver` check fails: merge a commit that touches the crate and has `!`, then start the release again with `replace`.
-- If a check of the release fails, fix it on `main` and start the release again. If publishing stops halfway, repeat the failed jobs of that run.
+- The version comes from the conventional commits that touch the crate (`scripts/prepare-release`). If a commit breaks the API without `!`, the release's `semver` check fails: close the release pull request, merge a commit that touches the crate and has `!`, and start a release again once CI has passed on `main`.
+- If a check of the release fails, fix it on `main` and start the release again. If the version changes by that, close the old release pull request first. If publishing stops halfway, repeat the failed jobs of that run.
 
 ## Conventions
 
