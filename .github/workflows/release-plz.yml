@@ -112,6 +112,7 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
+      id-token: write # signs in to Claude
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -134,7 +135,9 @@ jobs:
         env:
           RELEASE_TAG: ${{ needs.release-plz-release.outputs.tag }}
           GITHUB_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          # The rule only accepts this workflow on main.
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
 
   # The release is drafted so communique can rewrite its notes first. Nothing
   # else publishes it (pklr has no binaries to attach), so undraft it here once
