@@ -3,8 +3,6 @@
 # Docs: https://gh.io/actions-lockfile
 version: 'v0.0.3'
 workflows:
-    '.github/workflows/auto-merge-release.yml':
-        - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
     '.github/workflows/ci.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01'
@@ -23,10 +21,8 @@ workflows:
     '.github/workflows/pr-closer.yml':
         - 'jdx/pr-closer@cfa2025cb55ac202d3e329fc4cc412449de884e2'
     '.github/workflows/release-plz.yml':
-        - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
-        - 'jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01'
-        - 'release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b'
-        - 'rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9'
+        - 'jdx/communique@57716a735e66236c28c9cf8441cf0fbb6ac09e66'
+    '.github/workflows/start-release.yml': []
 dependencies:
     'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1':
         ref: 'v7.0.1'
@@ -48,11 +44,11 @@ dependencies:
         commit: 'sha1-043fb46d1a93c77aae656e7c1c64a875d1fc6a0a'
         owner_id: 44036562
         repo_id: 192625955
-    'cargo-bins/cargo-binstall@4d49f1d1ac88532b821c23d8f99c7ead3753d536':
-        ref: 'v1.29.0'
-        commit: 'sha1-4d49f1d1ac88532b821c23d8f99c7ead3753d536'
-        owner_id: 110581826
-        repo_id: 321270638
+    'jdx/communique@57716a735e66236c28c9cf8441cf0fbb6ac09e66':
+        ref: 'v1.18.0'
+        commit: 'sha1-57716a735e66236c28c9cf8441cf0fbb6ac09e66'
+        owner_id: 216188
+        repo_id: 1155542902
     'jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01':
         ref: 'v5.6.2'
         commit: 'sha1-409a78585f16b1cb5a75497118d8054c35839b01'
@@ -89,27 +85,3 @@ dependencies:
         commit: 'sha1-ca1782ea2c032f531b2c3fc696c447fa4962536d'
         owner_id: 2348618
         repo_id: 516155199
-    'release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b':
-        ref: 'v0.5.149'
-        commit: 'sha1-9e6a522cd311cdbedafbbb111a9aa82d2f97f90b'
-        owner_id: 188756284
-        repo_id: 476470908
-        uses:
-            - 'cargo-bins/cargo-binstall@4d49f1d1ac88532b821c23d8f99c7ead3753d536'
-            - 'release-plz/git-config@59144859caf016f8b817a2ac9b051578729173c4'
-            - 'taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a'
-    'release-plz/git-config@59144859caf016f8b817a2ac9b051578729173c4':
-        ref: 'v0.1.2'
-        commit: 'sha1-59144859caf016f8b817a2ac9b051578729173c4'
-        owner_id: 188756284
-        repo_id: 735058483
-    'rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9':
-        ref: 'v1.0.6'
-        commit: 'sha1-3268eb413133e2960fa4ae0e963ca76380c54cd9'
-        owner_id: 5430905
-        repo_id: 1008931044
-    'taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a':
-        ref: 'v2.90.12'
-        commit: 'sha1-43dc658ea8a4fa76c68a84c0acd17c34169b6e2a'
-        owner_id: 43724913
-        repo_id: 442947557

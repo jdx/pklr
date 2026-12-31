@@ -49,10 +49,19 @@ Source (.pkl) → lexer.rs (tokens) → parser.rs (AST) → eval.rs (Value) → 
 - Tests marked `#[ignore]` document unimplemented features
 - `scripts/conformance.py` evaluates Apple's language snippet tests (apple/pkl at the tag matching `pkl --version`, pinned in `mise.toml`) with both pkl and pklr and compares the JSON. `--save base.json` before a change and `--compare base.json` after it lists files fixed and broken
 
+## Releases
+
+Never tag, publish or bump the version by hand. `start-release.yml` cuts `release/<version>` from the newest commit on `main` that passed CI, daily if a release is due (`communique.toml`) or by hand. `release-plz.yml` (the name is bound to crates.io's trusted publishing; it doesn't use release-plz) then tests that commit and calls communique's shared workflow, which writes the notes, waits for the maintainer in the environment `release`, publishes, and merges the release back with a merge commit.
+
+- Other pull requests can merge meanwhile. They go into the next release.
+- Never squash or rebase a release pull request, never force-push its branch, and never merge it by hand: the tag has to stay in `main`'s history.
+- The version comes from the conventional commits that touch the crate (`version = "cargo"` in `communique.toml`). If a commit breaks the API without `!`, the release's `semver` check fails: close the release pull request, merge a commit that touches the crate and has `!`, and start a release again once CI has passed on `main`.
+- If a check of the release fails, fix it on `main` and start the release again. If the version changes by that, close the old release pull request first. If publishing stops halfway, repeat the failed jobs of that run.
+
 ## Conventions
 
 - No emoji in commits or code (per communique.toml)
-- Conventional commits for changelog generation (git-cliff)
+- Conventional commits: communique works out the version and the changelog from them
 - Dependencies: `fancy-regex` (pkl `Regex`, which needs backreferences and lookaround), `indexmap` (ordered maps), `md-5`, `sha1`, `sha2` (`String.md5`/`sha1`/`sha256`), `jdx-err` (error diagnostics), `rustc-hash` (fast hasher for evaluator scopes), `serde_json` (JSON output), `thiserror` (error derive)
 - Property modifiers: `Local` affects evaluation. `const` is checked at parse time by `src/parser/validate.rs` (a const scope, such as a class body, type alias or `const` member, may read only `const` members), and `const`/`fixed` on a subclass's redeclared property must match its parent (`validate.rs` for in-module parents, `eval_class_def` for imported ones)
 

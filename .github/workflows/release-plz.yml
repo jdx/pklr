@@ -1,198 +1,84 @@
-name: Release-plz
+# Tests the commit of a release branch, publishes it once the release site has
+# let it through, and merges it back into main. start-release.yml makes the
+# branch and starts this.
+#
+# This doesn't use release-plz. The file keeps its name because crates.io only
+# lets this workflow file publish the crate.
+#
+# If a run stops halfway, repeat its failed jobs: a crate that is out already
+# isn't published twice. After a push to the release branch, start a new run.
+# Once the tag exists, a run only tests the branch and merges it back.
+name: Publish release
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: Release branch, such as release/9.1.0
+        required: true
+        type: string
 
 permissions: {}
 
-on:
-  push:
-    branches:
-      - main
-
-# A release in flight must finish, so never cancel it. Do not add `queue: max`:
-# release-plz acts on the SHA it checked out, and a stale queued run from an
-# older main would act on old state. The default (one pending run, replaced by
-# the newest push) is what we want, since the newest run releases anything
-# still unreleased.
+# A run that waits for its confirmation holds this. Reject it there to let a
+# newer one through.
 concurrency:
-  group: ${{ github.workflow }}
+  group: publish-release
   cancel-in-progress: false
+  queue: max
 
 jobs:
-  release-plz-release:
-    name: Release
+  # Tells the release site which commit this run publishes. All later jobs use it.
+  plan:
+    if: github.repository == 'jdx/pklr' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    if: ${{ github.repository_owner == 'jdx' }}
+    timeout-minutes: 5
     permissions:
-      contents: write
-      id-token: write
-      pull-requests: write
+      contents: read
+      id-token: write # signs in to the release site
     outputs:
-      tag: ${{ steps.release-plz.outputs.releases && fromJSON(steps.release-plz.outputs.releases)[0].tag || steps.untagged.outputs.tag || '' }}
+      tag: ${{ steps.release.outputs.tag }}
+      commit: ${{ steps.release.outputs.commit }}
+      publish: ${{ steps.release.outputs.publish }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/communique/release-commit@57716a735e66236c28c9cf8441cf0fbb6ac09e66 # v1.18.0
+        id: release
         with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Authenticate with crates.io
-        id: crates-io-auth
-        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
-      - name: Run release-plz
-        id: release-plz
-        uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
-        with:
-          command: release
-        env:
-          GITHUB_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
-          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
-      # release-plz publishes to crates.io before it tags, and skips a version
-      # crates.io already has. So a run that fails between the two (as v6.1.0's
-      # did, on an API rate limit) would leave that version untagged for good.
-      # This tags it at the commit crates.io records and drafts its release so
-      # the notes are still enhanced. It uses release-plz's token, because the
-      # workflow's own token is refused (HTTP 403) when it creates the tag.
-      - name: Tag a published version that has no tag
-        id: untagged
-        if: ${{ steps.release-plz.outputs.releases == '[]' }}
-        env:
-          GH_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "pklr") | .version')
-          tag="v$version"
-          if ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
-            # Ask the API whether the version exists: the download URL redirects
-            # to the CDN without checking, and the CDN's answer for a missing
-            # file is not guaranteed. Only the API's 404 means unpublished; any
-            # other failure (an outage, a rate limit) fails the step.
-            agent="pklr-release (https://github.com/jdx/pklr)"
-            status=$(curl -sS --retry 3 -A "$agent" -o /dev/null -w '%{http_code}' \
-              "https://crates.io/api/v1/crates/pklr/$version")
-            if [ "$status" = "404" ]; then
-              echo "pklr $version is not on crates.io, so there is nothing to tag"
-              exit 0
-            elif [ "$status" != "200" ]; then
-              echo "::error::crates.io answered $status for pklr $version"
-              exit 1
-            fi
-            curl -sSfL --retry 3 -A "$agent" -o "$RUNNER_TEMP/pklr.crate" \
-              "https://crates.io/api/v1/crates/pklr/$version/download"
-            sha=$(tar -xzOf "$RUNNER_TEMP/pklr.crate" "pklr-$version/.cargo_vcs_info.json" | jq -r .git.sha1)
-            if ! git merge-base --is-ancestor "$sha" HEAD; then
-              echo "::error::crates.io records $sha for pklr $version, which is not on this branch"
-              exit 1
-            fi
-            tag_object=$(gh api "repos/$REPO/git/tags" -f tag="$tag" -f object="$sha" -f type=commit \
-              -f message="chore: Release package pklr version $version" --jq .sha)
-            gh api "repos/$REPO/git/refs" -f ref="refs/tags/$tag" -f sha="$tag_object" --silent
-            echo "Tagged $tag at $sha"
-          fi
-          # Checked even when the tag already exists, so a run that tagged but
-          # failed before drafting the release still gets one on the next push.
-          # Drafts are not found by tag name, so look through the list.
-          has_release=$(gh api "repos/$REPO/releases?per_page=100" \
-            --jq "any(.[]; .tag_name == \"$tag\")")
-          if [ "$has_release" = "true" ]; then
-            exit 0
-          fi
-          awk -v heading="## [$version]" \
-            'index($0, heading) == 1 { found = 1; next } found && /^## \[/ { exit } found { print }' \
-            CHANGELOG.md > "$RUNNER_TEMP/notes.md"
-          gh api "repos/$REPO/releases" -f tag_name="$tag" -f name="$tag" -F draft=true \
-            -F body=@"$RUNNER_TEMP/notes.md" --silent
-          echo "Drafted the release for $tag"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          branch: ${{ inputs.branch }}
+          site: https://releases.jdx.dev
 
-  enhance-release:
-    name: Enhance release notes
-    needs: release-plz-release
-    if: ${{ needs.release-plz-release.outputs.tag != '' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
+  test:
+    needs: plan
     permissions:
       contents: read
-      id-token: write # signs in to Claude
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
-        with:
-          min_version: 2026.12.23
-          cache: false
-      - run: |
-          # communique writes the review report before it updates the release,
-          # so add the report to the summary even when that update fails.
-          append_coverage() {
-            if [[ -f "$RUNNER_TEMP/communique-coverage.md" ]]; then
-              cat "$RUNNER_TEMP/communique-coverage.md" >> "$GITHUB_STEP_SUMMARY" ||
-                echo "::warning::could not add the communique coverage report to the job summary"
-            fi
-          }
-          trap append_coverage EXIT
-          communique generate "$RELEASE_TAG" --github-release --review-report "$RUNNER_TEMP/communique-coverage.md"
-        env:
-          RELEASE_TAG: ${{ needs.release-plz-release.outputs.tag }}
-          GITHUB_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
-          # The rule only accepts this workflow on main.
-          ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
-          ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.plan.outputs.commit }}
+      publish: ${{ needs.plan.outputs.publish == 'true' }}
 
-  # The release is drafted so communique can rewrite its notes first. Nothing
-  # else publishes it (pklr has no binaries to attach), so undraft it here once
-  # the notes step has finished. A failed notes rewrite still publishes, since
-  # the CHANGELOG notes already on the draft are good enough to ship.
-  publish-release:
-    name: Publish release
-    needs: [release-plz-release, enhance-release]
-    if: ${{ !cancelled() && needs.release-plz-release.result == 'success' && needs.release-plz-release.outputs.tag != '' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+  # Compiles the crate, writes the notes, has the changes reviewed for obvious
+  # malware, waits in the environment `release` until the maintainer confirms this
+  # commit, publishes it, and merges it back.
+  #
+  # The site only accepts reports if every workflow of another repository is
+  # called by its full commit.
+  release:
+    needs: [plan, test]
     permissions:
       contents: read
-    steps:
-      # The PAT, as for communique: the workflow token cannot see drafts by tag.
-      - name: Undraft the GitHub release
-        env:
-          GH_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
-          TAG: ${{ needs.release-plz-release.outputs.tag }}
-        # Retry, because a later push will not come back to a release that
-        # stayed a draft: the untagged step only drafts releases that are
-        # missing, so it never hands an existing draft's tag to this job.
-        run: |
-          for attempt in 1 2 3 4 5; do
-            if gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false; then
-              exit 0
-            fi
-            echo "Attempt $attempt to publish $TAG failed; retrying"
-            sleep $((attempt * 20))
-          done
-          echo "::error::Could not publish the $TAG release; publish its draft by hand"
-          exit 1
-
-  release-plz-pr:
-    name: Release PR
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    if: ${{ github.repository_owner == 'jdx' }}
-    permissions:
-      contents: write
-      pull-requests: write
-    concurrency:
-      group: release-plz-${{ github.ref }}
-      cancel-in-progress: false
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          token: ${{ secrets.RELEASE_PLZ_TOKEN }}
-          persist-credentials: false
-      - name: Run release-plz
-        uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
-        with:
-          command: release-pr
-        env:
-          GITHUB_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
+      id-token: write # signs in to crates.io, Claude and the release site
+      issues: read
+      pull-requests: read
+    uses: jdx/communique/.github/workflows/shared-crates.yml@57716a735e66236c28c9cf8441cf0fbb6ac09e66 # v1.18.0
+    with:
+      branch: ${{ inputs.branch }}
+      commit: ${{ needs.plan.outputs.commit }}
+      tag: ${{ needs.plan.outputs.tag }}
+      publish: ${{ needs.plan.outputs.publish == 'true' }}
+      site: https://releases.jdx.dev
+      # Dollars. Reviewing the largest release so far would have cost about 4.
+      max-cost: "5"
+      anthropic-federation-rule-id: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+      anthropic-organization-id: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+    secrets:
+      token: ${{ secrets.RELEASE_PLZ_TOKEN }}
