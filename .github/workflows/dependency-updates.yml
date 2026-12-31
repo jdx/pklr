@@ -7,8 +7,9 @@ name: dependency-updates
 # main, never the pull request's code.
 # arbitre ignore=dangerous-triggers
 on:
+  # `schedule` in mise.toml says what a daily run does.
   schedule:
-    - cron: "51 9 * * 1"
+    - cron: "51 9 * * *"
   workflow_dispatch:
   # Merging one update can leave others with conflicts, which a push redoes.
   push:
@@ -47,5 +48,7 @@ jobs:
           # Pull requests opened with the workflow's own token start no CI.
           # Updating actions also needs this token to have workflow access.
           token: ${{ secrets.RELEASE_PLZ_TOKEN }}
+          # Started by hand, it runs every group, whatever day it is.
+          groups: ${{ github.event_name == 'workflow_dispatch' && '*' || '' }}
           # The same as in mise.toml.
-          min_version: 2026.12.22
+          min_version: 2026.12.23
