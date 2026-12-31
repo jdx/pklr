@@ -120,7 +120,7 @@ jobs:
           persist-credentials: false
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
-          min_version: 2026.12.22
+          min_version: 2026.12.23
           cache: false
       - run: |
           # communique writes the review report before it updates the release,
