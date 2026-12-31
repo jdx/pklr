@@ -41,7 +41,8 @@ jobs:
       - run: cargo test --no-default-features --features reqwest --test reqwest
       - name: Check that reqwest-only does not select ureq
         run: |
-          if cargo tree --no-default-features --features reqwest | grep -q '[[:space:]]ureq v'; then
+          tree=$(cargo tree --no-default-features --features reqwest)
+          if grep -q '[[:space:]]ureq v' <<<"$tree"; then
             echo "reqwest-only unexpectedly includes ureq"
             exit 1
           fi
@@ -77,6 +78,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          min_version: 2026.12.22
       # Installed before the cache step so its key follows the MSRV compiler,
       # which is what both builds below use, and not the runner's stable.
       - run: rustup toolchain install 1.89.0 --profile minimal
@@ -118,6 +121,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          min_version: 2026.12.22
       - run: mise x hk -- hk check --all
         env:
           ARBITRE_ONLINE: 1
