@@ -16,3 +16,6 @@ checks = ["final"]
 # The daily run of start-release.yml starts a release only then.
 every = "7d"
 types = ["feat", "fix"]
+
+[review]
+model = "claude-haiku-5-5"
